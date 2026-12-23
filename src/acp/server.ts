@@ -833,6 +833,12 @@ export class AcpServer {
         })
       : undefined;
 
+    // If T3 Code sent an inbound cross-harness/rollback handoff, the thread already has its own
+    // title in T3 Code — lock it so we never overwrite it with "Context handoff (...)".
+    if (parseInboundHandoff(rawPrompt).hasHandoff || /^Context handoff\b/i.test(rawPrompt.trim())) {
+      session.titleLockedByClient = true;
+    }
+
     // Immediately derive and broadcast a clean ACP session title on the first turn
     // (stripping T3/handoff/attachment wrappers) so clients never stay stuck with raw truncated prompts.
     const dirtyTitle = Boolean(
@@ -840,7 +846,7 @@ export class AcpServer {
     );
     if ((!session.title || dirtyTitle) && !session.titleLockedByClient) {
       const derived = deriveSessionTitle(rawPrompt);
-      if (derived) {
+      if (derived && !/^Context handoff\b/i.test(derived)) {
         session.title = derived;
         this.persistSession(session);
         this.emitSessionUpdate(session.sessionId, {
