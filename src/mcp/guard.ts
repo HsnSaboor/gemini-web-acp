@@ -1,5 +1,5 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
-import { basename, join, relative, sep } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { resolveFsPath } from "../config.ts";
 
 const PROTECTED_BASENAMES = new Set([
@@ -12,28 +12,56 @@ const PROTECTED_BASENAMES = new Set([
   "secrets.json",
 ]);
 
-const PROTECTED_PATH_RE = /(?:^|\/)(?:\.git\/config|\.ssh(?:\/|$)|\.aws\/credentials|\.npmrc|\.pypirc|\.env(?:\.[^/]+)?$|.*\.(?:pem|key|p12|pfx)$)/i;
+const PROTECTED_PATH_RE =
+  /(?:^|\/)(?:\.git\/config|\.ssh(?:\/|$)|\.aws\/credentials|\.npmrc|\.pypirc|\.env(?:\.[^/]+)?$|.*\.(?:pem|key|p12|pfx)$)/i;
 
 const SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1[REDACTED]"],
-  [/\b((?:Set-)?Cookie:\s*)[^\r\n]+/gi, "$1[REDACTED]"],
+  // Require whitespace + key=value cookie syntax so source-code regex literals containing "Cookie:" are not corrupted.
+  [/\b((?:Set-)?Cookie:\s+)[A-Za-z0-9_.-]+=[^\r\n]+/gi, "$1[REDACTED]"],
   [/\b(SAPISID|__Secure-[13]PSID(?:TS)?|SSID|HSID|APISID)(=)[^;\s"']+/gi, "$1$2[REDACTED]"],
   [/\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password)\s*[:=]\s*["']?)[^\s"',;}{]{8,}/gi, "$1[REDACTED]"],
   [/\b(?:sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{15,})\b/g, "[REDACTED_TOKEN]"],
 ];
 
-export function isProtectedPath(filePath: string, cwd?: string, allowlist: string[] = []): boolean {
-  const abs = resolveFsPath(filePath, cwd).replaceAll("\\", "/");
-  if (allowlist.some((allowed) => resolveFsPath(allowed, cwd).replaceAll("\\", "/") === abs)) {
-    return false;
+function resolveCanonicalPath(filePath: string, cwd?: string): string {
+  const abs = resolveFsPath(filePath, cwd);
+  try {
+    return realpathSync(abs).replaceAll("\\", "/");
+  } catch {
+    // File may not exist yet (e.g. write target); resolve parent dir symlink if possible.
+    try {
+      const realParent = realpathSync(dirname(abs));
+      return join(realParent, basename(abs)).replaceAll("\\", "/");
+    } catch {
+      return abs.replaceAll("\\", "/");
+    }
   }
-  const base = basename(abs).toLowerCase();
+}
+
+function matchesProtected(absPosix: string): boolean {
+  const base = basename(absPosix).toLowerCase();
   if (base === ".env.example" || base === ".env.sample" || base === ".env.template") {
     return false;
   }
   if (PROTECTED_BASENAMES.has(base)) return true;
-  return PROTECTED_PATH_RE.test(abs);
+  return PROTECTED_PATH_RE.test(absPosix);
+}
+
+export function isProtectedPath(filePath: string, cwd?: string, allowlist: string[] = []): boolean {
+  const abs = resolveFsPath(filePath, cwd).replaceAll("\\", "/");
+  const canonical = resolveCanonicalPath(filePath, cwd);
+  if (
+    allowlist.some((allowed) => {
+      const aAbs = resolveFsPath(allowed, cwd).replaceAll("\\", "/");
+      const aCan = resolveCanonicalPath(allowed, cwd);
+      return aAbs === abs || aCan === canonical;
+    })
+  ) {
+    return false;
+  }
+  return matchesProtected(abs) || (canonical !== abs && matchesProtected(canonical));
 }
 
 export function assertPathAllowed(filePath: string, cwd: string, allowlist: string[] = []): void {

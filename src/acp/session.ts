@@ -51,6 +51,8 @@ export interface AppliedTabState {
   mention: string;
 }
 
+export type PermissionDecision = "allow_once" | "allow_always" | "reject_once" | "reject_always";
+
 export interface SessionCreateOptions {
   sessionId?: string;
   cwd: string;
@@ -65,7 +67,7 @@ export interface SessionCreateOptions {
   mcpServers?: AcpMcpServerEntry[];
   permissionMode?: string;
   delegationDepth?: number;
-  threadId?: string;
+  threadId?: string | null;
   config: AppConfig;
   emitUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
   askPermission?: (
@@ -74,10 +76,20 @@ export interface SessionCreateOptions {
     args: Record<string, unknown>,
     toolCallId?: string,
     signal?: AbortSignal,
-  ) => Promise<boolean>;
+  ) => Promise<PermissionDecision | boolean>;
 }
 
-export type AcpToolKind = "read" | "edit" | "delete" | "move" | "search" | "execute" | "think" | "fetch" | "other";
+export type AcpToolKind =
+  | "read"
+  | "edit"
+  | "delete"
+  | "move"
+  | "search"
+  | "execute"
+  | "think"
+  | "fetch"
+  | "switch_mode"
+  | "other";
 
 const MAX_PRE_EDIT_BYTES = 256 * 1024;
 
@@ -138,17 +150,38 @@ export function describeToolCall(
   if (toolName === "edit") {
     const edits = Array.isArray(args.edits) ? (args.edits as Array<{ oldText?: string; newText?: string }>) : [];
     const abs = pathArg ? resolveLoc(pathArg).path : undefined;
-    const diffs =
-      !opts?.omitDiff && abs
-        ? edits
-            .filter((e) => typeof e?.newText === "string")
-            .map((e) => ({
-              type: "diff",
-              path: abs,
-              ...(typeof e.oldText === "string" ? { oldText: e.oldText } : {}),
-              newText: e.newText!,
-            }))
-        : [];
+    let diffs: Array<Record<string, unknown>> = [];
+    if (!opts?.omitDiff && abs && edits.length > 0) {
+      if (opts?.preEditText !== undefined) {
+        let updated = opts.preEditText;
+        let allApplied = true;
+        for (const e of edits) {
+          if (typeof e?.oldText !== "string" || typeof e?.newText !== "string") {
+            allApplied = false;
+            break;
+          }
+          const idx = updated.indexOf(e.oldText);
+          if (idx < 0) {
+            allApplied = false;
+            break;
+          }
+          updated = updated.slice(0, idx) + e.newText + updated.slice(idx + e.oldText.length);
+        }
+        if (allApplied) {
+          diffs = [{ type: "diff", path: abs, oldText: opts.preEditText, newText: updated }];
+        }
+      }
+      if (diffs.length === 0) {
+        diffs = edits
+          .filter((e) => typeof e?.newText === "string")
+          .map((e) => ({
+            type: "diff",
+            path: abs,
+            ...(typeof e.oldText === "string" ? { oldText: e.oldText } : {}),
+            newText: e.newText!,
+          }));
+      }
+    }
     return {
       kind: "edit",
       title: pathArg ? `Edit ${pathArg}` : "Edit file",
@@ -241,9 +274,11 @@ export class SessionContext implements McpSessionLike {
   pendingModeHandoff: { fromMode: InteractionMode; toMode: InteractionMode } | null = null;
   pendingHandoffReason: HandoffReason | null = null;
   inheritedFromThread = false;
+  cancelEpoch = 0;
   readonly conversationSlots = new Map<string, ConversationSlot>();
 
   private readonly explicitMcpServers: boolean;
+  private readonly permissionDecisions = new Map<string, "allow" | "reject">();
   private lastLiveUsageEmitAt = 0;
   private lastRenamedT3Title: string | null = null;
 
@@ -275,9 +310,13 @@ export class SessionContext implements McpSessionLike {
     this.sessionId = sessionId;
     this.cwd = opts.cwd;
     this.explicitMcpServers = Boolean(opts.mcpServers && opts.mcpServers.length > 0);
-    this.threadId = opts.threadId ?? process.env.T3CODE_THREAD_ID ?? null;
+    // Explicit `null` (e.g. session/fork without a new threadId) must NOT fall back to process.env.T3CODE_THREAD_ID.
+    this.threadId = opts.threadId !== undefined ? opts.threadId : (process.env.T3CODE_THREAD_ID ?? null);
     this.delegationDepth = opts.delegationDepth ?? Number(process.env.GEMINI_ACP_DELEGATION_DEPTH ?? 0);
-    this.permissionMode = opts.permissionMode ?? process.env.GEMINI_ACP_PERMISSION_MODE ?? "full-access";
+    this.permissionMode =
+      opts.permissionMode ??
+      process.env.GEMINI_ACP_PERMISSION_MODE ??
+      (this.explicitMcpServers ? "client-boundary" : "full-access");
     this.model = resolveModelSpec(opts.modelId);
     this.interactionMode = opts.interactionMode ?? this.model.interactionMode;
     this.thinkingLevel = opts.thinkingLevel ? resolveThinkingLevel(opts.thinkingLevel) : "medium";
@@ -450,6 +489,28 @@ export class SessionContext implements McpSessionLike {
     };
   }
 
+  toModeConfigOption() {
+    return {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select" as const,
+      currentValue: this.interactionMode,
+      options: [
+        { value: "chat", name: "Chat Mode", description: "Fast everyday coding with Neon / Helium" },
+        { value: "task", name: "Task Mode", description: "Cloud microVM + remote browser with Argon" },
+      ],
+    };
+  }
+
+  toConfigOptions() {
+    const opts: Array<Record<string, unknown>> = [this.toModeConfigOption(), this.toModelConfigOption()];
+    if (this.interactionMode === "chat") {
+      opts.push(this.toThinkingConfigOption());
+    }
+    return opts;
+  }
+
   getUserMcpConfigs(): UserMcpServerConfig[] {
     return this.userMcp.getConfigs();
   }
@@ -548,7 +609,25 @@ export class SessionContext implements McpSessionLike {
     toolCallId?: string,
   ): Promise<boolean> {
     if (this.permissionMode === "full-access" || !this.askPermission) return true;
-    return this.askPermission(this.sessionId, toolName, args, toolCallId, this.abortController?.signal);
+    const cached = this.permissionDecisions.get(toolName);
+    if (cached === "allow") return true;
+    if (cached === "reject") return false;
+    const decision = await this.askPermission(
+      this.sessionId,
+      toolName,
+      args,
+      toolCallId,
+      this.abortController?.signal,
+    );
+    if (decision === "allow_always") {
+      this.permissionDecisions.set(toolName, "allow");
+      return true;
+    }
+    if (decision === "reject_always") {
+      this.permissionDecisions.set(toolName, "reject");
+      return false;
+    }
+    return decision === true || decision === "allow_once";
   }
 
   onToolStart(event: {
@@ -556,10 +635,11 @@ export class SessionContext implements McpSessionLike {
     toolName: string;
     target?: McpToolTarget;
     args: Record<string, unknown>;
+    status?: "pending" | "in_progress";
   }): void {
     this.inFlightToolCalls += 1;
     let preEditText: string | undefined;
-    if (event.toolName === "write" && typeof event.args.path === "string") {
+    if ((event.toolName === "write" || event.toolName === "edit") && typeof event.args.path === "string") {
       preEditText = readPreEditText(event.args.path, this.cwd);
       if (preEditText !== undefined) {
         this.preEditByToolCall.set(event.toolCallId, preEditText);
@@ -572,13 +652,22 @@ export class SessionContext implements McpSessionLike {
     this.emitUpdate?.(this.sessionId, {
       sessionUpdate: "tool_call",
       toolCallId: event.toolCallId,
+      name: event.toolName,
       title: desc.title,
       kind: desc.kind,
-      status: "in_progress",
+      status: event.status ?? "in_progress",
       ...(desc.locations ? { locations: desc.locations } : {}),
       ...(desc.content ? { content: desc.content } : {}),
       ...(desc._meta ? { _meta: desc._meta } : {}),
       rawInput: event.args,
+    });
+  }
+
+  onToolApproved(toolCallId: string): void {
+    this.emitUpdate?.(this.sessionId, {
+      sessionUpdate: "tool_call_update",
+      toolCallId,
+      status: "in_progress",
     });
   }
 
@@ -638,11 +727,18 @@ export class SessionContext implements McpSessionLike {
         : clipped;
 
     if (event.toolCallId) {
+      const content = desc.content
+        ? desc.content
+        : event.isError
+          ? []
+          : clipped.length > 0
+            ? [{ type: "content", content: { type: "text", text: clipped } }]
+            : undefined;
       this.emitUpdate?.(this.sessionId, {
         sessionUpdate: "tool_call_update",
         toolCallId: event.toolCallId,
         status,
-        ...(desc.content ? { content: desc.content } : event.isError ? { content: [] } : {}),
+        ...(content !== undefined ? { content } : {}),
         ...(desc._meta ? { _meta: desc._meta } : {}),
         rawOutput,
       });
@@ -768,6 +864,7 @@ export class SessionContext implements McpSessionLike {
     this.cancel();
     this.cleanupPendingImages();
     this.codemodeStore.clear();
+    this.permissionDecisions.clear();
     this.userMcp.dispose();
     this.piBridge.dispose();
   }

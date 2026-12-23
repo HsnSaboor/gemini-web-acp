@@ -1,8 +1,9 @@
+import { isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
-import { loadAccounts, MODEL_SPECS, logStderr, type AppConfig } from "../config.ts";
+import { loadAccounts, MODEL_SPEC_BY_ID, MODEL_SPECS, THINKING_LEVELS, logStderr, type AppConfig } from "../config.ts";
 import type { TurnStatus, TelemetryDB } from "../telemetry/db.ts";
 import { countTokens } from "../telemetry/tokenizer.ts";
-import { SessionContext } from "./session.ts";
+import { describeToolCall, SessionContext, type PermissionDecision } from "./session.ts";
 import { unlinkSync } from "node:fs";
 import { buildTurn1ContextBlock } from "./context.ts";
 import {
@@ -75,6 +76,17 @@ export interface AcpServerOptions {
   onSessionUnregistered?: (sessionId: string) => Promise<void> | void;
 }
 
+export class RpcError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+    readonly data?: unknown,
+  ) {
+    super(message);
+    this.name = "RpcError";
+  }
+}
+
 /**
  * ACP v1 stdio JSON-RPC 2.0 server.
  * Diagnostic logs ALWAYS go to stderr so stdout remains pure newline-delimited JSON-RPC.
@@ -82,6 +94,8 @@ export interface AcpServerOptions {
 export class AcpServer {
   readonly sessions = new Map<string, SessionContext>();
   private lastSessionId: string | null = null;
+  private clientCapabilities: Record<string, unknown> | null = null;
+  private clientInfo: Record<string, unknown> | null = null;
   private nextOutboundId = 1;
   private readonly pendingOutbound = new Map<
     string | number,
@@ -149,9 +163,14 @@ export class AcpServer {
       if (this.lastSessionId === sid) {
         this.lastSessionId = [...this.sessions.keys()].at(-1) ?? null;
       }
+      session.cancelEpoch += 1;
       this.rejectPendingPermissions(sid, "Session closed");
       session.cancel();
       await this.executor.cancelTurn?.(session).catch(() => {});
+      const pendingQueue = this.sessionPromptQueues.get(sid);
+      if (pendingQueue) {
+        await Promise.race([pendingQueue.catch(() => {}), new Promise((r) => setTimeout(r, 1500))]);
+      }
       await this.executor.onSessionClosed?.(session).catch(() => {});
       await this.onSessionUnregistered?.(sid);
       session.dispose();
@@ -167,13 +186,16 @@ export class AcpServer {
     args: Record<string, unknown>,
     toolCallId?: string,
     signal?: AbortSignal,
-  ): Promise<boolean> {
-    if (signal?.aborted) return false;
+  ): Promise<PermissionDecision> {
+    if (signal?.aborted) return "reject_once";
     const id = `perm-${this.nextOutboundId++}`;
     const correlatedId = toolCallId ?? id;
+    const session = this.sessions.get(sessionId);
+    const desc = describeToolCall(toolName, args, session?.cwd ?? process.cwd());
     const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
       const onAbort = () => {
         if (this.pendingOutbound.delete(id)) {
+          this.send({ method: "$/cancel_request", params: { requestId: id } });
           reject(new Error("Permission request cancelled"));
         }
       };
@@ -196,19 +218,34 @@ export class AcpServer {
           sessionId,
           toolCall: {
             toolCallId: correlatedId,
-            title: toolName,
-            kind: toolName === "bash" || toolName === "bash_kill" ? "execute" : "edit",
+            name: toolName,
+            title: desc.title,
+            kind: desc.kind,
+            ...(desc.locations ? { locations: desc.locations } : {}),
+            ...(desc.content ? { content: desc.content } : {}),
             rawInput: args,
           },
           options: [
             { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "allow_always", name: "Allow Always", kind: "allow_always" },
             { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+            { optionId: "reject_always", name: "Deny Always", kind: "reject_always" },
           ],
         },
       });
     });
     const outcome = response.outcome as { outcome?: string; optionId?: string } | undefined;
-    return outcome?.outcome === "selected" && outcome.optionId === "allow_once";
+    if (outcome?.outcome === "selected") {
+      if (
+        outcome.optionId === "allow_once" ||
+        outcome.optionId === "allow_always" ||
+        outcome.optionId === "reject_once" ||
+        outcome.optionId === "reject_always"
+      ) {
+        return outcome.optionId;
+      }
+    }
+    return "reject_once";
   }
 
   async handleMessage(msg: JsonRpcRequest): Promise<void> {
@@ -228,18 +265,50 @@ export class AcpServer {
     const params = (msg.params ?? {}) as Record<string, unknown>;
 
     try {
+      if (method === "$/cancel_request") {
+        // Notification from client cancelling an in-flight request; acknowledge silently.
+        const reqId = params.requestId as string | number | undefined;
+        if (reqId !== undefined) {
+          const waiter = this.pendingOutbound.get(reqId);
+          if (waiter) {
+            this.pendingOutbound.delete(reqId);
+            waiter.reject(new Error("Cancelled by $/cancel_request"));
+          }
+        }
+        return;
+      }
+
       if (method === "initialize") {
+        let negotiatedVersion = 1;
+        if (params.protocolVersion !== undefined) {
+          if (typeof params.protocolVersion !== "number" || !Number.isInteger(params.protocolVersion)) {
+            throw new RpcError(-32602, "protocolVersion must be an integer");
+          }
+          if (params.protocolVersion < 1) {
+            throw new RpcError(-32022, `Unsupported protocolVersion: ${params.protocolVersion}`, {
+              requested: params.protocolVersion,
+              supported: [1],
+            });
+          }
+          negotiatedVersion = Math.min(params.protocolVersion, 1);
+        }
+        if (params.clientCapabilities && typeof params.clientCapabilities === "object") {
+          this.clientCapabilities = params.clientCapabilities as Record<string, unknown>;
+        }
+        if (params.clientInfo && typeof params.clientInfo === "object") {
+          this.clientInfo = params.clientInfo as Record<string, unknown>;
+        }
         // Advertise http: true, acp: false to avoid T3 Code issue #30013 (pre-1.10 MCP-over-ACP bug).
         this.send({
           id,
           result: {
-            protocolVersion: 1,
-            agentInfo: { name: "gemini-web-acp", version: "0.1.0" },
+            protocolVersion: negotiatedVersion,
+            agentInfo: { name: "gemini-web-acp", title: "Gemini Web ACP", version: "0.1.0" },
             agentCapabilities: {
               loadSession: true,
-              promptCapabilities: { embeddedContext: true, image: true, audio: true },
-              mcpCapabilities: { http: true, acp: false },
-              sessionCapabilities: { setTitle: {}, close: {}, resume: {}, list: {}, delete: {}, fork: {} },
+              promptCapabilities: { embeddedContext: true, image: true, audio: false },
+              mcpCapabilities: { http: true, sse: false, acp: false },
+              sessionCapabilities: { title: {}, close: {}, resume: {}, list: {}, delete: {}, fork: {} },
             },
             authMethods: [],
             availableModels: MODEL_SPECS.map((m) => ({
@@ -252,8 +321,19 @@ export class AcpServer {
         return;
       }
 
+      if (method === "authenticate") {
+        const methodId = typeof params.methodId === "string" ? params.methodId.trim() : "";
+        if (!methodId) {
+          throw new RpcError(-32602, "Missing methodId");
+        }
+        throw new RpcError(-32602, `Unsupported authentication method: ${methodId}`);
+      }
+
       if (method === "session/new") {
         const p = params as unknown as AcpNewSessionParams;
+        if (typeof p.cwd === "string" && p.cwd && !isAbsolute(p.cwd)) {
+          throw new RpcError(-32602, `cwd must be an absolute path: ${p.cwd}`);
+        }
         const cwd = typeof p.cwd === "string" && p.cwd ? p.cwd : process.cwd();
         const session = await SessionContext.create({
           cwd,
@@ -292,7 +372,7 @@ export class AcpServer {
             sessionId: session.sessionId,
             modes: session.toModeState(),
             models: session.toModelsState(),
-            configOptions: [session.toModelConfigOption(), session.toThinkingConfigOption()],
+            configOptions: session.toConfigOptions(),
           },
         });
         this.emitAvailableCommands(session);
@@ -302,17 +382,18 @@ export class AcpServer {
       if (method === "session/load" || method === "session/resume") {
         const sid = typeof params.sessionId === "string" ? params.sessionId : "";
         if (!sid) {
-          this.send({ id, error: { code: -32602, message: "Missing sessionId" } });
-          return;
+          throw new RpcError(-32602, "Missing sessionId");
+        }
+        const p = params as unknown as AcpNewSessionParams;
+        if (typeof p.cwd === "string" && p.cwd && !isAbsolute(p.cwd)) {
+          throw new RpcError(-32602, `cwd must be an absolute path: ${p.cwd}`);
         }
         let session = this.sessions.get(sid) ?? null;
         if (!session) {
           const saved = this.telemetry.getSession(sid);
           if (!saved) {
-            this.send({ id, error: { code: -32002, message: `Session not found: ${sid}` } });
-            return;
+            throw new RpcError(-32002, `Session not found: ${sid}`, { sessionId: sid });
           }
-          const p = params as unknown as AcpNewSessionParams;
           session = await SessionContext.create({
             sessionId: saved.session_id,
             cwd: typeof p.cwd === "string" && p.cwd ? p.cwd : saved.cwd,
@@ -349,25 +430,8 @@ export class AcpServer {
         this.lastSessionId = session.sessionId;
         this.persistSession(session);
         await this.onSessionRegistered?.(session.sessionId);
-        this.send({
-          id,
-          result: {
-            sessionId: session.sessionId,
-            modes: session.toModeState(),
-            models: session.toModelsState(),
-            configOptions: [session.toModelConfigOption(), session.toThinkingConfigOption()],
-          },
-        });
-        this.emitAvailableCommands(session);
-        if (session.title) {
-          this.emitSessionUpdate(session.sessionId, {
-            sessionUpdate: "session_info_update",
-            title: session.title,
-            updatedAt: new Date().toISOString(),
-          });
-        }
-        // Per ACP spec, session/load replays prior conversation messages so clients/other harnesses
-        // can reconstruct full context seamlessly.
+        // Per ACP spec, session/load MUST replay prior conversation messages via session/update
+        // notifications BEFORE sending the LoadSessionResponse.
         if (method === "session/load") {
           const history = this.telemetry.getSessionMessages(session.sessionId, 100);
           for (const entry of history) {
@@ -378,29 +442,54 @@ export class AcpServer {
             });
           }
         }
-        if (session.cumulativeContextTokens > 0) {
+        this.send({
+          id,
+          result: {
+            modes: session.toModeState(),
+            models: session.toModelsState(),
+            configOptions: session.toConfigOptions(),
+          },
+        });
+        this.emitAvailableCommands(session);
+        if (session.title) {
           this.emitSessionUpdate(session.sessionId, {
-            sessionUpdate: "usage_update",
-            used: Math.floor(session.cumulativeContextTokens),
-            size: 1_048_576,
-            cost: { amount: 0, currency: "USD" },
+            sessionUpdate: "session_info_update",
+            title: session.title,
+            updatedAt: new Date().toISOString(),
           });
+        }
+        if (session.cumulativeContextTokens > 0) {
+          this.emitUsageUpdate(session);
         }
         return;
       }
 
       if (method === "session/list") {
         const cwdFilter = typeof params.cwd === "string" && params.cwd ? params.cwd : undefined;
-        const rows = this.telemetry.listSessions(cwdFilter);
+        if (cwdFilter && !isAbsolute(cwdFilter)) {
+          throw new RpcError(-32602, `cwd must be an absolute path: ${cwdFilter}`);
+        }
+        let offset = 0;
+        if (params.cursor !== undefined && params.cursor !== null) {
+          if (typeof params.cursor !== "string" || !/^\d+$/.test(params.cursor)) {
+            throw new RpcError(-32602, `Invalid cursor: ${String(params.cursor)}`);
+          }
+          offset = Number.parseInt(params.cursor, 10);
+        }
+        const pageSize = 50;
+        const rows = this.telemetry.listSessions(cwdFilter, pageSize + 1, offset);
+        const hasMore = rows.length > pageSize;
+        const page = hasMore ? rows.slice(0, pageSize) : rows;
         this.send({
           id,
           result: {
-            sessions: rows.map((r) => ({
+            sessions: page.map((r) => ({
               sessionId: r.session_id,
               cwd: r.cwd,
               ...(r.title ? { title: r.title } : {}),
               ...(r.updated_at ? { updatedAt: r.updated_at } : {}),
             })),
+            ...(hasMore ? { nextCursor: String(offset + pageSize) } : {}),
           },
         });
         return;
@@ -409,8 +498,7 @@ export class AcpServer {
       if (method === "session/delete") {
         const sid = typeof params.sessionId === "string" ? params.sessionId : "";
         if (!sid) {
-          this.send({ id, error: { code: -32602, message: "Missing sessionId" } });
-          return;
+          throw new RpcError(-32602, "Missing sessionId");
         }
         await this.teardownSession(sid, { deleteTelemetry: true });
         this.send({ id, result: {} });
@@ -420,16 +508,17 @@ export class AcpServer {
       if (method === "session/fork") {
         const sid = typeof params.sessionId === "string" ? params.sessionId : "";
         if (!sid) {
-          this.send({ id, error: { code: -32602, message: "Missing sessionId" } });
-          return;
+          throw new RpcError(-32602, "Missing sessionId");
+        }
+        const p = params as unknown as AcpNewSessionParams;
+        if (typeof p.cwd === "string" && p.cwd && !isAbsolute(p.cwd)) {
+          throw new RpcError(-32602, `cwd must be an absolute path: ${p.cwd}`);
         }
         const source = this.sessions.get(sid) ?? null;
         const saved = source ? null : this.telemetry.getSession(sid);
         if (!source && !saved) {
-          this.send({ id, error: { code: -32002, message: `Session not found: ${sid}` } });
-          return;
+          throw new RpcError(-32002, `Session not found: ${sid}`, { sessionId: sid });
         }
-        const p = params as unknown as AcpNewSessionParams;
         const sourceHistory = this.telemetry.getSessionMessages(sid, 100);
         const forked = await SessionContext.create({
           cwd: typeof p.cwd === "string" && p.cwd ? p.cwd : (source?.cwd ?? saved?.cwd ?? process.cwd()),
@@ -445,7 +534,8 @@ export class AcpServer {
           mcpServers: p.mcpServers,
           permissionMode: p.permissionMode ?? source?.permissionMode,
           delegationDepth: p.delegationDepth ?? source?.delegationDepth,
-          threadId: p.threadId,
+          // Explicit null prevents inheriting the parent process's T3CODE_THREAD_ID env var.
+          threadId: typeof p.threadId === "string" ? p.threadId : null,
           config: this.config,
           emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
           askPermission: (sId, toolName, args, tcId, sig) => this.requestPermission(sId, toolName, args, tcId, sig),
@@ -472,7 +562,7 @@ export class AcpServer {
             sessionId: forked.sessionId,
             modes: forked.toModeState(),
             models: forked.toModelsState(),
-            configOptions: [forked.toModelConfigOption(), forked.toThinkingConfigOption()],
+            configOptions: forked.toConfigOptions(),
           },
         });
         this.emitAvailableCommands(forked);
@@ -481,13 +571,13 @@ export class AcpServer {
 
       if (method === "session/set_mode") {
         const session = this.requireSession(params.sessionId);
-        if (typeof params.modeId !== "string" || !params.modeId.trim()) {
-          this.send({ id, error: { code: -32602, message: "Missing modeId" } });
-          return;
+        if (typeof params.modeId !== "string" || (params.modeId !== "chat" && params.modeId !== "task")) {
+          throw new RpcError(-32602, `Invalid modeId: ${String(params.modeId ?? "")}`);
         }
+        const prevMode = session.interactionMode;
         session.setMode(params.modeId);
         this.persistSession(session);
-        this.emitSessionStateUpdates(session);
+        this.emitSessionStateUpdates(session, prevMode);
         this.send({ id, result: {} });
         return;
       }
@@ -500,62 +590,87 @@ export class AcpServer {
             : typeof params.model === "string"
               ? params.model
               : "";
-        if (!modelId) {
-          this.send({ id, error: { code: -32602, message: "Missing modelId" } });
-          return;
+        if (!modelId || !MODEL_SPEC_BY_ID.has(modelId)) {
+          throw new RpcError(-32602, `Unknown modelId: ${modelId || "(missing)"}`);
         }
+        const prevMode = session.interactionMode;
         session.setModel(modelId);
         this.persistSession(session);
-        this.emitSessionStateUpdates(session);
+        this.emitSessionStateUpdates(session, prevMode);
         this.send({ id, result: {} });
         return;
       }
 
       if (method === "session/set_config_option") {
         const session = this.requireSession(params.sessionId);
-        if (params.configId === "model" && typeof params.value === "string") {
-          session.setModel(params.value);
-        } else if (
-          (params.configId === "mode" || params.configId === "_t3/session-mode") &&
-          typeof params.value === "string"
-        ) {
-          session.setMode(params.value);
-        } else if (
-          (params.configId === "thinking" || params.configId === "reasoning" || params.configId === "thought_level") &&
-          typeof params.value === "string"
-        ) {
-          session.setThinkingLevel(params.value);
+        const configId = typeof params.configId === "string" ? params.configId : "";
+        const value = typeof params.value === "string" ? params.value : "";
+        const prevMode = session.interactionMode;
+        if (configId === "model") {
+          if (!MODEL_SPEC_BY_ID.has(value)) {
+            throw new RpcError(-32602, `Unknown model value: ${value}`);
+          }
+          session.setModel(value);
+        } else if (configId === "mode" || configId === "_t3/session-mode") {
+          if (value !== "chat" && value !== "task") {
+            throw new RpcError(-32602, `Invalid mode value: ${value}`);
+          }
+          session.setMode(value);
+        } else if (configId === "thinking" || configId === "reasoning" || configId === "thought_level") {
+          const norm = value.trim().toLowerCase();
+          if (!(THINKING_LEVELS as readonly string[]).includes(norm)) {
+            throw new RpcError(-32602, `Invalid thinking level: ${value}`);
+          }
+          session.setThinkingLevel(norm);
+        } else {
+          throw new RpcError(-32602, `Unknown configId: ${configId}`);
         }
         this.persistSession(session);
-        this.emitSessionStateUpdates(session);
+        this.emitSessionStateUpdates(session, prevMode);
         this.send({
           id,
           result: {
-            configOptions: [session.toModelConfigOption(), session.toThinkingConfigOption()],
+            configOptions: session.toConfigOptions(),
           },
         });
         return;
       }
 
       if (method === "session/set_title") {
-        const session = this.requireSession(params.sessionId);
-        session.title = typeof params.title === "string" ? params.title : null;
-        session.titleLockedByClient = Boolean(session.title);
-        this.persistSession(session);
-        this.emitSessionUpdate(session.sessionId, {
-          sessionUpdate: "session_info_update",
-          title: session.title,
-          updatedAt: new Date().toISOString(),
-        });
-        this.send({ id, result: {} });
+        const sid = typeof params.sessionId === "string" ? params.sessionId : "";
+        if (!sid) {
+          throw new RpcError(-32602, "Missing or invalid sessionId");
+        }
+        if (typeof params.title !== "string") {
+          throw new RpcError(-32602, "title must be a string");
+        }
+        const nextTitle = params.title;
+        const session = this.sessions.get(sid);
+        if (session) {
+          session.title = nextTitle || null;
+          session.titleLockedByClient = Boolean(session.title);
+          this.persistSession(session);
+          this.emitSessionUpdate(session.sessionId, {
+            sessionUpdate: "session_info_update",
+            title: session.title,
+            updatedAt: new Date().toISOString(),
+          });
+          this.send({ id, result: { title: nextTitle } });
+          return;
+        }
+        const saved = this.telemetry.getSession(sid);
+        if (!saved) {
+          throw new RpcError(-32002, `Session not found: ${sid}`, { sessionId: sid });
+        }
+        this.telemetry.updateSessionTitle(sid, nextTitle || null);
+        this.send({ id, result: { title: nextTitle } });
         return;
       }
 
       if (method === "session/close") {
         const sid = typeof params.sessionId === "string" ? params.sessionId : "";
         if (!sid) {
-          this.send({ id, error: { code: -32602, message: "Missing sessionId" } });
-          return;
+          throw new RpcError(-32602, "Missing sessionId");
         }
         await this.teardownSession(sid);
         this.send({ id, result: {} });
@@ -563,10 +678,10 @@ export class AcpServer {
       }
 
       if (method === "session/cancel") {
-        const session = this.getSession(
-          typeof params.sessionId === "string" ? params.sessionId : undefined,
-        );
+        const sid = typeof params.sessionId === "string" ? params.sessionId : "";
+        const session = sid ? (this.sessions.get(sid) ?? null) : null;
         if (session) {
+          session.cancelEpoch += 1;
           this.rejectPendingPermissions(session.sessionId, "Turn cancelled");
           session.cancel();
           await this.executor.cancelTurn?.(session);
@@ -577,8 +692,22 @@ export class AcpServer {
 
       if (method === "session/prompt") {
         const p = params as unknown as AcpPromptParams;
+        if (!Array.isArray(p.prompt)) {
+          throw new RpcError(-32602, "prompt must be an array of ContentBlock");
+        }
         const session = this.requireSession(p.sessionId);
+        const enqueuedEpoch = session.cancelEpoch;
         await this.enqueueSessionPrompt(session.sessionId, async () => {
+          if (session.cancelEpoch !== enqueuedEpoch || !this.sessions.has(session.sessionId)) {
+            this.send({
+              id,
+              result: {
+                stopReason: "cancelled",
+                usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+              },
+            });
+            return;
+          }
           await this.handlePromptTurn(id, session, p);
         });
         return;
@@ -590,7 +719,18 @@ export class AcpServer {
     } catch (err) {
       logStderr("acp", `Error handling ${method}: ${String(err)}`);
       if (id !== null) {
-        this.send({ id, error: { code: -32603, message: String(err) } });
+        if (err instanceof RpcError) {
+          this.send({
+            id,
+            error: {
+              code: err.code,
+              message: err.message,
+              ...(err.data !== undefined ? { data: err.data } : {}),
+            },
+          });
+        } else {
+          this.send({ id, error: { code: -32603, message: String(err) } });
+        }
       }
     }
   }
@@ -654,7 +794,23 @@ export class AcpServer {
         const summary = (
           turn.textOutputChunks.length > 0 ? turn.textOutputChunks.join("") : sumResult.text
         ).trim();
-        if (!summary || sumResult.status === "cancelled" || sumResult.status === "error") {
+        if (sumResult.status === "cancelled" || session.abortController?.signal.aborted) {
+          this.emitSessionUpdate(session.sessionId, {
+            sessionUpdate: "compaction_update",
+            compactionId,
+            status: "failed",
+            error: "Compaction cancelled",
+          });
+          this.send({
+            id,
+            result: {
+              stopReason: "cancelled",
+              usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            },
+          });
+          return;
+        }
+        if (!summary || sumResult.status === "error") {
           throw new Error(sumResult.errorMessage || "Compaction summary failed");
         }
         const textOutputTokens = countTokens(summary);
@@ -671,11 +827,7 @@ export class AcpServer {
           status: "completed",
           summary: [{ type: "text", text: summary }],
         });
-        this.emitSessionUpdate(session.sessionId, {
-          sessionUpdate: "usage_update",
-          used: session.cumulativeContextTokens,
-          size: 1_048_576,
-        });
+        this.emitUsageUpdate(session);
         this.send({
           id,
           result: {
@@ -689,19 +841,30 @@ export class AcpServer {
           },
         });
       } catch (err) {
+        const aborted = session.abortController?.signal.aborted;
         this.emitSessionUpdate(session.sessionId, {
           sessionUpdate: "compaction_update",
           compactionId,
           status: "failed",
           error: String(err),
         });
-        this.send({
-          id,
-          result: {
-            stopReason: "end_turn",
-            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-          },
-        });
+        if (aborted) {
+          this.send({
+            id,
+            result: {
+              stopReason: "cancelled",
+              usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            },
+          });
+        } else {
+          this.send({
+            id,
+            error: {
+              code: -32603,
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
       } finally {
         session.endTurn();
       }
@@ -914,9 +1077,14 @@ export class AcpServer {
         }
       }
 
-      // Surface turn results when nothing streamed (e.g. rate-limit/sandbox/error statuses), so
-      // T3 Code never shows an empty assistant turn when a turn ends without chunks.
-      if (turn.textOutputChunks.length === 0 && result.text.trim().length > 0) {
+      // If a turn failed outright (error / sandbox_full / rate_limited) before streaming any
+      // assistant text, record telemetry and return a JSON-RPC error instead of stopReason:
+      // "end_turn" or "refusal" (which T3 Code misinterprets as a completed turn or refusal).
+      const failedWithoutStream =
+        (result.status === "error" || result.status === "sandbox_full" || result.status === "rate_limited") &&
+        turn.textOutputChunks.length === 0;
+
+      if (!failedWithoutStream && turn.textOutputChunks.length === 0 && result.text.trim().length > 0) {
         turn.textOutputChunks.push(result.text);
         this.emitSessionUpdate(session.sessionId, {
           sessionUpdate: "agent_message_chunk",
@@ -1073,19 +1241,21 @@ export class AcpServer {
         1_048_576,
         session.cumulativeContextTokens + totalInputTokens + totalOutputTokens,
       );
-      this.emitSessionUpdate(session.sessionId, {
-        sessionUpdate: "usage_update",
-        used: Math.floor(session.cumulativeContextTokens),
-        size: 1_048_576,
-        cost: { amount: 0, currency: "USD" },
-      });
+      this.emitUsageUpdate(session);
 
-      const stopReason =
-        result.status === "cancelled"
-          ? "cancelled"
-          : result.status === "rate_limited"
-            ? "refusal"
-            : "end_turn";
+      if (failedWithoutStream) {
+        this.send({
+          id,
+          error: {
+            code: result.status === "rate_limited" ? -32003 : -32603,
+            message: result.errorMessage || result.text.trim() || `Turn failed (${result.status})`,
+            data: { status: result.status, accountId: result.accountId },
+          },
+        });
+        return;
+      }
+
+      const stopReason = result.status === "cancelled" ? "cancelled" : "end_turn";
 
       const standardUsage = {
         inputTokens: totalInputTokens,
@@ -1198,46 +1368,47 @@ export class AcpServer {
     });
   }
 
+  private emitUsageUpdate(session: SessionContext): void {
+    this.emitSessionUpdate(session.sessionId, {
+      sessionUpdate: "usage_update",
+      used: Math.floor(session.cumulativeContextTokens),
+      size: 1_048_576,
+      cost: { amount: 0, currency: "USD" },
+    });
+  }
+
   private emitNotice(sessionId: string, notice: string | NoticePayload): void {
     const payload: NoticePayload = typeof notice === "string" ? { severity: "info", title: notice } : notice;
+    const title = payload.title.trim();
+    if (!title) return;
     const severity = payload.severity ?? "info";
     this.emitSessionUpdate(sessionId, {
       sessionUpdate: "notice",
       severity,
-      title: payload.title,
+      title,
       ...(payload.description ? { description: payload.description } : {}),
     });
-    // T3 Code ACP runtimes currently ignore `notice` updates; mirror operational notices as a
-    // completed work-log tool_call so users still see rotations / upload / transport warnings.
-    if (severity !== "info") {
-      this.emitSessionUpdate(sessionId, {
-        sessionUpdate: "tool_call",
-        toolCallId: `gwa-notice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        title: `${severity === "error" ? "⚠" : "ℹ"} ${payload.title}`.slice(0, 160),
-        kind: "other",
-        status: "completed",
-        rawOutput: payload.description ?? payload.title,
-      });
-    }
   }
 
-  private emitSessionStateUpdates(session: SessionContext): void {
-    this.emitSessionUpdate(session.sessionId, {
-      sessionUpdate: "current_mode_update",
-      currentModeId: session.interactionMode,
-    });
+  private emitSessionStateUpdates(session: SessionContext, prevMode?: string): void {
+    if (prevMode === undefined || prevMode !== session.interactionMode) {
+      this.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "current_mode_update",
+        currentModeId: session.interactionMode,
+      });
+    }
     this.emitSessionUpdate(session.sessionId, {
       sessionUpdate: "config_option_update",
-      configOptions: [session.toModelConfigOption(), session.toThinkingConfigOption()],
+      configOptions: session.toConfigOptions(),
     });
   }
 
   private requireSession(sessionId: unknown): SessionContext {
-    if (typeof sessionId !== "string") {
-      throw new Error("Missing or invalid sessionId");
+    if (typeof sessionId !== "string" || !sessionId.trim()) {
+      throw new RpcError(-32602, "Missing or invalid sessionId");
     }
     const session = this.sessions.get(sessionId);
-    if (!session) throw new Error(`Unknown sessionId: ${sessionId}`);
+    if (!session) throw new RpcError(-32002, `Session not found: ${sessionId}`, { sessionId });
     return session;
   }
 
@@ -1247,13 +1418,18 @@ export class AcpServer {
     for await (const line of rl) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      let msg: JsonRpcRequest;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(trimmed) as JsonRpcRequest;
+        parsed = JSON.parse(trimmed);
       } catch {
         this.send({ id: null, error: { code: -32700, message: "Parse error" } });
         continue;
       }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || (parsed as { jsonrpc?: unknown }).jsonrpc !== "2.0") {
+        this.send({ id: null, error: { code: -32600, message: "Invalid Request" } });
+        continue;
+      }
+      const msg = parsed as JsonRpcRequest;
       // Run non-blocking so session/cancel and outbound permission responses are processed immediately.
       const p = this.handleMessage(msg).finally(() => inFlight.delete(p));
       inFlight.add(p);

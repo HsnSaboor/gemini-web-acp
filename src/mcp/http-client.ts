@@ -1,0 +1,226 @@
+import { logStderr } from "../config.ts";
+
+export interface StreamableHttpClientOptions {
+  url: string;
+  headers?: Record<string, string>;
+  clientName?: string;
+  clientVersion?: string;
+  protocolVersion?: string;
+  logTag?: string;
+}
+
+interface JsonRpcEnvelope<T = unknown> {
+  jsonrpc?: string;
+  id?: number | string | null;
+  result?: T;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+/**
+ * Parses an SSE (`text/event-stream`) response body per Streamable HTTP MCP spec:
+ * splits on blank lines, ignores non-`message` events, joins multi-line `data:` fields
+ * with `\n`, and selects the JSON-RPC envelope matching `expectedId` (falling back to
+ * the last JSON-RPC envelope when the server omits `id`).
+ */
+export function parseSseJsonRpcResponse<T>(text: string, expectedId: number | string): JsonRpcEnvelope<T> {
+  const blocks = text.split(/\r?\n\r?\n/);
+  let fallback: JsonRpcEnvelope<T> | null = null;
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    let eventType = "message";
+    const dataLines: string[] = [];
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith(":")) continue; // SSE comment
+      const colonIdx = rawLine.indexOf(":");
+      if (colonIdx === -1) continue;
+      const field = rawLine.slice(0, colonIdx).trim();
+      let value = rawLine.slice(colonIdx + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "event") {
+        eventType = value.trim() || "message";
+      } else if (field === "data") {
+        dataLines.push(value);
+      }
+    }
+    if (eventType !== "message" || dataLines.length === 0) continue;
+    const rawData = dataLines.join("\n").trim();
+    if (!rawData) continue;
+    let parsed: JsonRpcEnvelope<T>;
+    try {
+      parsed = JSON.parse(rawData) as JsonRpcEnvelope<T>;
+    } catch {
+      continue;
+    }
+    if (parsed && typeof parsed === "object") {
+      if (parsed.id === expectedId) return parsed;
+      if ("result" in parsed || "error" in parsed) fallback = parsed;
+    }
+  }
+  if (fallback) return fallback;
+  throw new Error("Empty or unparseable SSE response from MCP endpoint");
+}
+
+function combineSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeoutSignal;
+  return AbortSignal.any([signal, timeoutSignal]);
+}
+
+/**
+ * Shared Streamable HTTP MCP client (2025-06-18 / 2025-11-25) with:
+ * - single-flight `initPromise` lock + monotonic `generation` guard
+ * - full SSE event-block parser matching JSON-RPC `id`
+ * - negotiated `protocolVersion` capture from both response body and header
+ * - `AbortSignal` + timeout propagation
+ * - single automatic re-init on expired session (404 / session error), never on 401/403
+ */
+export class StreamableHttpMcpClient {
+  readonly url: string;
+  private readonly staticHeaders: Record<string, string>;
+  private readonly clientName: string;
+  private readonly clientVersion: string;
+  private readonly logTag: string;
+  private nextId = 1;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private generation = 0;
+  private sessionId: string | null = null;
+  private protocolVersion: string;
+
+  constructor(opts: StreamableHttpClientOptions) {
+    this.url = opts.url;
+    this.staticHeaders = { ...(opts.headers ?? {}) };
+    this.clientName = opts.clientName ?? "gemini-web-acp";
+    this.clientVersion = opts.clientVersion ?? "0.1.0";
+    this.protocolVersion = opts.protocolVersion ?? "2025-06-18";
+    this.logTag = opts.logTag ?? "mcp-http-client";
+  }
+
+  private buildHeaders(): Record<string, string> {
+    const h: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...this.staticHeaders,
+    };
+    if (this.sessionId) {
+      h["mcp-session-id"] = this.sessionId;
+    }
+    if (this.initialized || this.sessionId) {
+      h["mcp-protocol-version"] = this.protocolVersion;
+    }
+    return h;
+  }
+
+  private resetSession(expectedGen: number): void {
+    if (this.generation !== expectedGen) return;
+    this.generation += 1;
+    this.initialized = false;
+    this.initPromise = null;
+    this.sessionId = null;
+  }
+
+  private async rawRpc<T>(
+    method: string,
+    params: Record<string, unknown> | undefined,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    retried = false,
+  ): Promise<T> {
+    const id = this.nextId++;
+    const gen = this.generation;
+    const res = await fetch(this.url, {
+      method: "POST",
+      headers: this.buildHeaders(),
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) }),
+      signal: combineSignal(timeoutMs, signal),
+    });
+
+    const sid = res.headers.get("mcp-session-id");
+    if (sid) this.sessionId = sid;
+    const pver = res.headers.get("mcp-protocol-version");
+    if (pver) this.protocolVersion = pver;
+
+    if (!res.ok) {
+      const errBody = await res.text();
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`MCP authentication failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`);
+      }
+      if (!retried && method !== "initialize" && (res.status === 404 || /session/i.test(errBody))) {
+        logStderr(this.logTag, `MCP session expired (${res.status}); re-initializing`);
+        this.resetSession(gen);
+        await this.ensureInitialized(Math.min(timeoutMs, 10_000), signal);
+        return this.rawRpc<T>(method, params, timeoutMs, signal, true);
+      }
+      throw new Error(`MCP HTTP ${res.status}: ${errBody.slice(0, 300)}`);
+    }
+
+    const contentType = res.headers.get("content-type") ?? "";
+    const text = await res.text();
+    const payload: JsonRpcEnvelope<T> = contentType.includes("text/event-stream")
+      ? parseSseJsonRpcResponse<T>(text, id)
+      : (JSON.parse(text) as JsonRpcEnvelope<T>);
+
+    if (payload.error) {
+      if (!retried && method !== "initialize" && /session/i.test(payload.error.message)) {
+        logStderr(this.logTag, `MCP session error (${payload.error.message}); re-initializing`);
+        this.resetSession(gen);
+        await this.ensureInitialized(Math.min(timeoutMs, 10_000), signal);
+        return this.rawRpc<T>(method, params, timeoutMs, signal, true);
+      }
+      throw new Error(`MCP error ${payload.error.code}: ${payload.error.message}`);
+    }
+    return payload.result as T;
+  }
+
+  async ensureInitialized(timeoutMs = 10_000, signal?: AbortSignal): Promise<void> {
+    if (this.initialized) return;
+    if (this.initPromise) return this.initPromise;
+    const gen = this.generation;
+    const promise = (async () => {
+      const result = await this.rawRpc<{ protocolVersion?: string }>(
+        "initialize",
+        {
+          protocolVersion: this.protocolVersion,
+          capabilities: {},
+          clientInfo: { name: this.clientName, version: this.clientVersion },
+        },
+        timeoutMs,
+        signal,
+      );
+      if (result && typeof result.protocolVersion === "string" && result.protocolVersion) {
+        this.protocolVersion = result.protocolVersion;
+      }
+      if (this.generation !== gen) return;
+      this.initialized = true;
+      await fetch(this.url, {
+        method: "POST",
+        headers: this.buildHeaders(),
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        signal: combineSignal(Math.min(timeoutMs, 3_000), signal),
+      }).catch(() => {});
+    })().finally(() => {
+      if (this.initPromise === promise) {
+        this.initPromise = null;
+      }
+    });
+    this.initPromise = promise;
+    return promise;
+  }
+
+  async rpc<T>(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs = 20_000,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    await this.ensureInitialized(Math.min(timeoutMs, 10_000), signal);
+    return this.rawRpc<T>(method, params, timeoutMs, signal);
+  }
+
+  dispose(): void {
+    this.generation += 1;
+    this.initialized = false;
+    this.initPromise = null;
+    this.sessionId = null;
+  }
+}

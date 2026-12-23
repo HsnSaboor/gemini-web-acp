@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   ContentBlock,
   InitializeResponse,
@@ -71,6 +72,12 @@ const MIME_EXT: Record<string, string> = {
   "image/gif": ".gif",
   "image/jpg": ".jpg",
   "image/bmp": ".bmp",
+  "image/avif": ".avif",
+  "image/svg+xml": ".svg",
+  "application/pdf": ".pdf",
+  "text/plain": ".txt",
+  "text/markdown": ".md",
+  "application/json": ".json",
   "audio/mpeg": ".mp3",
   "audio/mp3": ".mp3",
   "audio/wav": ".wav",
@@ -79,7 +86,7 @@ const MIME_EXT: Record<string, string> = {
   "audio/webm": ".webm",
 };
 
-const IMAGE_VIDEO_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".webm", ".mov"]);
+const IMAGE_VIDEO_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".svg", ".mp4", ".webm", ".mov"]);
 const DOC_EXTS = new Set([
   ".txt", ".md", ".markdown", ".pdf", ".doc", ".docx", ".rtf", ".odt", ".pptx",
   ".csv", ".tsv", ".xls", ".xlsx", ".json", ".yaml", ".yml", ".xml", ".html", ".htm",
@@ -87,7 +94,11 @@ const DOC_EXTS = new Set([
   ".dart", ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".sh", ".sql", ".css", ".scss",
 ]);
 
-const ATTACHED_LINE_RE = /^\[Attached (?:image|file|video|audio) "[^"]*" is saved at:\s*([^\]]+)\]$/i;
+const ATTACHED_LINE_RE =
+  /^\[Attached (?:image|file|video|audio) "[^"]*" is saved at:\s*([^\]]+?)(?:\s+\(text extracted to:[^)]+\))?\]$/i;
+
+const CAPTURED_WINDOW_TAIL_RE =
+  /\n*Untrusted captured-window data follows as JSON[\s\S]*?End untrusted captured-window data\.?\s*$/i;
 
 /**
  * Extracts only the real trailing `[Attached ... is saved at: <path>]` markers appended by T3 Code
@@ -96,7 +107,8 @@ const ATTACHED_LINE_RE = /^\[Attached (?:image|file|video|audio) "[^"]*" is save
  */
 function extractTrailingAttachedPaths(text: string): string[] {
   const closeIdx = text.toLowerCase().lastIndexOf("</user_request>");
-  const scope = closeIdx >= 0 ? text.slice(0, closeIdx) : text;
+  const rawScope = closeIdx >= 0 ? text.slice(0, closeIdx) : text;
+  const scope = rawScope.replace(CAPTURED_WINDOW_TAIL_RE, "");
   const lines = scope.split(/\r?\n/);
   const found: string[] = [];
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -187,14 +199,30 @@ export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
       }
     } else if (b.type === "resource_link" && b.uri) {
       if (b.uri.startsWith("file://")) {
-        const filePath = decodeURIComponent(b.uri.slice(7));
+        let filePath: string;
+        try {
+          filePath = fileURLToPath(b.uri);
+        } catch {
+          filePath = decodeURIComponent(b.uri.slice(7));
+        }
         pushPath(filePath);
         parts.push(`[resource: ${filePath}]`);
       } else {
         parts.push(`[resource: ${b.name ?? b.uri}]`);
       }
-    } else if (b.type === "resource" && "text" in b.resource && typeof b.resource.text === "string") {
-      parts.push(b.resource.text);
+    } else if (b.type === "resource" && b.resource && typeof b.resource === "object") {
+      if ("text" in b.resource && typeof b.resource.text === "string") {
+        const uri = typeof b.resource.uri === "string" && b.resource.uri ? b.resource.uri : "";
+        parts.push(uri ? `[resource: ${uri}]\n${b.resource.text}` : b.resource.text);
+      } else if ("blob" in b.resource && typeof b.resource.blob === "string" && b.resource.blob.length > 0) {
+        const mime = typeof b.resource.mimeType === "string" ? b.resource.mimeType : "application/octet-stream";
+        const ext = MIME_EXT[mime] ?? ".bin";
+        const bucket = IMAGE_VIDEO_EXTS.has(ext) ? imagePaths : docPaths;
+        materialize(b.resource.blob, mime, bucket);
+        if (typeof b.resource.uri === "string" && b.resource.uri) {
+          parts.push(`[resource: ${b.resource.uri}]`);
+        }
+      }
     }
   }
   return { text: parts.join("\n").trim(), imagePaths, docPaths, tempFiles };

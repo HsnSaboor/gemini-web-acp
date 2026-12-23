@@ -482,14 +482,24 @@ export class TelemetryDB {
     return this.mapSessionRow(row);
   }
 
-  listSessions(cwd?: string, limit = 100): SessionRecord[] {
+  listSessions(cwd?: string, limit = 100, offset = 0): SessionRecord[] {
+    const safeOffset = Math.max(0, Math.floor(offset));
     const sql = cwd
-      ? `SELECT * FROM sessions WHERE cwd = $cwd ORDER BY updated_at DESC LIMIT $limit`
-      : `SELECT * FROM sessions ORDER BY updated_at DESC LIMIT $limit`;
+      ? `SELECT * FROM sessions WHERE cwd = $cwd ORDER BY updated_at DESC LIMIT $limit OFFSET $offset`
+      : `SELECT * FROM sessions ORDER BY updated_at DESC LIMIT $limit OFFSET $offset`;
     const rows = this.db.prepare(sql).all(
-      cwd ? { $cwd: cwd, $limit: limit } : { $limit: limit },
+      cwd ? { $cwd: cwd, $limit: limit, $offset: safeOffset } : { $limit: limit, $offset: safeOffset },
     ) as Record<string, unknown>[];
     return rows.map((r) => this.mapSessionRow(r)!).filter(Boolean);
+  }
+
+  updateSessionTitle(sessionId: string, title: string | null): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE sessions SET title = $title, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE session_id = $session_id`,
+      )
+      .run({ $session_id: sessionId, $title: title });
+    return info.changes > 0;
   }
 
   deleteSession(sessionId: string): boolean {

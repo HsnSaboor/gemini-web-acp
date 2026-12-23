@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadPiExtensions } from "../src/mcp/extensions.ts";
@@ -138,6 +138,26 @@ describe("pi-bridge & guard", () => {
       expect(readdirSync(join(snapCwd, SNAPSHOT_DIR)).length).toBeLessThanOrEqual(3);
     } finally {
       rmSync(snapCwd, { recursive: true, force: true });
+    }
+  });
+
+  test("blocks symlinks to protected paths, enforces guard on grep/find/ls, and preserves source-code Cookie regex literals", async () => {
+    const envLink = join(cwd, "innocent-link.txt");
+    symlinkSync(join(cwd, ".env"), envLink);
+    expect(isProtectedPath("innocent-link.txt", cwd)).toBe(true);
+    expect(() => assertPathAllowed("innocent-link.txt", cwd)).toThrow();
+
+    const codeLine = '[/\\b((?:Set-)?Cookie:\\s+)[A-Za-z0-9_.-]+=[^\\r\\n]+/gi, "$1[REDACTED]"],';
+    expect(redactSecrets(codeLine)).toBe(codeLine);
+    expect(redactSecrets("Cookie: session_id=topsecretvalue123")).toBe("Cookie: [REDACTED]");
+
+    const bridge = createPiBridge(cwd, { softTimeoutSec: 2 });
+    try {
+      const ctx = { cwd, sessionId: "s-guard", delegationDepth: 0 };
+      const grepTool = bridge.tools.find((t) => t.name === "grep")!;
+      await expect(grepTool.execute({ pattern: "SECRET", path: ".env" }, ctx)).rejects.toThrow(/protected path/i);
+    } finally {
+      bridge.dispose();
     }
   });
 });

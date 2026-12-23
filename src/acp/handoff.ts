@@ -30,13 +30,34 @@ const INBOUND_HANDOFF_TAG_RE =
   /^\s*<context_handoff[^>]*>([\s\S]*?)<\/context_handoff>\s*([\s\S]*)$/i;
 
 /**
+ * Strips T3 Code turn-1 instruction/context wrappers and unwraps `<user_request>`
+ * so inbound handoffs wrapped inside `<t3_code_instructions>...\n<user_request>Context handoff (...)</user_request>`
+ * are detected on Turn 1 as well as follow-up turns.
+ */
+function unwrapForHandoffDetection(rawPrompt: string): string {
+  const stripped = rawPrompt
+    .replace(/<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>/gi, "")
+    .replace(/<t3_context[^>]*>[\s\S]*?<\/t3_context>/gi, "")
+    .replace(/<external_[a-z0-9_-]+\b[^>]*>[\s\S]*?<\/external_[a-z0-9_-]+>/gi, "")
+    .replace(/<workspace_folders\b[^>]*>[\s\S]*?<\/workspace_folders>/gi, "")
+    .replace(/<runtime_info>[\s\S]*?<\/runtime_info>/gi, "")
+    .replace(/<pull_request_linking>[\s\S]*?<\/pull_request_linking>/gi, "")
+    .trim();
+  const userReqMatch =
+    /^\s*<(?:user_request|user_message|latest_user_request)\b[^>]*>([\s\S]*?)<\/(?:user_request|user_message|latest_user_request)>\s*$/i.exec(
+      stripped,
+    );
+  return userReqMatch ? userReqMatch[1]!.trim() : stripped;
+}
+
+/**
  * Parses inbound context handoffs from T3 Code (e.g. `Context handoff (full_thread_summary): ... User message: ...`)
  * or other ACP harnesses so session titles and history extraction use the actual user request while preserving
  * the full handoff body for Gemini Web.
  */
 export function parseInboundHandoff(rawPrompt: string): ParsedInboundHandoff {
-  const trimmed = rawPrompt.trim();
-  const m = INBOUND_HANDOFF_RE.exec(trimmed);
+  const candidate = unwrapForHandoffDetection(rawPrompt);
+  const m = INBOUND_HANDOFF_RE.exec(candidate);
   if (m) {
     return {
       hasHandoff: true,
@@ -45,7 +66,7 @@ export function parseInboundHandoff(rawPrompt: string): ParsedInboundHandoff {
       userMessage: m[3]!.trim(),
     };
   }
-  const tag = INBOUND_HANDOFF_TAG_RE.exec(trimmed);
+  const tag = INBOUND_HANDOFF_TAG_RE.exec(candidate);
   if (tag) {
     return {
       hasHandoff: true,
@@ -54,7 +75,7 @@ export function parseInboundHandoff(rawPrompt: string): ParsedInboundHandoff {
       userMessage: tag[2]!.trim(),
     };
   }
-  const only = INBOUND_HANDOFF_ONLY_RE.exec(trimmed);
+  const only = INBOUND_HANDOFF_ONLY_RE.exec(candidate);
   if (only) {
     return {
       hasHandoff: true,
@@ -67,7 +88,7 @@ export function parseInboundHandoff(rawPrompt: string): ParsedInboundHandoff {
     hasHandoff: false,
     handoffKind: null,
     handoffBody: null,
-    userMessage: trimmed,
+    userMessage: rawPrompt.trim(),
   };
 }
 
@@ -80,6 +101,8 @@ export function extractCleanUserText(rawPrompt: string): string {
   let s = unwrapped
     .replace(/<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>/gi, " ")
     .replace(/<t3_context[^>]*>[\s\S]*?<\/t3_context>/gi, " ")
+    .replace(/<external_[a-z0-9_-]+\b[^>]*>[\s\S]*?<\/external_[a-z0-9_-]+>/gi, " ")
+    .replace(/<workspace_folders\b[^>]*>[\s\S]*?<\/workspace_folders>/gi, " ")
     .replace(/<runtime_info>[\s\S]*?<\/runtime_info>/gi, " ")
     .replace(/<pull_request_linking>[\s\S]*?<\/pull_request_linking>/gi, " ")
     .replace(/<skill\b[^>]*>[\s\S]*?<\/skill>/gi, " ")
@@ -168,7 +191,7 @@ export interface BuildHandoffParams {
   maxChars?: number;
 }
 
-const ROLLBACK_KIND_RE = /\b(?:rewind|rollback|revert|undo|truncate|branch_reset)\b/i;
+const ROLLBACK_KIND_RE = /\b(?:rewind|rollback|revert|undo|truncate|branch_reset|checkpoint_summary)\b/i;
 
 /**
  * Returns true when an inbound T3 Code / harness handoff explicitly signals a

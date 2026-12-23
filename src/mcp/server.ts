@@ -22,7 +22,9 @@ export interface McpSessionLike {
     toolName: string;
     target?: McpToolTarget;
     args: Record<string, unknown>;
+    status?: "pending" | "in_progress";
   }): void;
+  onToolApproved?(toolCallId: string): void;
   onToolEvent?(event: {
     toolCallId?: string;
     toolName: string;
@@ -46,8 +48,39 @@ export interface McpServerOptions {
 const SERVER_INFO = { name: "gemini-web-acp", version: "0.1.0" } as const;
 const MCP_MODERN_VERSION = "2026-07-28";
 const MCP_LEGACY_DEFAULT_VERSION = "2025-11-25";
+const SUPPORTED_MCP_VERSIONS = new Set([
+  MCP_MODERN_VERSION,
+  MCP_LEGACY_DEFAULT_VERSION,
+  "2025-06-18",
+  "2025-03-26",
+]);
 const META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+
+function isAllowedOrigin(origin: string, publicUrl?: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+    return true;
+  }
+  if (host === "gemini.google.com" || host.endsWith(".google.com")) {
+    return parsed.protocol === "https:";
+  }
+  if (publicUrl) {
+    try {
+      const pub = new URL(publicUrl);
+      if (parsed.origin === pub.origin) return true;
+    } catch {
+      // Ignore malformed public_url.
+    }
+  }
+  return false;
+}
 
 const IMG_MIME_EXT: Record<string, string> = {
   "image/png": ".png",
@@ -125,7 +158,11 @@ function rpcOk(id: unknown, result: Record<string, unknown>, isModern: boolean):
     return Response.json({
       jsonrpc: "2.0",
       id,
-      result: { ...result, _meta: { ...existingMeta, [META_SERVER_INFO]: SERVER_INFO } },
+      result: {
+        resultType: "complete",
+        ...result,
+        _meta: { ...existingMeta, [META_SERVER_INFO]: SERVER_INFO },
+      },
     });
   }
   return Response.json({ jsonrpc: "2.0", id, result });
@@ -158,6 +195,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
   const { config, telemetry, getSession } = opts;
   const peers = new Map<string, number>(); // sessionId -> peer localhost port
   const ownSessions = new Set<string>(); // sessions owned by this process
+  const registeredWithHubId = new Map<string, string>(); // sessionId -> last primary hubId that acked
   const primaryUrl = `http://${config.host}:${config.port}`;
   const hubId = randomBytes(6).toString("hex");
   let isPrimary = true;
@@ -174,10 +212,14 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
   ): Promise<Response | null> => {
     try {
       const headers: Record<string, string> = { "content-type": "application/json" };
-      const mcpMethod = reqHeaders?.get("mcp-method");
-      const mcpName = reqHeaders?.get("mcp-name");
-      if (mcpMethod) headers["mcp-method"] = mcpMethod;
-      if (mcpName) headers["mcp-name"] = mcpName;
+      if (reqHeaders) {
+        reqHeaders.forEach((val, key) => {
+          const lower = key.toLowerCase();
+          if (lower.startsWith("mcp-") || lower === "accept") {
+            headers[lower] = val;
+          }
+        });
+      }
       const fwd = await fetch(
         `http://${config.host}:${peerPort}/mcp/${encodeURIComponent(config.secret)}`,
         {
@@ -192,9 +234,13 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         headers: { "content-type": "application/json" },
       });
     } catch (err) {
-      // Prune every session registered on the dead peer port so subsequent calls never retry it.
-      for (const [sid, port] of peers) {
-        if (port === peerPort || sid === sessionKey) peers.delete(sid);
+      const errName = (err as { name?: string })?.name ?? "";
+      const isTimeout = errName === "TimeoutError" || errName === "AbortError";
+      if (!isTimeout) {
+        // Prune dead peer port only on connection/socket failure, not slow tool timeouts.
+        for (const [sid, port] of peers) {
+          if (port === peerPort || sid === sessionKey) peers.delete(sid);
+        }
       }
       logStderr("mcp-hub", `Peer :${peerPort} unreachable for ${sessionKey}: ${String(err)}`);
       return null;
@@ -232,6 +278,10 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     if (!secretsMatch(token, config.secret)) {
       return new Response("Unauthorized", { status: 401 });
     }
+    const origin = req.headers.get("origin");
+    if (origin && !isAllowedOrigin(origin, config.public_url)) {
+      return new Response("Forbidden: untrusted Origin", { status: 403 });
+    }
     // Stateless Streamable HTTP: HTTP 405 on GET is explicitly allowed by both MCP 2026-07-28 & Google.
     if (req.method !== "POST") {
       return new Response("Method Not Allowed", {
@@ -239,15 +289,27 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         headers: { Allow: "POST" },
       });
     }
+    const headerVersion = req.headers.get("mcp-protocol-version");
+    if (headerVersion && !SUPPORTED_MCP_VERSIONS.has(headerVersion)) {
+      return rpcErr(null, -32600, `Unsupported MCP-Protocol-Version: ${headerVersion}`, 400);
+    }
 
     const rawBodyText = await req.text();
-    let body: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+    let parsed: unknown;
     try {
-      body = JSON.parse(rawBodyText) as typeof body;
+      parsed = JSON.parse(rawBodyText);
     } catch {
       return rpcErr(null, -32700, "Parse error", 400);
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return rpcErr(null, -32600, "Invalid Request", 400);
+    }
+    const body = parsed as { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+    if (body.jsonrpc !== undefined && body.jsonrpc !== "2.0") {
+      return rpcErr(body.id ?? null, -32600, "Invalid Request: jsonrpc must be '2.0'", 400);
+    }
 
+      const hasId = "id" in body && body.id !== undefined;
       const id = body.id ?? null;
       const params = body.params ?? {};
       const method = body.method ?? req.headers.get("mcp-method") ?? "";
@@ -257,9 +319,11 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           ? (params._meta as Record<string, unknown>)
           : undefined;
       const isModern =
-        method === "server/discover" || meta?.[META_PROTOCOL_VERSION] === MCP_MODERN_VERSION;
+        method === "server/discover" ||
+        meta?.[META_PROTOCOL_VERSION] === MCP_MODERN_VERSION ||
+        headerVersion === MCP_MODERN_VERSION;
 
-      if (method === "notifications/initialized" || method.startsWith("notifications/")) {
+      if (!hasId && (method === "notifications/initialized" || method.startsWith("notifications/"))) {
         return new Response(null, { status: 202 });
       }
 
@@ -390,15 +454,23 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         }
 
         const toolCallId = `tc-${randomBytes(5).toString("hex")}`;
-        session.onToolStart?.({ toolCallId, toolName: tool.name, target: tool.target, args: rawArgs });
+        const needsPerm = Boolean(tool.destructive && session.requestPermission);
+        session.onToolStart?.({
+          toolCallId,
+          toolName: tool.name,
+          target: tool.target,
+          args: rawArgs,
+          status: needsPerm ? "pending" : "in_progress",
+        });
         const started = Date.now();
         let result: McpToolResult;
         try {
-          if (tool.destructive && session.requestPermission) {
-            const allowed = await session.requestPermission(tool.name, rawArgs, toolCallId);
+          if (needsPerm) {
+            const allowed = await session.requestPermission!(tool.name, rawArgs, toolCallId);
             if (!allowed) {
               result = textResult(`Permission denied by user for '${tool.name}'`, true);
             } else {
+              session.onToolApproved?.(toolCallId);
               const ctx: ToolExecContext = {
                 cwd: session.cwd,
                 sessionId: session.sessionId,
@@ -525,9 +597,12 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     }
   };
 
-  const reregisterAll = async () => {
+  const reregisterAll = async (targetHubId?: string | null) => {
     for (const sid of ownSessions) {
-      await peerCall("/_peer/register", sid);
+      const ok = await peerCall("/_peer/register", sid);
+      if (ok && targetHubId) {
+        registeredWithHubId.set(sid, targetHubId);
+      }
     }
   };
 
@@ -538,9 +613,11 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       const res = await fetch(`${primaryUrl}/healthz`, { signal: AbortSignal.timeout(500) });
       if (res.ok) {
         const body = (await res.json().catch(() => ({}))) as { hubId?: string };
-        if (body.hubId && body.hubId !== lastPrimaryHubId) {
-          lastPrimaryHubId = body.hubId;
-          await reregisterAll();
+        const currentHubId = body.hubId ?? null;
+        const hasUnacked = [...ownSessions].some((sid) => registeredWithHubId.get(sid) !== currentHubId);
+        if ((currentHubId && currentHubId !== lastPrimaryHubId) || hasUnacked) {
+          lastPrimaryHubId = currentHubId;
+          await reregisterAll(currentHubId);
         }
         return;
       }
@@ -556,7 +633,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         isPrimary = true;
         lastPrimaryHubId = hubId;
         stopMonitor();
-        oldServer.stop(true);
+        oldServer.stop(false);
         logStderr("mcp-hub", `Promoted peer to primary hub on :${config.port} (hubId=${hubId})`);
       } catch (err) {
         const code = (err as { code?: string })?.code ?? "";
@@ -567,7 +644,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             const body = (await res.json().catch(() => ({}))) as { hubId?: string };
             if (body.hubId) lastPrimaryHubId = body.hubId;
           }
-          await reregisterAll();
+          await reregisterAll(lastPrimaryHubId);
         } else {
           logStderr("mcp-hub", `Peer promotion failed: ${String(err)}`);
         }
@@ -607,10 +684,14 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     async registerSession(sessionId) {
       ownSessions.add(sessionId);
       const ok = await peerCall("/_peer/register", sessionId);
+      if (ok && lastPrimaryHubId) {
+        registeredWithHubId.set(sessionId, lastPrimaryHubId);
+      }
       if (!ok && !isPrimary) void checkAndElect();
     },
     async unregisterSession(sessionId) {
       ownSessions.delete(sessionId);
+      registeredWithHubId.delete(sessionId);
       await peerCall("/_peer/unregister", sessionId);
     },
     stop() {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "../src/config.ts";
 import { SessionContext } from "../src/acp/session.ts";
+import { parseSseJsonRpcResponse } from "../src/mcp/http-client.ts";
 import { startMcpServer, type RunningMcpServer } from "../src/mcp/server.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
 
@@ -331,5 +332,64 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       peerSess.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("enforces Origin DNS-rebinding check, MCP-Protocol-Version validation, resultType:complete, batch rejection, and SSE parsing", async () => {
+    // Untrusted Origin -> 403
+    const badOrigin = await fetch(server.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    expect(badOrigin.status).toBe(403);
+
+    // Trusted Origin + MCP-Protocol-Version: 2026-07-28 -> 200 with resultType: "complete"
+    const goodModern = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://gemini.google.com",
+        "mcp-protocol-version": "2026-07-28",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    });
+    expect(goodModern.status).toBe(200);
+    const modernJson = (await goodModern.json()) as { result: { resultType?: string } };
+    expect(modernJson.result.resultType).toBe("complete");
+
+    // Unrecognized MCP-Protocol-Version -> 400
+    const badVer = await fetch(server.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-protocol-version": "1999-01-01" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+    });
+    expect(badVer.status).toBe(400);
+
+    // JSON-RPC batch array -> 400 / -32600
+    const batchRes = await fetch(server.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify([{ jsonrpc: "2.0", id: 4, method: "ping" }]),
+    });
+    expect(batchRes.status).toBe(400);
+    const batchJson = (await batchRes.json()) as { error: { code: number } };
+    expect(batchJson.error.code).toBe(-32600);
+
+    // SSE multi-event parser matches id and ignores non-message events
+    const sseBody = [
+      "event: progress",
+      'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}',
+      "",
+      "event: message",
+      'data: {"jsonrpc":"2.0",',
+      'data: "id":42,"result":{"ok":true}}',
+      "",
+      "event: message",
+      'data: {"jsonrpc":"2.0","id":99,"result":{"ok":false}}',
+      "",
+    ].join("\n");
+    const parsed = parseSseJsonRpcResponse<{ ok: boolean }>(sseBody, 42);
+    expect(parsed.id).toBe(42);
+    expect(parsed.result?.ok).toBe(true);
   });
 });

@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { expandHome, logStderr } from "../config.ts";
 import { redactSecrets } from "./guard.ts";
+import { StreamableHttpMcpClient } from "./http-client.ts";
 import { normalizeContentBlocks, textResult, type McpToolEntry, type McpToolResult, type ToolExecContext } from "./pi-bridge.ts";
 
 export type McpExposureMode = "codemode" | "direct" | "deferred";
@@ -49,9 +50,11 @@ export interface UserMcpResource {
   mimeType?: string;
 }
 
-interface JsonRpcReply {
+interface JsonRpcMessage {
   jsonrpc?: string;
   id?: number | string | null;
+  method?: string;
+  params?: Record<string, unknown>;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
 }
@@ -143,33 +146,82 @@ export function loadUserMcpConfigs(
 }
 
 interface McpClientTransport {
-  rpc<T>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
+  rpc<T>(method: string, params?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<T>;
   dispose(): void;
 }
 
 class StdioMcpClient implements McpClientTransport {
   private readonly cfg: UserMcpServerConfig;
   private readonly fallbackCwd: string;
+  private readonly onInvalidate?: () => void;
   private proc: ReturnType<typeof Bun.spawn> | null = null;
   private nextId = 1;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private readonly pending = new Map<
     number,
-    { resolve: (v: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    { resolve: (v: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout>; cleanup?: () => void }
   >();
   private disposed = false;
 
-  constructor(cfg: UserMcpServerConfig, fallbackCwd: string) {
+  constructor(cfg: UserMcpServerConfig, fallbackCwd: string, onInvalidate?: () => void) {
     this.cfg = cfg;
     this.fallbackCwd = fallbackCwd;
+    this.onInvalidate = onInvalidate;
   }
 
   private rejectAll(reason: string): void {
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
+      p.cleanup?.();
       p.reject(new Error(reason));
       this.pending.delete(id);
+    }
+  }
+
+  private handleLine(line: string): void {
+    if (!line) return;
+    let msg: JsonRpcMessage;
+    try {
+      msg = JSON.parse(line) as JsonRpcMessage;
+    } catch {
+      // Ignore non-JSON stdout banners from noisy stdio MCP servers.
+      return;
+    }
+    // Server-initiated JSON-RPC request (e.g. ping, sampling, roots)
+    if (msg.method && msg.id !== undefined && msg.id !== null) {
+      try {
+        if (msg.method === "ping") {
+          this.writeJson({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else {
+          this.writeJson({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32601, message: `Method not found: ${msg.method}` },
+          });
+        }
+      } catch {
+        // Ignore write error if closing.
+      }
+      return;
+    }
+    // Server notification (e.g. notifications/tools/list_changed)
+    if (msg.method && (msg.id === undefined || msg.id === null)) {
+      if (msg.method === "notifications/tools/list_changed") {
+        this.onInvalidate?.();
+      }
+      return;
+    }
+    // Response to our outbound request
+    if (typeof msg.id === "number") {
+      const waiter = this.pending.get(msg.id);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.cleanup?.();
+        this.pending.delete(msg.id);
+        if (msg.error) waiter.reject(new Error(`MCP error ${msg.error.code}: ${msg.error.message}`));
+        else waiter.resolve(msg.result);
+      }
     }
   }
 
@@ -210,23 +262,12 @@ class StdioMcpClient implements McpClientTransport {
             const line = buf.slice(0, nl).trim();
             buf = buf.slice(nl + 1);
             nl = buf.indexOf("\n");
-            if (!line) continue;
-            try {
-              const msg = JSON.parse(line) as JsonRpcReply;
-              if (typeof msg.id === "number") {
-                const waiter = this.pending.get(msg.id);
-                if (waiter) {
-                  clearTimeout(waiter.timer);
-                  this.pending.delete(msg.id);
-                  if (msg.error) waiter.reject(new Error(`MCP error ${msg.error.code}: ${msg.error.message}`));
-                  else waiter.resolve(msg.result);
-                }
-              }
-            } catch {
-              // Ignore non-JSON stdout banners from noisy stdio MCP servers.
-            }
+            this.handleLine(line);
           }
         }
+        buf += decoder.decode();
+        const trailing = buf.trim();
+        if (trailing) this.handleLine(trailing);
       } catch {
         // Stream closed.
       } finally {
@@ -256,6 +297,7 @@ class StdioMcpClient implements McpClientTransport {
         this.proc = null;
         this.initialized = false;
         this.initPromise = null;
+        this.onInvalidate?.();
         this.rejectAll(`MCP server '${this.cfg.name}' exited (code=${code})`);
       }
     });
@@ -270,11 +312,42 @@ class StdioMcpClient implements McpClientTransport {
     void stdin.flush();
   }
 
-  private rawRpc<T>(method: string, params?: Record<string, unknown>, timeoutMs = 15_000): Promise<T> {
+  private rawRpc<T>(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs = 15_000,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      return Promise.reject(new Error(`MCP '${this.cfg.name}' ${method} aborted`));
+    }
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
+      const sendCancelled = (reason: string) => {
+        try {
+          this.writeJson({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: { requestId: id, reason },
+          });
+        } catch {
+          // Ignore if process already closed.
+        }
+      };
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pending.delete(id);
+          sendCancelled("Request aborted by caller");
+          reject(new Error(`MCP '${this.cfg.name}' ${method} aborted`));
+        }
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) {
+          signal?.removeEventListener("abort", onAbort);
+          sendCancelled(`Timed out after ${timeoutMs}ms`);
           reject(new Error(`MCP '${this.cfg.name}' ${method} timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
@@ -282,18 +355,20 @@ class StdioMcpClient implements McpClientTransport {
         resolve: resolve as (v: unknown) => void,
         reject,
         timer,
+        cleanup: () => signal?.removeEventListener("abort", onAbort),
       });
       try {
         this.writeJson({ jsonrpc: "2.0", id, method, params: params ?? {} });
       } catch (err) {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         this.pending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
-  private async ensureInitialized(timeoutMs = 15_000): Promise<void> {
+  private async ensureInitialized(timeoutMs = 15_000, signal?: AbortSignal): Promise<void> {
     if (this.disposed) throw new Error(`MCP server '${this.cfg.name}' is disposed`);
     if (this.initialized && this.proc) return;
     if (this.initPromise) return this.initPromise;
@@ -307,6 +382,7 @@ class StdioMcpClient implements McpClientTransport {
           clientInfo: { name: "gemini-web-acp", version: "0.1.0" },
         },
         timeoutMs,
+        signal,
       );
       this.writeJson({ jsonrpc: "2.0", method: "notifications/initialized" });
       this.initialized = true;
@@ -318,9 +394,14 @@ class StdioMcpClient implements McpClientTransport {
     return this.initPromise;
   }
 
-  async rpc<T>(method: string, params?: Record<string, unknown>, timeoutMs = 20_000): Promise<T> {
-    await this.ensureInitialized(Math.min(timeoutMs, 15_000));
-    return this.rawRpc<T>(method, params, timeoutMs);
+  async rpc<T>(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs = 20_000,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    await this.ensureInitialized(Math.min(timeoutMs, 15_000), signal);
+    return this.rawRpc<T>(method, params, timeoutMs, signal);
   }
 
   dispose(): void {
@@ -328,123 +409,56 @@ class StdioMcpClient implements McpClientTransport {
     this.initialized = false;
     this.initPromise = null;
     this.rejectAll(`MCP server '${this.cfg.name}' disposed`);
-    if (this.proc) {
+    const proc = this.proc;
+    this.proc = null;
+    if (proc) {
       try {
-        this.proc.kill("SIGTERM");
+        proc.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }, 500);
+        killTimer.unref?.();
+        void proc.exited.finally(() => clearTimeout(killTimer));
       } catch {
         // Ignore.
       }
-      this.proc = null;
     }
   }
 }
 
 class HttpMcpClient implements McpClientTransport {
-  private readonly cfg: UserMcpServerConfig;
-  private readonly url: string;
-  private nextId = 1;
-  private initialized = false;
-  private sessionId: string | null = null;
-  private protocolVersion = "2025-06-18";
+  private readonly client: StreamableHttpMcpClient;
 
   constructor(cfg: UserMcpServerConfig) {
-    this.cfg = cfg;
-    this.url = expandMcpValue(cfg.url ?? "");
-  }
-
-  private headers(): Record<string, string> {
-    const h: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-    };
-    if (this.cfg.headers) {
-      for (const [k, v] of Object.entries(this.cfg.headers)) {
-        h[k] = expandMcpValue(v);
+    const url = expandMcpValue(cfg.url ?? "");
+    const expandedHeaders: Record<string, string> = {};
+    if (cfg.headers) {
+      for (const [k, v] of Object.entries(cfg.headers)) {
+        expandedHeaders[k] = expandMcpValue(v);
       }
     }
-    if (this.sessionId) {
-      h["mcp-session-id"] = this.sessionId;
-      h["mcp-protocol-version"] = this.protocolVersion;
-    }
-    return h;
+    this.client = new StreamableHttpMcpClient({
+      url,
+      headers: expandedHeaders,
+      logTag: `user-mcp:${cfg.name}`,
+    });
   }
 
-  private async rawRpc<T>(
+  async rpc<T>(
     method: string,
     params?: Record<string, unknown>,
     timeoutMs = 20_000,
-    retried = false,
+    signal?: AbortSignal,
   ): Promise<T> {
-    const id = this.nextId++;
-    const res = await fetch(this.url, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const sid = res.headers.get("mcp-session-id");
-    if (sid) this.sessionId = sid;
-    const pver = res.headers.get("mcp-protocol-version");
-    if (pver) this.protocolVersion = pver;
-    if (!res.ok) {
-      const body = await res.text();
-      if (!retried && method !== "initialize" && this.sessionId && (res.status === 404 || /session/i.test(body))) {
-        this.initialized = false;
-        this.sessionId = null;
-        await this.ensureInitialized(Math.min(timeoutMs, 10_000));
-        return this.rawRpc<T>(method, params, timeoutMs, true);
-      }
-      throw new Error(`HTTP ${res.status}: ${body.slice(0, 300)}`);
-    }
-    const ct = res.headers.get("content-type") ?? "";
-    const text = await res.text();
-    let payload: JsonRpcReply;
-    if (ct.includes("text/event-stream")) {
-      const dataLine = text
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trim())
-        .filter(Boolean)
-        .at(-1);
-      if (!dataLine) throw new Error("Empty SSE response");
-      payload = JSON.parse(dataLine) as JsonRpcReply;
-    } else {
-      payload = JSON.parse(text) as JsonRpcReply;
-    }
-    if (payload.error) {
-      throw new Error(`MCP error ${payload.error.code}: ${payload.error.message}`);
-    }
-    return payload.result as T;
-  }
-
-  private async ensureInitialized(timeoutMs = 10_000): Promise<void> {
-    if (this.initialized) return;
-    await this.rawRpc(
-      "initialize",
-      {
-        protocolVersion: this.protocolVersion,
-        capabilities: {},
-        clientInfo: { name: "gemini-web-acp", version: "0.1.0" },
-      },
-      timeoutMs,
-    );
-    await fetch(this.url, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
-      signal: AbortSignal.timeout(3_000),
-    }).catch(() => {});
-    this.initialized = true;
-  }
-
-  async rpc<T>(method: string, params?: Record<string, unknown>, timeoutMs = 20_000): Promise<T> {
-    await this.ensureInitialized(Math.min(timeoutMs, 10_000));
-    return this.rawRpc<T>(method, params, timeoutMs);
+    return this.client.rpc<T>(method, params ?? {}, timeoutMs, signal);
   }
 
   dispose(): void {
-    this.initialized = false;
-    this.sessionId = null;
+    this.client.dispose();
   }
 }
 
@@ -495,7 +509,11 @@ export class UserMcpManager {
     let client = this.clients.get(resolved);
     if (!client) {
       const cfg = this.configByName.get(resolved)!;
-      client = cfg.url ? new HttpMcpClient(cfg) : new StdioMcpClient(cfg, this.cwd);
+      client = cfg.url
+        ? new HttpMcpClient(cfg)
+        : new StdioMcpClient(cfg, this.cwd, () => {
+            this.toolsCache.delete(resolved);
+          });
       this.clients.set(resolved, client);
     }
     return client;

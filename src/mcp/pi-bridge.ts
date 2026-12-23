@@ -244,7 +244,7 @@ export class JobRegistry {
 
 function wrapPiTool(tool: PiTool, cwd: string, allowlist: string[] = []): McpToolEntry {
   const isMutating = tool.name === "edit" || tool.name === "write";
-  const isFileTool = isMutating || tool.name === "read";
+  const isPathTool = isMutating || tool.name === "read" || tool.name === "grep" || tool.name === "find" || tool.name === "ls";
   const rawSchema = (tool.parameters ?? { type: "object", properties: {} }) as Record<string, unknown>;
 
   return {
@@ -255,7 +255,7 @@ function wrapPiTool(tool: PiTool, cwd: string, allowlist: string[] = []): McpToo
     destructive: DESTRUCTIVE_TOOLS.has(tool.name),
     async execute(args, ctx) {
       const targetPath = typeof args.path === "string" ? args.path : undefined;
-      if (isFileTool && targetPath) {
+      if (isPathTool && targetPath) {
         assertPathAllowed(targetPath, ctx.cwd || cwd, allowlist);
       }
       if (isMutating && targetPath) {
