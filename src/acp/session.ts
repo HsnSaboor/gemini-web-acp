@@ -318,7 +318,9 @@ export class SessionContext implements McpSessionLike {
       process.env.GEMINI_ACP_PERMISSION_MODE ??
       (this.explicitMcpServers ? "client-boundary" : "full-access");
     this.model = resolveModelSpec(opts.modelId);
-    this.interactionMode = opts.interactionMode ?? this.model.interactionMode;
+    this.interactionMode =
+      opts.interactionMode ??
+      (opts.modelId === "gemini-argon-task-pool" ? "task" : this.model.interactionMode);
     this.thinkingLevel = opts.thinkingLevel ? resolveThinkingLevel(opts.thinkingLevel) : "medium";
     this.title = opts.title ?? null;
     this.titleLockedByClient = Boolean(opts.titleLockedByClient);
@@ -441,7 +443,11 @@ export class SessionContext implements McpSessionLike {
     const prevMode = this.interactionMode;
     const prevModelId = this.model.id;
     this.model = resolveModelSpec(modelId);
-    this.interactionMode = this.model.interactionMode;
+    // All models (Neon & Helium) support both Chat and Task modes; preserve the
+    // active interactionMode unless a legacy Argon-task ID explicitly requested Task mode.
+    if (modelId === "gemini-argon-task-pool") {
+      this.interactionMode = "task";
+    }
     if (this.model.id !== prevModelId || this.interactionMode !== prevMode) {
       this.appliedTabState = null;
     }
@@ -498,17 +504,13 @@ export class SessionContext implements McpSessionLike {
       currentValue: this.interactionMode,
       options: [
         { value: "chat", name: "Chat Mode", description: "Fast everyday coding with Neon / Helium" },
-        { value: "task", name: "Task Mode", description: "Cloud microVM + remote browser with Argon" },
+        { value: "task", name: "Task Mode", description: "Cloud microVM + remote browser with Neon / Helium" },
       ],
     };
   }
 
   toConfigOptions() {
-    const opts: Array<Record<string, unknown>> = [this.toModeConfigOption(), this.toModelConfigOption()];
-    if (this.interactionMode === "chat") {
-      opts.push(this.toThinkingConfigOption());
-    }
-    return opts;
+    return [this.toModeConfigOption(), this.toModelConfigOption(), this.toThinkingConfigOption()];
   }
 
   getUserMcpConfigs(): UserMcpServerConfig[] {
@@ -573,6 +575,23 @@ export class SessionContext implements McpSessionLike {
     this.seenToolImageHashes.add(hash);
     this.pendingToolImages.push({ path: filePath, toolName, hash });
     return true;
+  }
+
+  clearToolImages(toolName: string): number {
+    let removed = 0;
+    for (let i = this.pendingToolImages.length - 1; i >= 0; i--) {
+      if (this.pendingToolImages[i]!.toolName !== toolName) continue;
+      const [item] = this.pendingToolImages.splice(i, 1);
+      if (item) {
+        removed += 1;
+        try {
+          unlinkSync(item.path);
+        } catch {
+          // Ignore temp cleanup errors.
+        }
+      }
+    }
+    return removed;
   }
 
   drainToolImages(): Array<{ path: string; toolName: string }> {
@@ -807,7 +826,7 @@ export class SessionContext implements McpSessionLike {
         name: m.name,
         description: m.description,
         _meta: {
-          supportsReasoningEffort: m.interactionMode === "chat",
+          supportsReasoningEffort: true,
           reasoningEffort: this.thinkingLevel,
           reasoningEfforts: efforts,
         },
@@ -835,7 +854,7 @@ export class SessionContext implements McpSessionLike {
       currentModeId: this.interactionMode,
       availableModes: [
         { id: "chat", name: "Chat Mode", description: "Fast everyday coding with Neon / Helium" },
-        { id: "task", name: "Task Mode", description: "Cloud microVM + remote browser with Argon" },
+        { id: "task", name: "Task Mode", description: "Cloud microVM + remote browser with Neon / Helium" },
       ],
     };
   }

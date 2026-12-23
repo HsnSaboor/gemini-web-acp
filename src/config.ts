@@ -9,7 +9,6 @@ export type AccountTier = "pro" | "free";
 export type LogicalModelId =
   | "gemini-neon-pool"
   | "gemini-neon-jio"
-  | "gemini-argon-task-pool"
   | "gemini-helium-pool";
 
 export const THINKING_LEVELS: readonly ThinkingLevel[] = ["low", "medium", "high"] as const;
@@ -25,8 +24,8 @@ export interface ModelSpec {
   name: string;
   description: string;
   interactionMode: InteractionMode;
-  accountModel: "gemini-neon" | "gemini-argon-task" | "gemini-helium";
-  observedBadge: "Neon" | "Argon" | "Helium";
+  accountModel: "gemini-neon" | "gemini-helium";
+  observedBadge: "Neon" | "Helium";
   tier: AccountTier;
   pinnedAccountId?: string;
 }
@@ -35,8 +34,8 @@ export interface ModelSpec {
 export const MODEL_SPECS: readonly ModelSpec[] = [
   {
     id: "gemini-neon-pool",
-    name: "Gemini Neon (Pro Pool, Chat)",
-    description: "Chat mode (default); auto-rotates across AI Pro accounts.",
+    name: "Gemini Neon (Pro Pool)",
+    description: "Deeper analysis (Pro accounts); supports Chat and Task modes, auto-rotates across AI Pro pool.",
     interactionMode: "chat",
     accountModel: "gemini-neon",
     observedBadge: "Neon",
@@ -44,8 +43,8 @@ export const MODEL_SPECS: readonly ModelSpec[] = [
   },
   {
     id: "gemini-neon-jio",
-    name: "Gemini Neon (Primary Pro Pinned, Chat)",
-    description: "Chat mode; pinned to /u/1 mualim-pro for clean daily benchmarking.",
+    name: "Gemini Neon (Primary Pro Pinned)",
+    description: "Deeper analysis pinned to /u/1 mualim-pro for clean daily benchmarking; supports Chat and Task modes.",
     interactionMode: "chat",
     accountModel: "gemini-neon",
     observedBadge: "Neon",
@@ -53,18 +52,9 @@ export const MODEL_SPECS: readonly ModelSpec[] = [
     pinnedAccountId: "mualim-pro",
   },
   {
-    id: "gemini-argon-task-pool",
-    name: "Gemini Argon (Pro Pool, Task Mode)",
-    description: "Task mode (opt-in); cloud microVM + remote browser + local pi MCP.",
-    interactionMode: "task",
-    accountModel: "gemini-argon-task",
-    observedBadge: "Argon",
-    tier: "pro",
-  },
-  {
     id: "gemini-helium-pool",
-    name: "Gemini Helium (Free Pool, Chat)",
-    description: "Chat mode; auto-rotates across Free accounts.",
+    name: "Gemini Helium (Free Pool)",
+    description: "Everyday help (Helium only on Free accounts); supports Chat and Task modes, auto-rotates across Free pool.",
     interactionMode: "chat",
     accountModel: "gemini-helium",
     observedBadge: "Helium",
@@ -80,6 +70,10 @@ export function resolveModelSpec(modelId?: string): ModelSpec {
   if (modelId) {
     const exact = MODEL_SPEC_BY_ID.get(modelId);
     if (exact) return exact;
+    // Legacy alias compatibility for persisted sessions created before Argon removal.
+    if (modelId === "gemini-argon-task-pool") {
+      return MODEL_SPEC_BY_ID.get("gemini-neon-pool") ?? MODEL_SPECS[0]!;
+    }
   }
   return MODEL_SPECS[0]!;
 }
@@ -214,9 +208,9 @@ export function defaultConfig(secret = randomBytes(24).toString("hex")): AppConf
 export function defaultAccounts(): AccountsFile {
   return {
     accounts: [
-      { id: "mualim-pro", profile: "pro", user_index: 1, tier: "pro", models: ["gemini-neon", "gemini-argon-task", "gemini-helium"], priority: 1 },
-      { id: "alsaboor1-pro", profile: "pro", user_index: 2, tier: "pro", models: ["gemini-neon", "gemini-argon-task", "gemini-helium"], priority: 2 },
-      { id: "mughalistian-pro", profile: "pro", user_index: 3, tier: "pro", models: ["gemini-neon", "gemini-argon-task", "gemini-helium"], priority: 3 },
+      { id: "mualim-pro", profile: "pro", user_index: 1, tier: "pro", models: ["gemini-neon", "gemini-helium"], priority: 1 },
+      { id: "alsaboor1-pro", profile: "pro", user_index: 2, tier: "pro", models: ["gemini-neon", "gemini-helium"], priority: 2 },
+      { id: "mughalistian-pro", profile: "pro", user_index: 3, tier: "pro", models: ["gemini-neon", "gemini-helium"], priority: 3 },
       { id: "saboor-free", profile: "free", user_index: 0, tier: "free", models: ["gemini-helium"], priority: 10 },
     ],
   };

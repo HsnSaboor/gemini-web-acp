@@ -133,9 +133,9 @@ describe("browser pool, devmode driver & usage parser", () => {
     expect(classifyDomState("ok", "Helium", "Neon").downgraded).toBe(true);
     // Task mode never flags a Neon downgrade even if model spec was Neon before /mode task.
     expect(classifyDomState("", "Auto", "Neon", { interactionMode: "task" }).downgraded).toBe(false);
-    expect(classifyDomState("Task storage full — clear execution data", "Argon", "Argon").sandboxFull).toBe(true);
+    expect(classifyDomState("Task storage full — clear execution data", "Neon", "Neon").sandboxFull).toBe(true);
     expect(
-      classifyDomState("Transport for env PROD not found in configuration", "Argon", "Argon").mcpTransportError,
+      classifyDomState("Transport for env PROD not found in configuration", "Neon", "Neon").mcpTransportError,
     ).toBe(true);
   });
 
@@ -158,14 +158,14 @@ describe("browser pool, devmode driver & usage parser", () => {
     ).toBe(false);
     // A short, plain Task-mode error reply is still detected.
     expect(
-      classifyDomState("", "Argon", "Argon", {
+      classifyDomState("", "Neon", "Neon", {
         responseText: "> Task mode sandbox storage full — clear execution data in Gemini Settings → Task settings.",
         interactionMode: "task",
       }).sandboxFull,
     ).toBe(true);
     // A normal multi-paragraph Task-mode answer that mentions storage is not an error.
     expect(
-      classifyDomState("", "Argon", "Argon", {
+      classifyDomState("", "Neon", "Neon", {
         responseText: "Here is how to clean the sandbox storage.\n\n1. Open Settings\n2. Clear execution data\n3. Retry the task",
         interactionMode: "task",
       }).sandboxFull,
@@ -239,5 +239,24 @@ describe("browser pool, devmode driver & usage parser", () => {
     expect(unwrapGeminiHref("https://www.google.com/search?q=gemini+web+acp")).toBe(
       "https://www.google.com/search?q=gemini+web+acp",
     );
+  });
+
+  test("AccountPool strictly restricts free accounts to Helium only (never Neon)", () => {
+    const client = new FakeBrowserClient();
+    const accounts = [
+      { id: "pro-1", profile: "pro", user_index: 0, tier: "pro" as const, models: ["gemini-neon", "gemini-helium"], priority: 1 },
+      // Even if a free account misconfigures gemini-neon, pool must enforce Helium-only.
+      { id: "free-1", profile: "free", user_index: 1, tier: "free" as const, models: ["gemini-neon", "gemini-helium"], priority: 1 },
+    ];
+    const pool = new AccountPool(accounts, client, defaultConfig().browser);
+    try {
+      const neonCandidates = pool.selectCandidates(resolveModelSpec("gemini-neon-pool"));
+      expect(neonCandidates.map((a) => a.id)).toEqual(["pro-1"]);
+
+      const heliumCandidates = pool.selectCandidates(resolveModelSpec("gemini-helium-pool"));
+      expect(heliumCandidates.map((a) => a.id)).toEqual(["free-1"]);
+    } finally {
+      pool.dispose();
+    }
   });
 });

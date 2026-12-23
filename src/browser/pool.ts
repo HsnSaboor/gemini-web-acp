@@ -162,6 +162,8 @@ export class AccountPool {
       list = this.accounts.filter(
         (a) =>
           a.tier === model.tier &&
+          // Free accounts are strictly restricted to Helium (Neon is locked on free accounts).
+          (a.tier !== "free" || model.accountModel === "gemini-helium") &&
           (Array.isArray(a.models) ? a.models.includes(model.accountModel) : true) &&
           !excludeIds.has(a.id) &&
           !this.isCoolingDown(a.id),

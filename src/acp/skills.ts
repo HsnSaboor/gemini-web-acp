@@ -163,7 +163,7 @@ export function discoverSkills(cwd: string): DiscoveredSkill[] {
  */
 export function buildAvailableCommands(skills: DiscoveredSkill[]): AcpAvailableCommand[] {
   return [
-    { name: "model", description: "Switch Gemini Web model (gemini-neon-pool, gemini-neon-jio, gemini-argon-task-pool, gemini-helium-pool)", input: { hint: "model-id" } },
+    { name: "model", description: "Switch Gemini Web model (gemini-neon-pool, gemini-neon-jio, gemini-helium-pool)", input: { hint: "model-id" } },
     { name: "mode", description: "Switch Gemini Web mode (chat | task)", input: { hint: "chat | task" } },
     { name: "thinking", description: "Set Gemini Web thinking level (low | medium | high)", input: { hint: "low | medium | high" } },
     { name: "stats", description: "Show today's SQLite token telemetry summary" },

@@ -374,87 +374,87 @@ export class DevmodeDriver implements PromptExecutor {
     })()`;
     try {
       let appliedThinking: string | null = null;
-      if (mode === "chat") {
-        const current = await this.client.evalInTab<string>(
-          tabId,
-          `(() => {
-            const el = document.querySelector('button[aria-label^="Open mode picker" i], [data-test-id="model-selector"], button[aria-label*="model" i], .model-picker-label');
-            return el ? ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim() : '';
-          })()`,
-          { timeoutMs: 6000, retryOnTimeout: false },
-        );
-        const expectedRe = expectedBadge ? new RegExp(`\\b${expectedBadge}\\b`, "i") : null;
-        const needsModel = Boolean(typeof current === "string" && current.length > 0 && expectedRe && !expectedRe.test(current));
-        const openMenuExpr = `(() => {
-          if (document.querySelector('.cdk-overlay-pane')) return true;
+      // Both Chat and Task modes expose the model picker (Helium vs Neon) and, when
+      // available in the overlay menu, the Thinking Level submenu.
+      const current = await this.client.evalInTab<string>(
+        tabId,
+        `(() => {
           const el = document.querySelector('button[aria-label^="Open mode picker" i], [data-test-id="model-selector"], button[aria-label*="model" i], .model-picker-label');
-          if (el) { el.click(); return true; }
-          return false;
-        })()`;
-        if (needsModel) {
-          await this.client.evalInTab<boolean>(tabId, openMenuExpr, { timeoutMs: 6000, retryOnTimeout: false });
-          await Bun.sleep(250);
-          const clickedModel = await this.client.evalInTab<boolean>(
-            tabId,
-            `(() => {
-              const expected = ${jsString(expectedBadge)};
-              const item = [...document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitemradio"]')].find(
-                (e) => new RegExp('\\\\b' + expected + '\\\\b', 'i').test(e.innerText || ''),
-              );
-              if (item) { item.click(); return true; }
-              return false;
-            })()`,
-            { timeoutMs: 6000, retryOnTimeout: false },
-          );
-          if (clickedModel === true) {
-            const modelDeadline = Date.now() + 2500;
-            while (Date.now() < modelDeadline) {
-              await Bun.sleep(150);
-              const cur = await this.client.evalInTab<string>(tabId, readBadgeExpr, { timeoutMs: 5000, retryOnTimeout: false }).catch(() => "");
-              if (typeof cur !== "string" || !cur || expectedRe?.test(cur)) break;
-            }
-          }
-        }
+          return el ? ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim() : '';
+        })()`,
+        { timeoutMs: 6000, retryOnTimeout: false },
+      );
+      const expectedRe = expectedBadge ? new RegExp(`\\b${expectedBadge}\\b`, "i") : null;
+      const needsModel = Boolean(typeof current === "string" && current.length > 0 && expectedRe && !expectedRe.test(current));
+      const openMenuExpr = `(() => {
+        if (document.querySelector('.cdk-overlay-pane')) return true;
+        const el = document.querySelector('button[aria-label^="Open mode picker" i], [data-test-id="model-selector"], button[aria-label*="model" i], .model-picker-label');
+        if (el) { el.click(); return true; }
+        return false;
+      })()`;
+      if (needsModel) {
         await this.client.evalInTab<boolean>(tabId, openMenuExpr, { timeoutMs: 6000, retryOnTimeout: false });
-        await Bun.sleep(220);
-        const clickedTl = await this.client.evalInTab<boolean>(
+        await Bun.sleep(250);
+        const clickedModel = await this.client.evalInTab<boolean>(
           tabId,
           `(() => {
-            const tlBtn = [...document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane div')].find(
-              (e) => /^thinking level$/i.test((e.innerText || '').trim()),
+            const expected = ${jsString(expectedBadge)};
+            const item = [...document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane [role="menuitemradio"]')].find(
+              (e) => new RegExp('\\\\b' + expected + '\\\\b', 'i').test(e.innerText || '') && !e.hasAttribute('disabled') && e.getAttribute('aria-disabled') !== 'true',
             );
-            if (tlBtn) { tlBtn.click(); return true; }
+            if (item) { item.click(); return true; }
             return false;
           })()`,
           { timeoutMs: 6000, retryOnTimeout: false },
         );
-        if (clickedTl) {
-          await Bun.sleep(200);
-          const picked = await this.client.evalInTab<boolean>(
-            tabId,
-            `(() => {
-              const targetThinking = ${jsString(thinkingLevel)};
-              const choice = [...document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane div')].find(
-                (e) => new RegExp('^' + targetThinking + '\\\\b', 'i').test((e.innerText || '').trim()) && e.children.length <= 2,
-              );
-              if (choice) { choice.click(); return true; }
-              return false;
-            })()`,
-            { timeoutMs: 6000, retryOnTimeout: false },
-          );
-          if (picked) {
-            appliedThinking = thinkingLevel;
+        if (clickedModel === true) {
+          const modelDeadline = Date.now() + 2500;
+          while (Date.now() < modelDeadline) {
             await Bun.sleep(150);
+            const cur = await this.client.evalInTab<string>(tabId, readBadgeExpr, { timeoutMs: 5000, retryOnTimeout: false }).catch(() => "");
+            if (typeof cur !== "string" || !cur || expectedRe?.test(cur)) break;
           }
         }
-        await this.client
-          .evalInTab<boolean>(
-            tabId,
-            `(() => { if (document.querySelector('.cdk-overlay-pane')) { document.body.click(); return true; } return false; })()`,
-            { timeoutMs: 5000, retryOnTimeout: false },
-          )
-          .catch(() => false);
       }
+      await this.client.evalInTab<boolean>(tabId, openMenuExpr, { timeoutMs: 6000, retryOnTimeout: false });
+      await Bun.sleep(220);
+      const clickedTl = await this.client.evalInTab<boolean>(
+        tabId,
+        `(() => {
+          const tlBtn = [...document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane div')].find(
+            (e) => /^thinking level$/i.test((e.innerText || '').trim()),
+          );
+          if (tlBtn) { tlBtn.click(); return true; }
+          return false;
+        })()`,
+        { timeoutMs: 6000, retryOnTimeout: false },
+      );
+      if (clickedTl) {
+        await Bun.sleep(200);
+        const picked = await this.client.evalInTab<boolean>(
+          tabId,
+          `(() => {
+            const targetThinking = ${jsString(thinkingLevel)};
+            const choice = [...document.querySelectorAll('.cdk-overlay-pane gem-menu-item, .cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane div')].find(
+              (e) => new RegExp('^' + targetThinking + '\\\\b', 'i').test((e.innerText || '').trim()) && e.children.length <= 2,
+            );
+            if (choice) { choice.click(); return true; }
+            return false;
+          })()`,
+          { timeoutMs: 6000, retryOnTimeout: false },
+        );
+        if (picked) {
+          appliedThinking = thinkingLevel;
+          await Bun.sleep(150);
+        }
+      }
+      await this.client
+        .evalInTab<boolean>(
+          tabId,
+          `(() => { if (document.querySelector('.cdk-overlay-pane')) { document.body.click(); return true; } return false; })()`,
+          { timeoutMs: 5000, retryOnTimeout: false },
+        )
+        .catch(() => false);
       const badgeAfter = await this.client.evalInTab<string>(tabId, readBadgeExpr, { timeoutMs: 6000, retryOnTimeout: false });
       logStderr("driver", `Mode=${mode} expected=${expectedBadge} observed=${badgeAfter || "unknown"} thinking=${appliedThinking ?? thinkingLevel}`);
       return badgeAfter || null;
@@ -594,8 +594,14 @@ export class DevmodeDriver implements PromptExecutor {
       });
       const stopEnabled = stopBtns.some((b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true');
       const stopDisabled = !stopEnabled && stopBtns.length > 0;
+      const lastModelResp = [...document.querySelectorAll('model-response, [data-message-author-role="model"]')].at(-1) || null;
+      const lastHasActions = Boolean(
+        lastModelResp && lastModelResp.querySelector('message-actions, [data-test-id="message-actions"], button[aria-label*="Good response" i], button[aria-label*="Copy" i]'),
+      );
+      const busySel = '.loading-indicator, mat-progress-bar[mode="indeterminate"], mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-busy="true"], bard-avatar.thinking, .thinking-indicator';
+      const busyRoot = lastModelResp || document.querySelector('.response-container-content');
       const busyIndicator = Boolean(
-        document.querySelector('.response-container-content .loading-indicator, mat-progress-bar[mode="indeterminate"], mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-busy="true"], bard-avatar.thinking, .thinking-indicator'),
+        !lastHasActions && busyRoot && [...busyRoot.querySelectorAll(busySel)].some((el) => isVisible(el)),
       );
       return { modalState, stopEnabled, stopDisabled, busyIndicator };
     })()`;
@@ -771,16 +777,23 @@ export class DevmodeDriver implements PromptExecutor {
       const prevLastSig = prevLastTextLen > 0
         ? prevLastTextLen + ':' + lastExistingText.slice(0, 48) + ':' + lastExistingText.slice(-48)
         : '';
-      const prevUserQueryCount = document.querySelectorAll('user-query, [data-message-author-role="user"]').length;
+      const uqNodes = [...document.querySelectorAll('user-query, [data-message-author-role="user"]')];
+      const prevUserQueryCount = uqNodes.length;
+      const lastUq = uqNodes.length ? uqNodes[uqNodes.length - 1] : null;
+      const lastUqText = lastUq ? (lastUq.innerText || '').trim() : '';
+      const prevLastUserQuerySig = lastUqText.length > 0
+        ? lastUqText.length + ':' + lastUqText.slice(0, 48) + ':' + lastUqText.slice(-48)
+        : '';
       window.__gwaSnapKey = '';
       ${quillInjectBody(prompt)}
-      return { prevCount, prevUserQueryCount, prevLastTextLen, prevLastSig, editorLen: __gwaEditorLen };
+      return { prevCount, prevUserQueryCount, prevLastTextLen, prevLastSig, prevLastUserQuerySig, editorLen: __gwaEditorLen };
     })()`;
     const meta = await this.client.evalInTab<{
       prevCount: number;
       prevUserQueryCount: number;
       prevLastTextLen: number;
       prevLastSig: string;
+      prevLastUserQuerySig?: string;
       editorLen?: number;
     }>(tabId, prepExpr, { timeoutMs: 12_000, retryOnTimeout: false });
     if (prompt.trim().length > 0 && meta?.editorLen === 0) {
@@ -915,10 +928,18 @@ export class DevmodeDriver implements PromptExecutor {
       throw new Error("Gemini Send message button never became enabled (turn cancelled)");
     }
 
-    // Verify submission landed (user-query mounted or composer cleared + Stop visible); retry once if stuck.
+    // Verify submission landed (new/mutated user-query, fresh model-response, cleared composer,
+    // or visible Stop/thinking indicator — handles virtualized long chats & image uploads).
     const verifyExpr = (retryClick: boolean) => `(() => {
       const prevUqs = ${meta.prevUserQueryCount};
       const prevMrs = ${meta.prevCount};
+      const prevLastUqSig = ${jsString(meta.prevLastUserQuerySig ?? "")};
+      const promptNonEmpty = ${promptNonEmpty ? "true" : "false"};
+      const isVisible = (el) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+      };
       const dialogs = [...document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-overlay-pane')];
       for (const d of dialogs) {
         const txt = (d.innerText || '').trim();
@@ -928,20 +949,47 @@ export class DevmodeDriver implements PromptExecutor {
         );
         if (yesBtn && !yesBtn.disabled) yesBtn.click();
       }
-      const uqNow = document.querySelectorAll('user-query, [data-message-author-role="user"]').length;
-      const mrNow = document.querySelectorAll('model-response, [data-message-author-role="model"]').length;
-      if (uqNow > prevUqs || mrNow > prevMrs) return true;
+      const uqNodes = [...document.querySelectorAll('user-query, [data-message-author-role="user"]')];
+      const mrNodes = [...document.querySelectorAll('model-response, [data-message-author-role="model"]')];
+      const uqNow = uqNodes.length;
+      const mrNow = mrNodes.length;
+      const freshMrs = mrNodes.filter((n) => !n.hasAttribute('data-gwa-stale')).length;
+      if (uqNow > prevUqs || mrNow > prevMrs || freshMrs > 0) return true;
+      const lastUq = uqNodes.length ? uqNodes[uqNodes.length - 1] : null;
+      const lastUqText = lastUq ? (lastUq.innerText || '').trim() : '';
+      const lastUqSig = lastUqText.length > 0
+        ? lastUqText.length + ':' + lastUqText.slice(0, 48) + ':' + lastUqText.slice(-48)
+        : '';
+      if (lastUqSig && lastUqSig !== prevLastUqSig) return true;
       const ed =
         document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
         document.querySelector('rich-textarea [contenteditable="true"][aria-label*="prompt" i]') ||
         document.querySelector('textarea[aria-label*="prompt" i], textarea');
       const rem = ((ed?.value ?? ed?.innerText ?? '') + '').trim().length;
-      const stop = [...document.querySelectorAll('button')].find((b) => /stop/i.test(b.getAttribute('aria-label') || '') || /^stop$/i.test((b.innerText || '').trim()));
-      if (rem === 0 && Boolean(stop)) return true;
-      if (${retryClick ? "true" : "false"}) {
+      // If we injected non-empty text and clicked Send, and the composer is now empty,
+      // Gemini Web accepted the prompt (even if Stop/DOM nodes are still mounting).
+      if (promptNonEmpty && rem === 0) return true;
+      const stopVisible = [...document.querySelectorAll('button')].some((b) => {
+        const aria = (b.getAttribute('aria-label') || '').trim();
+        const tip = (b.getAttribute('mattooltip') || b.getAttribute('title') || b.getAttribute('data-test-id') || '').trim();
+        const cls = String(b.className || '');
+        const txt = (b.innerText || '').trim();
+        const iconText = [...b.querySelectorAll('mat-icon, span, i')]
+          .map((e) => ((e.innerText || '') + ' ' + (e.getAttribute('fonticon') || '')).trim())
+          .join(' ');
+        const matches =
+          /stop(?:\\s+response|\\s+generating)?/i.test(aria) ||
+          /stop/i.test(tip) ||
+          /stop/i.test(cls) ||
+          /^stop$/i.test(txt) ||
+          /^stop$/i.test(iconText);
+        return matches && isVisible(b);
+      });
+      if (stopVisible) return true;
+      if (${retryClick ? "true" : "false"} && rem > 0) {
         const curSend = [...document.querySelectorAll('button')].find((b) => {
           const a = (b.getAttribute('aria-label') || '').toLowerCase();
-          return /send message|send|submit/i.test(a) && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+          return /send message|send|submit/i.test(a) && isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
         });
         if (curSend) {
           const wrapper = curSend.closest('gem-icon-button');
@@ -956,12 +1004,12 @@ export class DevmodeDriver implements PromptExecutor {
     })()`;
 
     let submitted = false;
-    const verifyDeadline = Date.now() + 6_000;
+    const verifyDeadline = Date.now() + 10_000;
     let retried = false;
     while (Date.now() < verifyDeadline) {
       if (opts?.signal?.aborted) throw new Error("Turn cancelled");
       await sleepAbortable(150, opts?.signal);
-      const shouldRetry = !retried && Date.now() > verifyDeadline - 2_200;
+      const shouldRetry = !retried && Date.now() > verifyDeadline - 3_500;
       if (shouldRetry) retried = true;
       submitted = await this.client
         .evalInTab<boolean>(tabId, verifyExpr(shouldRetry), {
@@ -972,9 +1020,9 @@ export class DevmodeDriver implements PromptExecutor {
       if (submitted) break;
     }
     if (!submitted) {
-      // Deterministic one-shot recovery instead of leaving the turn stalled forever.
-      logStderr("driver", "Post-submit verification failed; reinjecting prompt and retrying Send once");
-      await this.injectEditorText(tabId, prompt).catch(() => false);
+      // One-shot recovery ONLY when composer still actually holds unsubmitted text;
+      // never re-inject into an already-cleared composer.
+      logStderr("driver", "Post-submit verification failed; retrying Send once");
       await this.client
         .evalInTab(
           tabId,
@@ -990,7 +1038,7 @@ export class DevmodeDriver implements PromptExecutor {
           { timeoutMs: 6000, retryOnTimeout: false },
         )
         .catch(() => {});
-      await sleepAbortable(1200, opts?.signal);
+      await sleepAbortable(1500, opts?.signal);
       submitted = await this.client
         .evalInTab<boolean>(tabId, verifyExpr(false), { timeoutMs: 6000, retryOnTimeout: false })
         .catch(() => false);
@@ -1287,16 +1335,34 @@ export class DevmodeDriver implements PromptExecutor {
             const cs = getComputedStyle(b);
             return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
           });
-          const pageBusy = Boolean(document.querySelector(
-            '.response-container-content .loading-indicator, mat-progress-bar[mode="indeterminate"], mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-busy="true"], bard-avatar.thinking, .thinking-indicator'
-          ));
-          const thinkingBusy = Boolean(
-            (last && last.querySelector('mat-progress-bar[mode="indeterminate"], mat-spinner, mat-progress-spinner, .loading-indicator, [aria-busy="true"], bard-avatar.thinking, .thinking-indicator')) ||
-            pageBusy,
-          );
+          const isVisible = (el) => {
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+          };
+          const busySel = '.loading-indicator, mat-progress-bar[mode="indeterminate"], mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-busy="true"], bard-avatar.thinking, .thinking-indicator';
           const hasCompletedActions = Boolean(last && last.querySelector('message-actions, [data-test-id="message-actions"], button[aria-label*="Good response" i], button[aria-label*="Copy" i]'));
+          // Scope busy checks to VISIBLE indicators inside the active model-response only.
+          // Never let hidden/offscreen/DevMode-sidebar aria-busy or stale spinners keep a
+          // completed response stuck forever once message-actions are mounted and Stop is gone.
+          const lastVisibleBusy = Boolean(
+            last && !hasCompletedActions && [...last.querySelectorAll(busySel)].some((el) => isVisible(el)),
+          );
+          const pageBusy = Boolean(
+            !hasCompletedActions &&
+            (lastVisibleBusy ||
+              (!last && [...document.querySelectorAll('.response-container-content ' + busySel)].some((el) => isVisible(el)))),
+          );
+          const thinkingBusy = lastVisibleBusy || pageBusy;
+          const statusHeaderText = (!hasCompletedActions && last)
+            ? [...last.children]
+                .filter((el) => !el.matches('message-content') && !el.querySelector('message-content'))
+                .map((el) => (el.innerText || '').trim())
+                .join(' ')
+                .slice(0, 280)
+            : '';
           const thinkingLabelActive = Boolean(
-            !hasCompletedActions && last && /thinking it through|searching the web|running tool|working on|analy[sz]ing|planning/i.test((last.innerText || '').slice(0, 280)),
+            !hasCompletedActions && statusHeaderText && /thinking it through|searching the web|running tool|working on|analy[sz]ing|planning/i.test(statusHeaderText),
           );
           const hasComposer = Boolean(document.querySelector(
             'rich-textarea .ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"][aria-label*="prompt" i], textarea[aria-label*="prompt" i], textarea'
@@ -1507,7 +1573,7 @@ export class DevmodeDriver implements PromptExecutor {
           (snap.sendReady || snap.hasCompletedActions);
         if (pageIdle && snap.text === lastText) {
           stableTicks += 1;
-          const readyToClose = snap.hasCompletedActions ? stableTicks >= 3 : stableTicks >= 4;
+          const readyToClose = snap.hasCompletedActions ? stableTicks >= 2 : stableTicks >= 3;
           if (readyToClose) {
             if (snap.text.length > emittedText.length) {
               if (snap.text.startsWith(emittedText)) {
@@ -1733,8 +1799,7 @@ export class DevmodeDriver implements PromptExecutor {
             );
         const badgeVerified =
           observed !== null &&
-          (session.interactionMode === "task" ||
-            new RegExp(`\\b${session.model.observedBadge}\\b`, "i").test(observed));
+          new RegExp(`\\b${session.model.observedBadge}\\b`, "i").test(observed);
         session.appliedTabState = badgeVerified
           ? {
               tabId: pooled.tabId,
@@ -1910,7 +1975,7 @@ export class DevmodeDriver implements PromptExecutor {
               logStderr("driver", `Relayed ${imgPaths.length} tool image(s) from [${tools}]: ok=${ok}`);
               if (!ok) break;
               await Bun.sleep(600);
-              emitChunk("\n\n");
+              if (turnEmittedText) emitChunk("\n\n");
               const relayPrompt = `[acp_session_id=${session.sessionId}] Attached above are the ${imgPaths.length} image(s) returned by your previous tool call(s) (${tools}). Inspect the attached image(s) visually now and finish answering the user's request directly.`;
               const nextMeta = await this.submitPrompt(pooled.tabId, relayPrompt, {
                 skipHydrationWait: true,
@@ -1992,6 +2057,7 @@ export class DevmodeDriver implements PromptExecutor {
             // Preserve the Task slot and switch to Chat mode (reuses existing Chat slot if one exists,
             // otherwise opens a fresh Chat with full <context_handoff>).
             session.setModel("gemini-neon-pool");
+            session.setMode("chat");
             onStateChange?.();
             continue;
           }

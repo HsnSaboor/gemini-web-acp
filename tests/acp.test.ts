@@ -135,7 +135,6 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(init.availableModels.map((m) => m.modelId)).toEqual([
       "gemini-neon-pool",
       "gemini-neon-jio",
-      "gemini-argon-task-pool",
       "gemini-helium-pool",
     ]);
 
@@ -145,7 +144,7 @@ describe("ACP v1 server & T3 proxy", () => {
       method: "session/new",
       params: {
         cwd,
-        model: "gemini-argon-task-pool",
+        model: "gemini-neon-pool",
         mcpServers: [{ name: "t3-code", url: `http://127.0.0.1:${mockT3.port}/mcp` }],
       },
     });
@@ -160,36 +159,37 @@ describe("ACP v1 server & T3 proxy", () => {
     };
     expect(cmdUpdate.update.sessionUpdate).toBe("available_commands_update");
     expect(cmdUpdate.update.availableCommands.map((c) => c.name)).toContain("thinking");
-    expect(newRes.modes.currentModeId).toBe("task");
-    expect(newRes.models.currentModelId).toBe("gemini-argon-task-pool");
+    expect(newRes.modes.currentModeId).toBe("chat");
+    expect(newRes.models.currentModelId).toBe("gemini-neon-pool");
     expect(newRes.models.availableModels[0]?._meta?.reasoningEfforts?.length).toBe(3);
-    // Task mode omits thinking config option and exposes mode + model.
-    expect(newRes.configOptions.map((c) => c.id)).toEqual(["mode", "model"]);
+    // Both Chat and Task modes expose mode + model + thinking config options.
+    expect(newRes.configOptions.map((c) => c.id)).toEqual(["mode", "model", "thinking"]);
 
     await acp.handleMessage({
       jsonrpc: "2.0",
       id: 20,
-      method: "session/set_model",
-      params: { sessionId: newRes.sessionId, modelId: "gemini-neon-pool" },
+      method: "session/set_mode",
+      params: { sessionId: newRes.sessionId, modeId: "task" },
     });
     expect(acp.getSession(newRes.sessionId)!.model.id).toBe("gemini-neon-pool");
-    expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("chat");
+    expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
     expect(
       out.some(
         (m) =>
           m.method === "session/update" &&
           (m.params as { update?: { sessionUpdate?: string; currentModeId?: string } })?.update?.sessionUpdate === "current_mode_update" &&
-          (m.params as { update?: { currentModeId?: string } })?.update?.currentModeId === "chat",
+          (m.params as { update?: { currentModeId?: string } })?.update?.currentModeId === "task",
       ),
     ).toBe(true);
 
-    // Switch back to task model for downstream assertions.
+    // Switching models in Task mode preserves Task mode.
     await acp.handleMessage({
       jsonrpc: "2.0",
       id: 22,
       method: "session/set_model",
-      params: { sessionId: newRes.sessionId, modelId: "gemini-argon-task-pool" },
+      params: { sessionId: newRes.sessionId, modelId: "gemini-neon-jio" },
     });
+    expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
 
     await acp.handleMessage({
       jsonrpc: "2.0",
@@ -279,7 +279,8 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(forked.conversationUrl).toBeNull();
     expect(forked.hasSentFirstTurn).toBe(true);
     expect(db.getSessionMessages(forkRes.sessionId, 10).length).toBeGreaterThanOrEqual(2);
-    expect(forked.model.id).toBe("gemini-argon-task-pool");
+    expect(forked.model.id).toBe("gemini-neon-jio");
+    expect(forked.interactionMode).toBe("task");
     expect(forked.thinkingLevel).toBe("high");
     expect(forked.title).toBe("Persisted Test");
     expect(forked.getTools().map((t) => t.name)).toContain("html_render");
@@ -869,5 +870,32 @@ describe("ACP v1 server & T3 proxy", () => {
         newText: "line1\nconst x = 2;\nline3\n",
       },
     ]);
+  });
+
+  test("Task mode exposes thinking config option and clearToolImages drops superseded html_preview images", async () => {
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    const sess = await SessionContext.create({ cwd, modelId: "gemini-neon-pool", interactionMode: "task", thinkingLevel: "high", config: cfg });
+    try {
+      const opts = sess.toConfigOptions();
+      const thinkingOpt = opts.find((o) => o.id === "thinking");
+      expect(thinkingOpt).toBeDefined();
+      expect(thinkingOpt?.currentValue).toBe("high");
+
+      // Queue an html_preview image and a read image; clearing html_preview leaves read intact.
+      const imgPath1 = join(cwd, "preview-test.png");
+      const imgPath2 = join(cwd, "read-test.png");
+      writeFileSync(imgPath1, "png-preview");
+      writeFileSync(imgPath2, "png-read");
+      expect(sess.queueToolImage(imgPath1, "html_preview", "aaa")).toBe(true);
+      expect(sess.queueToolImage(imgPath2, "read", "bbb")).toBe(true);
+      expect(sess.clearToolImages("html_preview")).toBe(1);
+      const remaining = sess.drainToolImages();
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0]!.toolName).toBe("read");
+    } finally {
+      sess.dispose();
+    }
   });
 });

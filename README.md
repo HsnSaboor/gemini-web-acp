@@ -1,6 +1,6 @@
 # gemini-web-acp
 
-Single-binary TypeScript / Bun AOT ACP provider that bridges **Gemini Web** (`Neon` Chat, `Argon` Task, `Helium` Free/Pro) into **T3 Code** with full native UI parity:
+Single-binary TypeScript / Bun AOT ACP provider that bridges **Gemini Web** (`Neon` Pro, `Helium` Free/Pro — both supporting Chat & Task modes) into **T3 Code** with full native UI parity:
 
 - **Latest `@earendil-works/pi-coding-agent` (1.11.0)** SDK factory tools (`createCodingTools(cwd)`, `createReadOnlyTools(cwd)`) + async `bash` soft-timeout job registry (`bash`, `bash_poll`, `bash_kill`) + concurrent `read_files` + multimodal-safe `~/.pi/agent/extensions` loader
 - **Dual-era Streamable HTTP MCP** (`/mcp/:secret`): **MCP `2026-07-28`** (`server/discover`, stateless `_meta` envelope, `Mcp-Method`/`Mcp-Name` headers) + **`2025-11-25` / `2025-03-26`** (`initialize`), with automatic multi-process primary/peer hub election & forwarding

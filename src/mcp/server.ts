@@ -16,6 +16,7 @@ export interface McpSessionLike {
   abortController?: AbortController;
   getTools(): McpToolEntry[];
   queueToolImage?(filePath: string, toolName: string, hash: string): boolean;
+  clearToolImages?(toolName: string): number;
   requestPermission?(toolName: string, args: Record<string, unknown>, toolCallId?: string): Promise<boolean>;
   onToolStart?(event: {
     toolCallId: string;
@@ -535,6 +536,12 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           exitCode: result.exitCode,
         });
 
+        if (!result.isError && tool.name === "html_render") {
+          const cleared = session.clearToolImages?.("html_preview") ?? 0;
+          if (cleared > 0) {
+            logStderr("mcp-media", `Cleared ${cleared} superseded html_preview image(s) after html_render`);
+          }
+        }
         const queuedImages = !result.isError ? queueResultImages(session, tool.name, result) : 0;
         if (queuedImages > 0) {
           logStderr("mcp-media", `Queued ${queuedImages} image(s) from ${tool.name} for visual relay`);
