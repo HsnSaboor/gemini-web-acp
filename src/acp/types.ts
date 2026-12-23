@@ -87,7 +87,31 @@ const DOC_EXTS = new Set([
   ".dart", ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".sh", ".sql", ".css", ".scss",
 ]);
 
-const ATTACHED_ANY_RE = /\[Attached (?:image|file|video|audio) "[^"]*" is saved at:\s*([^\]]+)\]/gi;
+const ATTACHED_LINE_RE = /^\[Attached (?:image|file|video|audio) "[^"]*" is saved at:\s*([^\]]+)\]$/i;
+
+/**
+ * Extracts only the real trailing `[Attached ... is saved at: <path>]` markers appended by T3 Code
+ * at the end of `<user_request>` (or end of the text block), ignoring any pasted transcripts or
+ * quoted attachment lines earlier in the prompt body.
+ */
+function extractTrailingAttachedPaths(text: string): string[] {
+  const closeIdx = text.toLowerCase().lastIndexOf("</user_request>");
+  const scope = closeIdx >= 0 ? text.slice(0, closeIdx) : text;
+  const lines = scope.split(/\r?\n/);
+  const found: string[] = [];
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(ATTACHED_LINE_RE);
+    if (match?.[1]) {
+      found.push(match[1]);
+    } else {
+      break;
+    }
+  }
+  found.reverse();
+  return found;
+}
 
 function sha256Hex(data: Buffer | string): string {
   return createHash("sha256").update(data).digest("hex");
@@ -151,8 +175,8 @@ export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
   for (const b of blocks) {
     if (b.type === "text" && typeof b.text === "string") {
       parts.push(b.text);
-      for (const m of b.text.matchAll(ATTACHED_ANY_RE)) {
-        if (m[1]) pushPath(m[1]);
+      for (const attachedPath of extractTrailingAttachedPaths(b.text)) {
+        pushPath(attachedPath);
       }
     } else if (b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
       materialize(b.data, b.mimeType, imagePaths);

@@ -334,6 +334,28 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(extracted.docPaths).toEqual([docFile]);
     expect(extracted.tempFiles.length).toBe(0);
 
+    // Pasted transcripts in the middle of a prompt containing old [Attached ...] lines must NOT
+    // be re-uploaded — only the real trailing attachment trailer before </user_request>.
+    const oldFile = join(cwd, "old-transcript.png");
+    writeFileSync(oldFile, Buffer.from("different-image-bytes"));
+    const pastedTranscript = extractPromptPayload([
+      {
+        type: "text",
+        text: [
+          "<user_request>",
+          "Look at this pasted transcript:",
+          `[Attached image "old.png" is saved at: ${oldFile}]`,
+          "Now inspect only the new screenshot below:",
+          "<t3_context version=\"1\"></t3_context>",
+          "",
+          `[Attached image "sample.png" is saved at: ${imgFile}]`,
+          "</user_request>",
+          "<runtime_info>test</runtime_info>",
+        ].join("\n"),
+      },
+    ]);
+    expect(pastedTranscript.imagePaths).toEqual([imgFile]);
+
     // Identical base64 blocks without a path marker materialize exactly once.
     const extracted2 = extractPromptPayload([
       { type: "image", data: png1x1, mimeType: "image/png" },

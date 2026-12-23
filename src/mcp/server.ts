@@ -110,7 +110,7 @@ function injectSessionParam(schema: Record<string, unknown>): Record<string, unk
   if (!("session_id" in properties)) {
     properties.session_id = {
       type: "string",
-      description: "Optional ACP session_id for routing concurrent threads",
+      description: "ACP session_id from your [acp_session_id=...] prompt tag (required when multiple threads are active)",
     };
   }
   return { ...schema, type: schema.type ?? "object", properties };
