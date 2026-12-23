@@ -22,9 +22,20 @@ export function unwrapGeminiHref(href: string, homeDir = homedir()): string {
     url.searchParams.get("url") ??
     url.searchParams.get("u");
   if (!raw) return href;
-  const isLocal = raw.startsWith("file://") || raw.startsWith("/") || raw.startsWith("~/");
+  const isLocal =
+    raw.startsWith("file://") ||
+    raw.startsWith("/") ||
+    raw.startsWith("~/") ||
+    raw.startsWith("t3-thread://") ||
+    raw.startsWith("t3-context://");
   if (isLocal) {
-    if (raw.startsWith("file://")) return raw;
+    if (
+      raw.startsWith("file://") ||
+      raw.startsWith("t3-thread://") ||
+      raw.startsWith("t3-context://")
+    ) {
+      return raw;
+    }
     if (raw.startsWith("~/")) {
       const base = homeDir.replace(/\/+$/, "");
       return `file://${base}/${raw.slice(2)}`;

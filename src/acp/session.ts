@@ -225,6 +225,7 @@ export class SessionContext implements McpSessionLike {
   thinkingLevel: ThinkingLevel = "medium";
   title: string | null = null;
   titleLockedByClient = false;
+  hasUpgradedTitleFromGemini = false;
   hasSentFirstTurn = false;
   assignedAccountId: string | null = null;
   assignedTabId: string | null = null;

@@ -1248,7 +1248,7 @@ export class DevmodeDriver implements PromptExecutor {
           for (const row of stepRowEls) {
             const raw = ((row.querySelector('.step-text')?.innerText || row.innerText || '')).replace(/\\s+/g, ' ').trim();
             if (!raw) continue;
-            if (/^(?:geminiacp|geminiwebacp|stopped|show thinking|hide thinking|finished thinking|thinking(?: it through)?\\.{0,3})$/i.test(raw)) continue;
+            if (/^(?:geminiacp|geminiwebacp|stopped|complete|completed|done|finished|show thinking|hide thinking|finished thinking|thinking(?: it through)?\\.{0,3})$/i.test(raw)) continue;
             if (stepLines[stepLines.length - 1] !== raw) stepLines.push(raw);
           }
           const thoughtRaw = thoughtEl ? (thoughtEl.innerText || '') : '';
@@ -1450,7 +1450,11 @@ export class DevmodeDriver implements PromptExecutor {
 
       if (freshResponse) {
         let progressed = false;
-        if (snap.thoughtText.length > 0 && snap.thoughtText !== emittedThoughtText) {
+        // Never emit agent_thought_chunk after agent_message_chunk has already started
+        // streaming: ACP clients (including T3 Code) split the assistant message into a
+        // collapsed prior bubble + truncated trailing bubble whenever a reasoning chunk
+        // arrives mid-message (e.g. Gemini Task Mode's late "Complete" step row).
+        if (emittedText.length === 0 && snap.thoughtText.length > 0 && snap.thoughtText !== emittedThoughtText) {
           if (snap.thoughtText.startsWith(emittedThoughtText) && snap.thoughtText.length > emittedThoughtText.length) {
             const delta = snap.thoughtText.slice(emittedThoughtText.length);
             params.onThought?.(delta);
@@ -1480,9 +1484,11 @@ export class DevmodeDriver implements PromptExecutor {
           }
         }
         const isConnectingBanner = /^connecting to\b/i.test(snap.text);
+        // Always hold back the final unfinished block (mid-paragraph, mid-table, unclosed fence)
+        // during streaming polls; the complete final remainder is flushed once on readyToClose.
         const safePrefix = isConnectingBanner
           ? ""
-          : stableMarkdownPrefix(snap.text, snap.generating || toolsActive);
+          : stableMarkdownPrefix(snap.text, true);
         if (safePrefix.length > emittedText.length && safePrefix.startsWith(emittedText)) {
           const delta = safePrefix.slice(emittedText.length);
           emittedText = safePrefix;

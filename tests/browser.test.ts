@@ -232,6 +232,9 @@ describe("browser pool, devmode driver & usage parser", () => {
     expect(
       unwrapGeminiHref("https://www.google.com/url?q=file:///tmp/report.md&sa=D"),
     ).toBe("file:///tmp/report.md");
+    expect(
+      unwrapGeminiHref("https://www.google.com/search?q=t3-thread://v2/env-1/thr-2&authuser=1"),
+    ).toBe("t3-thread://v2/env-1/thr-2");
     expect(unwrapGeminiHref("https://example.com/a?q=/x")).toBe("https://example.com/a?q=/x");
     expect(unwrapGeminiHref("https://www.google.com/search?q=gemini+web+acp")).toBe(
       "https://www.google.com/search?q=gemini+web+acp",

@@ -365,7 +365,6 @@ export class AcpServer {
             title: session.title,
             updatedAt: new Date().toISOString(),
           });
-          void session.renameT3Thread(session.title);
         }
         // Per ACP spec, session/load replays prior conversation messages so clients/other harnesses
         // can reconstruct full context seamlessly.
@@ -852,10 +851,6 @@ export class AcpServer {
         // Also apply the clean title to the T3 Code thread sidebar via its MCP tool.
         void session.renameT3Thread(session.title);
       }
-    } else if (session.title && !session.titleLockedByClient) {
-      // Resumed/reused threads: ensure T3's sidebar title is repaired if it still holds
-      // the old raw truncated prompt.
-      void session.renameT3Thread(session.title);
     }
 
     const turn = session.beginTurn(systemContext ? `${systemContext}\n\n${promptText}` : promptText);
@@ -1046,14 +1041,18 @@ export class AcpServer {
         }
       }
 
-      // Upgrade session title if Gemini Web generated a meaningful conversation title
-      // and the client has not explicitly locked a custom title via session/set_title.
+      // Upgrade session title ONCE when Gemini Web generates a meaningful conversation title
+      // for a brand-new thread (never on inherited/reused threads or subsequent mode/account switches,
+      // and never if the client locked a custom title via session/set_title).
       if (
         !session.titleLockedByClient &&
+        !session.hasUpgradedTitleFromGemini &&
+        !session.inheritedFromThread &&
         isMeaningfulGeminiTitle(result.conversationTitle) &&
         result.conversationTitle !== session.title
       ) {
         session.title = result.conversationTitle;
+        session.hasUpgradedTitleFromGemini = true;
         this.emitSessionUpdate(session.sessionId, {
           sessionUpdate: "session_info_update",
           title: session.title,
@@ -1162,6 +1161,7 @@ export class AcpServer {
       }
       if (slotsToLoad.length > 0 || idMap.size > 0) {
         target.inheritedFromThread = true;
+        target.titleLockedByClient = true;
         target.assignedAccountId = prior.account_id ?? slotsToLoad[0]?.accountId ?? null;
         target.hasSentFirstTurn = prior.has_sent_first_turn || slotsToLoad.length > 0 || idMap.size > 0;
         const matchingSlot = target.getSlot(target.assignedAccountId, target.interactionMode);

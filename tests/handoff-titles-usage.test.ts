@@ -897,4 +897,127 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
 
     db.close();
   });
+
+  test("DevmodeDriver suppresses trailing agent_thought_chunk after message streaming starts so T3 never splits final Markdown tables", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-no-split-"));
+    const db = new TelemetryDB(join(dir, "telemetry.db"));
+    const cfg = defaultConfig("test-secret");
+    const accounts = [
+      { id: "pro-a", profile: "pro", user_index: 1, tier: "pro" as const, models: ["gemini-neon", "gemini-argon-task"], priority: 1 },
+    ];
+    let poll = 0;
+    const mockClient: BrowserClient = {
+      async listTabs() { return []; },
+      async listGroups() { return []; },
+      async openTabInGroup() { return "tab-nosplit"; },
+      async navigate() {},
+      async holdTabs() {},
+      async releaseTabs() {},
+      async closeTab() {},
+      dispose() {},
+      async evalInTab<T>(_tabId: string, expr: string): Promise<T> {
+        if (expr.includes("Change app:")) return { state: "selected", label: "GeminiACP" } as T;
+        if (expr.includes("Open mode picker") && expr.includes("hasBadge")) {
+          return { clicked: false, hasBadge: true, badge: "Argon" } as T;
+        }
+        if (expr.includes("Developer Mode") && expr.includes("tools")) {
+          return (expr.includes("ACTIVE") ? "ACTIVE:99/99" : 99) as T;
+        }
+        if (expr.includes("modalState")) {
+          return { modalState: "NONE", stopEnabled: false, stopDisabled: false, busyIndicator: false } as T;
+        }
+        if (expr.includes("editor.focus()")) {
+          return { prevCount: 0, prevUserQueryCount: 0, prevLastTextLen: 0, prevLastSig: "" } as T;
+        }
+        if (expr.includes("MODAL_CONFIRMED")) return { state: "CLICKED" } as T;
+        if (expr.includes("uqNow > prevUqs")) return true as T;
+        if (expr.includes("window.__gwaToMd")) {
+          poll += 1;
+          if (poll === 1) {
+            return {
+              count: 1,
+              freshCount: 1,
+              text: "",
+              thoughtText: "Drafting summary table",
+              generating: true,
+              hasCompletedActions: false,
+              hasArtifacts: false,
+              userQueryCount: 1,
+              lastAllTextLen: 0,
+              lastAllSig: "0::",
+              alertText: "",
+              badge: "Argon",
+              sendReady: false,
+            } as T;
+          }
+          if (poll === 2) {
+            return {
+              count: 1,
+              freshCount: 1,
+              text: "### 1. Summary\n\n| # | Session |\n| --- | --- |\n| 1 | a |\n| 2 | b |",
+              thoughtText: "Drafting summary table",
+              generating: false,
+              hasCompletedActions: false,
+              hasArtifacts: false,
+              userQueryCount: 1,
+              lastAllTextLen: 60,
+              lastAllSig: "60:a:b",
+              alertText: "",
+              badge: "Argon",
+              sendReady: false,
+            } as T;
+          }
+          return {
+            count: 1,
+            freshCount: 1,
+            text: "### 1. Summary\n\n| # | Session |\n| --- | --- |\n| 1 | a |\n| 2 | b |\n| 3 | c |\n| 4 | d |\n\n### 2. Done",
+            thoughtText: "Drafting summary table\nComplete",
+            generating: false,
+            hasCompletedActions: true,
+            hasArtifacts: false,
+            userQueryCount: 1,
+            lastAllTextLen: 100,
+            lastAllSig: "100:a:d",
+            alertText: "",
+            badge: "Argon",
+            sendReady: true,
+          } as T;
+        }
+        if (expr.includes("conversations-list") && expr.includes("location.href")) {
+          return { url: "https://gemini.google.com/u/1/devmode/nosplit123456?pageId=none", opened: false } as T;
+        }
+        if (expr.includes("conversation-title-text")) return ["No Split Title"] as T;
+        if (expr.includes("Boolean(editor)")) return true as T;
+        if (expr.includes("querySelectorAll('model-response")) return 0 as T;
+        return null as T;
+      },
+    };
+
+    const pool = new AccountPool(accounts, mockClient, cfg.browser);
+    const driver = new DevmodeDriver(mockClient, pool, cfg, db);
+    const session = await SessionContext.create({ cwd: dir, modelId: "gemini-argon-task-pool", config: cfg });
+    const events: Array<{ type: "thought" | "chunk"; text: string }> = [];
+
+    const res = await driver.runTurn({
+      session,
+      promptText: "Show summary table",
+      signal: new AbortController().signal,
+      onChunk: (d) => events.push({ type: "chunk", text: d }),
+      onThought: (d) => events.push({ type: "thought", text: d }),
+      onNotice: () => {},
+    });
+
+    expect(res.status).toBe("ok");
+    const firstChunkIdx = events.findIndex((e) => e.type === "chunk");
+    expect(firstChunkIdx).toBeGreaterThanOrEqual(0);
+    // ZERO thought events after the first message chunk!
+    const thoughtsAfterChunk = events.slice(firstChunkIdx + 1).filter((e) => e.type === "thought");
+    expect(thoughtsAfterChunk).toEqual([]);
+    // Full concatenated chunks equal the exact unbroken Markdown table!
+    const fullStreamed = events.filter((e) => e.type === "chunk").map((e) => e.text).join("");
+    expect(fullStreamed).toBe(
+      "### 1. Summary\n\n| # | Session |\n| --- | --- |\n| 1 | a |\n| 2 | b |\n| 3 | c |\n| 4 | d |\n\n### 2. Done",
+    );
+    db.close();
+  });
 });
