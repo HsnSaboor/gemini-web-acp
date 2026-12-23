@@ -1868,6 +1868,17 @@ export class DevmodeDriver implements PromptExecutor {
           signal,
         });
         uploadedKeys.clear();
+        let turnEmittedText = false;
+        const emitChunk = (delta: string) => {
+          if (delta.length > 0) turnEmittedText = true;
+          onChunk(delta);
+        };
+        const emitThought = onThought
+          ? (delta: string) => {
+              if (turnEmittedText) return;
+              onThought(delta);
+            }
+          : undefined;
         let streamed = await this.streamResponse({
           tabId: pooled.tabId,
           prevCount: submitMeta.prevCount,
@@ -1878,8 +1889,8 @@ export class DevmodeDriver implements PromptExecutor {
           interactionMode: session.interactionMode,
           hasInFlightTools: () => session.inFlightToolCalls > 0,
           getLastToolFinishedAt: () => session.lastToolFinishedAt,
-          onChunk,
-          onThought,
+          onChunk: emitChunk,
+          onThought: emitThought,
           signal,
         });
 
@@ -1899,7 +1910,7 @@ export class DevmodeDriver implements PromptExecutor {
               logStderr("driver", `Relayed ${imgPaths.length} tool image(s) from [${tools}]: ok=${ok}`);
               if (!ok) break;
               await Bun.sleep(600);
-              onChunk("\n\n");
+              emitChunk("\n\n");
               const relayPrompt = `[acp_session_id=${session.sessionId}] Attached above are the ${imgPaths.length} image(s) returned by your previous tool call(s) (${tools}). Inspect the attached image(s) visually now and finish answering the user's request directly.`;
               const nextMeta = await this.submitPrompt(pooled.tabId, relayPrompt, {
                 skipHydrationWait: true,
@@ -1917,8 +1928,8 @@ export class DevmodeDriver implements PromptExecutor {
                 interactionMode: session.interactionMode,
                 hasInFlightTools: () => session.inFlightToolCalls > 0,
                 getLastToolFinishedAt: () => session.lastToolFinishedAt,
-                onChunk,
-                onThought,
+                onChunk: emitChunk,
+                onThought: emitThought,
                 signal,
               });
             } finally {

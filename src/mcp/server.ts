@@ -329,9 +329,24 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         delete rawArgs.session_id;
 
         // Exact local session match first, then exact registered peer owner.
-        // Only fall back across sessions when NO explicit session_id was given OR there is
-        // strictly a single active session (preventing cross-worktree misrouting when multiple
-        // concurrent T3 Code threads are active).
+        // Only allow implicit default routing when strictly a single active session exists;
+        // when multiple concurrent T3 Code threads are active, require an explicit session_id
+        // so tool calls and queued tool images (e.g. html_preview) never leak across threads.
+        const defaultLocal = getSession();
+        const localCount = Math.max(ownSessions.size, defaultLocal ? 1 : 0);
+        const totalActiveSessions = localCount + peers.size;
+        if (!requestedSessionId && totalActiveSessions > 1) {
+          return rpcOk(
+            id,
+            {
+              ...textResult(
+                `Error: 'session_id' is required when ${totalActiveSessions} concurrent ACP sessions are active (pass the session_id from your [acp_session_id=...] tag to avoid cross-thread routing)`,
+                true,
+              ),
+            },
+            isModern,
+          );
+        }
         let session = getSession(requestedSessionId);
         if (!session && requestedSessionId && isPrimary && peers.size > 0) {
           const peerPort = peers.get(requestedSessionId);
@@ -340,8 +355,6 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             if (forwarded) return forwarded;
           }
         }
-        const defaultLocal = getSession();
-        const totalActiveSessions = (defaultLocal ? 1 : 0) + peers.size;
         if (!session && requestedSessionId) {
           if (totalActiveSessions <= 1) {
             session = defaultLocal;
