@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.gemini-acp-snapshots/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+.env
+.env.*
+.DS_Store

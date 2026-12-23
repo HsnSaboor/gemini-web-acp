@@ -1,0 +1,181 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
+import type {
+  ContentBlock,
+  InitializeResponse,
+  NewSessionResponse,
+  PromptResponse,
+  SessionUpdate,
+  StopReason,
+} from "@agentclientprotocol/sdk";
+import { hashFileContent } from "../config.ts";
+import type { AcpMcpServerEntry } from "../mcp/t3-proxy.ts";
+
+export type { ContentBlock, InitializeResponse, NewSessionResponse, SessionUpdate, StopReason };
+
+export interface JsonRpcRequest {
+  jsonrpc: "2.0";
+  id?: number | string | null;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+export interface AcpUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  thoughtTokens?: number;
+  promptTokens?: number;
+  mcpResultTokens?: number;
+  mcpCallTokens?: number;
+  textOutputTokens?: number;
+}
+
+/** Extends ACP PromptResponse with standard `usage` and `_meta` expected by T3 Code & ACP v2 clients. */
+export interface AcpPromptResponseWithUsage extends PromptResponse {
+  usage: AcpUsage;
+  _meta?: Record<string, unknown>;
+}
+
+export interface AcpNewSessionParams {
+  cwd: string;
+  mcpServers?: AcpMcpServerEntry[];
+  model?: string;
+  permissionMode?: "supervised" | "full-access" | string;
+  delegationDepth?: number;
+  threadId?: string;
+}
+
+export interface AcpPromptParams {
+  sessionId: string;
+  prompt: ContentBlock[];
+}
+
+export interface ExtractedPrompt {
+  text: string;
+  imagePaths: string[];
+  docPaths: string[];
+  tempFiles: string[];
+}
+
+const MIME_EXT: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/jpg": ".jpg",
+  "image/bmp": ".bmp",
+  "audio/mpeg": ".mp3",
+  "audio/mp3": ".mp3",
+  "audio/wav": ".wav",
+  "audio/x-wav": ".wav",
+  "audio/ogg": ".ogg",
+  "audio/webm": ".webm",
+};
+
+const IMAGE_VIDEO_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".webm", ".mov"]);
+const DOC_EXTS = new Set([
+  ".txt", ".md", ".markdown", ".pdf", ".doc", ".docx", ".rtf", ".odt", ".pptx",
+  ".csv", ".tsv", ".xls", ".xlsx", ".json", ".yaml", ".yml", ".xml", ".html", ".htm",
+  ".zip", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", ".go", ".rs", ".java", ".kt",
+  ".dart", ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".sh", ".sql", ".css", ".scss",
+]);
+
+const ATTACHED_ANY_RE = /\[Attached (?:image|file|video|audio) "[^"]*" is saved at:\s*([^\]]+)\]/gi;
+
+function sha256Hex(data: Buffer | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+/** Extracts prompt text plus categorized image/video and doc/code attachment paths. */
+export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
+  const parts: string[] = [];
+  const imagePaths: string[] = [];
+  const docPaths: string[] = [];
+  const tempFiles: string[] = [];
+  const seen = new Set<string>();
+  // T3 Code sends BOTH a `[Attached image "x.png" is saved at: <path>]` text marker
+  // AND a base64 image ContentBlock for the same attachment. Dedupe by content hash so
+  // Gemini Web receives exactly one upload per distinct file.
+  const seenHashes = new Set<string>();
+  const pathHashes = new Map<string, string | null>();
+
+  const hashPath = (path: string): string | null => {
+    if (pathHashes.has(path)) return pathHashes.get(path) ?? null;
+    const hash = hashFileContent(path);
+    pathHashes.set(path, hash);
+    return hash;
+  };
+
+  const pushPath = (p: string) => {
+    const trimmed = p.trim();
+    if (!trimmed || seen.has(trimmed) || !existsSync(trimmed)) return;
+    seen.add(trimmed);
+    const ext = extname(trimmed).toLowerCase();
+    if (!IMAGE_VIDEO_EXTS.has(ext) && !DOC_EXTS.has(ext)) return;
+    const hash = hashPath(trimmed);
+    if (hash && seenHashes.has(hash)) return;
+    if (hash) seenHashes.add(hash);
+    if (IMAGE_VIDEO_EXTS.has(ext)) imagePaths.push(trimmed);
+    else docPaths.push(trimmed);
+    // Other binary formats (e.g. .apk, .mp3) remain accessible via local path + pi bash tool.
+  };
+
+  const materializeBase64 = (data: string, mimeType: string, prefix: string): string | null => {
+    const buffer = Buffer.from(data, "base64");
+    const hash = sha256Hex(buffer);
+    if (seenHashes.has(hash)) return null;
+    const ext = MIME_EXT[mimeType] ?? ".bin";
+    const dir = join(tmpdir(), "gemini-web-acp-uploads");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+    writeFileSync(file, buffer);
+    seenHashes.add(hash);
+    pathHashes.set(file, hash);
+    seen.add(file);
+    tempFiles.push(file);
+    return file;
+  };
+
+  const materialize = (data: string, mimeType: string, bucket: string[]): void => {
+    const file = materializeBase64(data, mimeType, "att");
+    if (file) bucket.push(file);
+  };
+
+  for (const b of blocks) {
+    if (b.type === "text" && typeof b.text === "string") {
+      parts.push(b.text);
+      for (const m of b.text.matchAll(ATTACHED_ANY_RE)) {
+        if (m[1]) pushPath(m[1]);
+      }
+    } else if (b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
+      materialize(b.data, b.mimeType, imagePaths);
+    } else if (b.type === "audio" && typeof b.data === "string" && b.data.length > 0) {
+      const file = materializeBase64(b.data, b.mimeType, "aud");
+      if (file) {
+        parts.push(`[Attached audio saved at: ${file}]`);
+      }
+    } else if (b.type === "resource_link" && b.uri) {
+      if (b.uri.startsWith("file://")) {
+        const filePath = decodeURIComponent(b.uri.slice(7));
+        pushPath(filePath);
+        parts.push(`[resource: ${filePath}]`);
+      } else {
+        parts.push(`[resource: ${b.name ?? b.uri}]`);
+      }
+    } else if (b.type === "resource" && "text" in b.resource && typeof b.resource.text === "string") {
+      parts.push(b.resource.text);
+    }
+  }
+  return { text: parts.join("\n").trim(), imagePaths, docPaths, tempFiles };
+}
+
+export function extractPromptText(blocks: ContentBlock[]): string {
+  return extractPromptPayload(blocks).text;
+}

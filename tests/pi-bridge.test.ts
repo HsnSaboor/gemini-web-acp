@@ -1,0 +1,143 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadPiExtensions } from "../src/mcp/extensions.ts";
+import { assertPathAllowed, isProtectedPath, redactSecrets, SNAPSHOT_DIR, snapshotBeforeMutation } from "../src/mcp/guard.ts";
+import { createPiBridge } from "../src/mcp/pi-bridge.ts";
+
+describe("pi-bridge & guard", () => {
+  let cwd = "";
+
+  beforeAll(() => {
+    cwd = mkdtempSync(join(tmpdir(), "gemini-acp-pi-"));
+    writeFileSync(join(cwd, "a.txt"), "alpha line 1\nalpha line 2\n");
+    writeFileSync(join(cwd, "b.txt"), "beta content\n");
+    writeFileSync(join(cwd, ".env"), "SECRET_KEY=supersecretvalue12345\n");
+  });
+
+  afterAll(() => {
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  test("blocks protected paths and redacts secrets", () => {
+    expect(isProtectedPath(".env", cwd)).toBe(true);
+    expect(isProtectedPath(".env.production", cwd)).toBe(true);
+    expect(isProtectedPath(".env.example", cwd)).toBe(false);
+    expect(isProtectedPath(".git/config", cwd)).toBe(true);
+    expect(isProtectedPath("~/.ssh/id_rsa", cwd)).toBe(true);
+    expect(() => assertPathAllowed(".env", cwd)).toThrow();
+
+    const leaked = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456\nCookie: SAPISID=xyz123; SID=foo\nAPI_KEY=sk-1234567890abcdefghij";
+    const clean = redactSecrets(leaked);
+    expect(clean).not.toContain("abcdefghijklmnopqrstuvwxyz");
+    expect(clean).not.toContain("xyz123");
+    expect(clean).not.toContain("sk-1234567890abcdefghij");
+    expect(clean).toContain("[REDACTED]");
+  });
+
+  test("exposes real pi SDK tools, snapshots mutations, and reads concurrently", async () => {
+    const bridge = createPiBridge(cwd, { softTimeoutSec: 2 });
+    try {
+      const names = bridge.tools.map((t) => t.name);
+      for (const expected of ["read", "write", "edit", "bash", "bash_poll", "bash_kill", "grep", "find", "ls", "read_files"]) {
+        expect(names).toContain(expected);
+      }
+      const ctx = { cwd, sessionId: "s-1", delegationDepth: 0 };
+
+      const editTool = bridge.tools.find((t) => t.name === "edit")!;
+      await editTool.execute(
+        { path: "a.txt", edits: [{ oldText: "alpha line 1", newText: "ALPHA UPDATED" }] },
+        ctx,
+      );
+      expect(existsSync(join(cwd, SNAPSHOT_DIR))).toBe(true);
+      expect(readdirSync(join(cwd, SNAPSHOT_DIR)).length).toBeGreaterThan(0);
+
+      const batchTool = bridge.tools.find((t) => t.name === "read_files")!;
+      const png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+      writeFileSync(join(cwd, "dot.png"), Buffer.from(png1x1, "base64"));
+      const batchRes = await batchTool.execute({ paths: ["a.txt", "b.txt", "dot.png", ".env"] }, ctx);
+      const batchText = batchRes.content[0]?.text ?? "";
+      expect(batchText).toContain("ALPHA UPDATED");
+      expect(batchText).toContain("beta content");
+      expect(batchText).toContain("ERROR");
+      expect(batchText).not.toContain("supersecretvalue12345");
+      // Image content block returned by pi read() must be preserved verbatim.
+      const imgBlock = batchRes.content.find((b) => b.type === "image");
+      expect(imgBlock?.mimeType).toBe("image/png");
+      expect(imgBlock?.data?.length).toBeGreaterThan(20);
+
+      const grepTool = bridge.tools.find((t) => t.name === "grep")!;
+      const grepRes = await grepTool.execute({ pattern: "ALPHA UPDATED", path: cwd }, ctx);
+      expect(grepRes.content[0]?.text ?? "").toContain("a.txt");
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  test("detaches long-running bash at soft timeout and supports poll + kill", async () => {
+    const bridge = createPiBridge(cwd, { softTimeoutSec: 1 });
+    try {
+      const ctx = { cwd, sessionId: "s-1", delegationDepth: 0 };
+      const bashTool = bridge.tools.find((t) => t.name === "bash")!;
+      const pollTool = bridge.tools.find((t) => t.name === "bash_poll")!;
+      const killTool = bridge.tools.find((t) => t.name === "bash_kill")!;
+
+      const quick = await bashTool.execute({ command: "echo hi-there" }, ctx);
+      expect(quick.content[0]?.text).toContain("hi-there");
+
+      const slow = await bashTool.execute({ command: "echo started; sleep 30" }, ctx);
+      const parsed = JSON.parse(slow.content[0]?.text ?? "{}") as { status: string; job_id: string };
+      expect(parsed.status).toBe("running");
+      expect(parsed.job_id).toMatch(/^job-/);
+
+      const polled = await pollTool.execute({ job_id: parsed.job_id, wait_sec: 0 }, ctx);
+      expect(polled.content[0]?.text).toContain("started");
+
+      const killed = await killTool.execute({ job_id: parsed.job_id }, ctx);
+      expect(killed.content[0]?.text).toContain("Killed");
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  test("loadPiExtensions preserves multimodal image blocks via shared normalizer", async () => {
+    const extDir = join(cwd, ".pi", "extensions");
+    mkdirSync(extDir, { recursive: true });
+    writeFileSync(
+      join(extDir, "img-ext.ts"),
+      `export const tools = [{
+        name: "ext_snap",
+        description: "Returns an image block",
+        async run() {
+          return {
+            content: [
+              { type: "text", text: "snap ok" },
+              { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=" }
+            ]
+          };
+        }
+      }];\n`,
+    );
+    const extTools = await loadPiExtensions(cwd);
+    const snap = extTools.find((t) => t.name === "ext_snap");
+    expect(snap).toBeDefined();
+    const res = await snap!.execute({}, { cwd, sessionId: "s-1", delegationDepth: 0 });
+    expect(res.content[0]?.text).toBe("snap ok");
+    expect(res.content[1]?.type).toBe("image");
+    expect(res.content[1]?.mimeType).toBe("image/png");
+
+    // Snapshot retention bounds .gemini-acp-snapshots to maxSnapshots files.
+    const snapCwd = mkdtempSync(join(tmpdir(), "gemini-acp-snap-"));
+    try {
+      writeFileSync(join(snapCwd, "f.txt"), "v1");
+      for (let i = 0; i < 6; i++) {
+        snapshotBeforeMutation(snapCwd, "f.txt", 3);
+        await Bun.sleep(2);
+      }
+      expect(readdirSync(join(snapCwd, SNAPSHOT_DIR)).length).toBeLessThanOrEqual(3);
+    } finally {
+      rmSync(snapCwd, { recursive: true, force: true });
+    }
+  });
+});

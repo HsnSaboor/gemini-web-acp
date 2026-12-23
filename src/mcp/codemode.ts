@@ -1,0 +1,558 @@
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
+import vm from "node:vm";
+import { resolveFsPath } from "../config.ts";
+import { assertPathAllowed, redactSecrets } from "./guard.ts";
+import {
+  textResult,
+  type McpContentBlock,
+  type McpToolEntry,
+  type McpToolResult,
+  type ToolExecContext,
+} from "./pi-bridge.ts";
+import { normalizeNamespaceName, type UserMcpManager, type UserMcpToolSpec } from "./user-mcp.ts";
+
+const DEFAULT_TIMEOUT_MS = 25_000;
+const MAX_TIMEOUT_MS = 45_000;
+const MAX_OUTPUT_CHARS = 32_000;
+
+const EXT_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+class ExitSignal {
+  constructor(readonly value: unknown) {}
+}
+
+export interface CodemodeDeps {
+  getBaseTools: () => McpToolEntry[];
+  userMcp: UserMcpManager;
+  sessionStore: Map<string, unknown>;
+}
+
+function formatAny(val: unknown): string {
+  if (typeof val === "string") return val;
+  if (val === undefined) return "undefined";
+  try {
+    return JSON.stringify(val, null, 2);
+  } catch {
+    return String(val);
+  }
+}
+
+function unwrapToolResult(
+  result: McpToolResult,
+  collectedImages: Array<{ data: string; mimeType: string }>,
+): unknown {
+  const texts: string[] = [];
+  for (const b of result.content) {
+    if (b.type === "text" && typeof b.text === "string") {
+      texts.push(b.text);
+    } else if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
+      collectedImages.push({ data: b.data, mimeType: b.mimeType });
+      texts.push(`[image:${b.mimeType}]`);
+    } else if (b.type === "resource" && b.resource) {
+      texts.push(typeof b.resource.text === "string" ? b.resource.text : JSON.stringify(b.resource));
+    } else if (b.type === "resource_link" && b.uri) {
+      texts.push(`[resource:${b.uri}]`);
+    }
+  }
+  const combined = texts.join("\n").trim();
+  if (result.isError) {
+    throw new Error(combined || "Tool call failed");
+  }
+  if ((combined.startsWith("{") && combined.endsWith("}")) || (combined.startsWith("[") && combined.endsWith("]"))) {
+    try {
+      return JSON.parse(combined);
+    } catch {
+      // Fall through to raw string.
+    }
+  }
+  return combined;
+}
+
+function summarizeSchemaParams(schema: Record<string, unknown>): string {
+  const props = schema.properties && typeof schema.properties === "object"
+    ? (schema.properties as Record<string, { type?: string }>)
+    : {};
+  const req = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
+  const keys = Object.keys(props);
+  if (keys.length === 0) return "{}";
+  const parts = keys.slice(0, 8).map((k) => `${k}${req.has(k) ? "" : "?"}: ${props[k]?.type ?? "any"}`);
+  if (keys.length > 8) parts.push(`+${keys.length - 8} more`);
+  return `{ ${parts.join(", ")} }`;
+}
+
+/**
+ * Pi-Bolt-parity `codemode` MCP tool: executes short async JavaScript scripts in a sandboxed
+ * `node:vm` context with full access to local `pi` tools, T3 Code tools, and all configured
+ * `~/.pi/agent/mcp.json` + `<cwd>/.pi/mcp.json` MCP servers (`search`, `n8n`, `android-pilot`, `sheet`, ...).
+ */
+export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
+  const configuredNs = deps.userMcp.getConfigs().map((c) => normalizeNamespaceName(c.name));
+  const nsHint = configuredNs.length > 0 ? ` Configured MCP namespaces: ${configuredNs.join(", ")}.` : "";
+
+  return {
+    name: "codemode",
+    description:
+      `Run a short async JavaScript script to batch multiple tool calls in parallel, filter large outputs, or invoke configured Pi MCP servers.${nsHint} Globals: tools.<name>(args) for local/T3 tools, tools.<namespace>.<tool>(args) for MCP servers, api(ns?), searchTools(query), describeTool(name), describeNamespace(ns), ALL_TOOLS(), listResources(ns), listResourceTemplates(ns), readResource(ns, uri), store(k, v), load(k), text(val), image(pathOrB64, mime?), console.*, exit(val?). Return a value with \`return ...\`.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: {
+          type: "string",
+          description: "Async JavaScript body (supports await and top-level return).",
+        },
+        timeout_ms: {
+          type: "number",
+          description: `Execution timeout in ms (default ${DEFAULT_TIMEOUT_MS}, max ${MAX_TIMEOUT_MS}).`,
+        },
+      },
+      required: ["code"],
+    },
+    target: "codemode",
+    destructive: false,
+    async execute(args: Record<string, unknown>, ctx: ToolExecContext): Promise<McpToolResult> {
+      const code = typeof args.code === "string" ? args.code : "";
+      if (!code.trim()) return textResult("Error: 'code' is required", true);
+
+      const timeoutMs =
+        typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
+          ? Math.max(500, Math.min(MAX_TIMEOUT_MS, Math.floor(args.timeout_ms)))
+          : DEFAULT_TIMEOUT_MS;
+
+      const baseTools = deps.getBaseTools().filter((t) => t.name !== "codemode");
+      const baseByName = new Map<string, McpToolEntry>(baseTools.map((t) => [t.name, t]));
+      const logs: string[] = [];
+      const collectedImages: Array<{ data: string; mimeType: string }> = [];
+
+      const invokeBaseTool = async (tool: McpToolEntry, toolArgs: Record<string, unknown> = {}) => {
+        if (ctx.signal?.aborted) throw new Error("Aborted");
+        if (tool.destructive && ctx.requestPermission) {
+          const ok = await ctx.requestPermission(tool.name, toolArgs);
+          if (!ok) throw new Error(`Permission denied for '${tool.name}'`);
+        }
+        const res = await tool.execute(toolArgs, ctx);
+        return unwrapToolResult(res, collectedImages);
+      };
+
+      const invokeUserMcpTool = async (
+        serverName: string,
+        toolName: string,
+        toolArgs: Record<string, unknown> = {},
+      ) => {
+        if (ctx.signal?.aborted) throw new Error("Aborted");
+        const res = await deps.userMcp.callTool(serverName, toolName, toolArgs, {
+          timeoutMs: Math.min(timeoutMs, 25_000),
+        });
+        return unwrapToolResult(res, collectedImages);
+      };
+
+      const makeNamespaceProxy = (serverName: string) =>
+        new Proxy(
+          {},
+          {
+            get(_target, prop) {
+              if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
+              return (toolArgs?: Record<string, unknown>) =>
+                invokeUserMcpTool(serverName, prop, toolArgs ?? {});
+            },
+          },
+        );
+
+      const toolsProxy = new Proxy(
+        {
+          call: async (name: string, toolArgs: Record<string, unknown> = {}) => {
+            const direct = baseByName.get(name);
+            if (direct) return invokeBaseTool(direct, toolArgs);
+            const mcpMatch = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/.exec(name);
+            if (mcpMatch?.[1] && mcpMatch[2]) {
+              const resolved = deps.userMcp.resolveServerName(mcpMatch[1]);
+              if (resolved) return invokeUserMcpTool(resolved, mcpMatch[2], toolArgs);
+            }
+            const dot = name.indexOf(".");
+            if (dot > 0) {
+              const ns = name.slice(0, dot);
+              const tn = name.slice(dot + 1);
+              return invokeUserMcpTool(ns, tn, toolArgs);
+            }
+            throw new Error(`Unknown tool '${name}'. Use api() or searchTools() to inspect available tools.`);
+          },
+        },
+        {
+          get(target, prop) {
+            if (typeof prop !== "string") return undefined;
+            if (prop in target) return (target as Record<string, unknown>)[prop];
+            const direct = baseByName.get(prop);
+            if (direct) {
+              return (toolArgs?: Record<string, unknown>) => invokeBaseTool(direct, toolArgs ?? {});
+            }
+            // Pi-Bolt parity: support `tools.mcp__<server>__<tool>(args)` in addition to `tools.<server>.<tool>(args)`.
+            const mcpMatch = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/.exec(prop);
+            if (mcpMatch?.[1] && mcpMatch[2]) {
+              const resolved = deps.userMcp.resolveServerName(mcpMatch[1]);
+              if (resolved) {
+                return (toolArgs?: Record<string, unknown>) =>
+                  invokeUserMcpTool(resolved, mcpMatch[2]!, toolArgs ?? {});
+              }
+            }
+            const resolvedServer = deps.userMcp.resolveServerName(prop);
+            if (resolvedServer) {
+              return makeNamespaceProxy(resolvedServer);
+            }
+            // Support camelCase lookup for snake_case core/T3 tools (e.g. readFiles -> read_files).
+            const snake = prop.replace(/([A-Z])/g, "_$1").toLowerCase();
+            const snakeTool = baseByName.get(snake);
+            if (snakeTool) {
+              return (toolArgs?: Record<string, unknown>) => invokeBaseTool(snakeTool, toolArgs ?? {});
+            }
+            return undefined;
+          },
+        },
+      );
+
+      const listNamespaceToolsSafe = async (
+        serverName: string,
+      ): Promise<{ server: string; ok: boolean; tools: UserMcpToolSpec[]; error?: string }> => {
+        try {
+          const list = await deps.userMcp.listTools(serverName, { timeoutMs: 15_000 });
+          return { server: serverName, ok: true, tools: list };
+        } catch (err) {
+          return { server: serverName, ok: false, tools: [], error: redactSecrets(String(err)) };
+        }
+      };
+
+      const describeNamespace = async (ns: string) => {
+        const lower = ns.toLowerCase();
+        if (lower === "core" || lower === "pi" || lower === "local") {
+          return baseTools
+            .filter((t) => t.target === "pi_sdk" || t.target === "custom_ext")
+            .map((t) => ({
+              namespace: "core",
+              name: t.name,
+              params: summarizeSchemaParams(t.inputSchema),
+              description: t.description.slice(0, 180),
+            }));
+        }
+        if (lower === "t3" || lower === "t3-code" || lower === "t3_code") {
+          return baseTools
+            .filter((t) => t.target === "t3_mcp")
+            .map((t) => ({
+              namespace: "t3",
+              name: t.name,
+              params: summarizeSchemaParams(t.inputSchema),
+              description: t.description.slice(0, 180),
+            }));
+        }
+        const resolved = deps.userMcp.resolveServerName(ns);
+        if (!resolved) {
+          throw new Error(
+            `Unknown namespace '${ns}'. Available: core, t3, ${deps.userMcp.getConfigs().map((c) => c.name).join(", ")}`,
+          );
+        }
+        const res = await listNamespaceToolsSafe(resolved);
+        if (!res.ok) return { namespace: resolved, status: "unavailable", error: res.error, tools: [] };
+        return res.tools.map((t) => ({
+          namespace: resolved,
+          name: t.name,
+          call: `tools.${normalizeNamespaceName(resolved)}.${t.name}`,
+          params: summarizeSchemaParams(t.inputSchema),
+          description: t.description.slice(0, 180),
+        }));
+      };
+
+      const api = async (arg?: string | { query?: string; namespace?: string; limit?: number }) => {
+        if (arg && typeof arg === "object") {
+          if (typeof arg.query === "string") {
+            return searchTools(arg.query, { namespace: arg.namespace, limit: arg.limit });
+          }
+          if (typeof arg.namespace === "string") {
+            return describeNamespace(arg.namespace);
+          }
+        }
+        if (typeof arg === "string" && arg.trim()) {
+          const ref = arg.trim();
+          const lower = ref.toLowerCase();
+          if (
+            lower === "core" ||
+            lower === "pi" ||
+            lower === "local" ||
+            lower === "t3" ||
+            lower === "t3-code" ||
+            lower === "t3_code" ||
+            deps.userMcp.resolveServerName(ref)
+          ) {
+            return describeNamespace(ref);
+          }
+          return describeTool(ref);
+        }
+        const mcpConfigs = deps.userMcp.getConfigs();
+        const mcpResults = await Promise.all(
+          mcpConfigs.map(async (c) => {
+            const r = await listNamespaceToolsSafe(c.name);
+            return {
+              namespace: c.name,
+              jsName: normalizeNamespaceName(c.name),
+              description: c.description ?? "",
+              status: r.ok ? "ready" : "unavailable",
+              ...(r.error ? { error: r.error } : {}),
+              toolCount: r.tools.length,
+              tools: r.tools.map((t) => `${t.name}(${summarizeSchemaParams(t.inputSchema)})`),
+            };
+          }),
+        );
+        return {
+          core: baseTools
+            .filter((t) => t.target === "pi_sdk" || t.target === "custom_ext")
+            .map((t) => `${t.name}(${summarizeSchemaParams(t.inputSchema)})`),
+          t3: baseTools
+            .filter((t) => t.target === "t3_mcp")
+            .map((t) => t.name),
+          mcpServers: mcpResults,
+        };
+      };
+
+      const ALL_TOOLS = async () => {
+        const out: Array<{ namespace: string; name: string; call: string; description: string }> = baseTools.map((t) => ({
+          namespace: t.target === "t3_mcp" ? "t3" : "core",
+          name: t.name,
+          call: `tools.${t.name}`,
+          description: t.description.slice(0, 160),
+        }));
+        const mcpResults = await Promise.all(
+          deps.userMcp.getConfigs().map((c) => listNamespaceToolsSafe(c.name)),
+        );
+        for (const r of mcpResults) {
+          for (const t of r.tools) {
+            out.push({
+              namespace: r.server,
+              name: t.name,
+              call: `tools.${normalizeNamespaceName(r.server)}.${t.name}`,
+              description: t.description.slice(0, 160),
+            });
+          }
+        }
+        return out;
+      };
+
+      const searchTools = async (query: string, opts?: { namespace?: string; limit?: number }) => {
+        const q = (query ?? "").trim().toLowerCase();
+        const terms = q.split(/\s+/).filter(Boolean);
+        const limit = Math.max(1, Math.min(50, opts?.limit ?? 15));
+        const pool = opts?.namespace
+          ? ((await describeNamespace(opts.namespace)) as Array<{
+              namespace: string;
+              name: string;
+              description: string;
+              call?: string;
+            }>)
+          : await ALL_TOOLS();
+        const list = Array.isArray(pool) ? pool : [];
+        if (terms.length === 0) return list.slice(0, limit);
+        return list
+          .map((item) => {
+            const hay = `${item.namespace} ${item.name} ${item.description}`.toLowerCase();
+            let score = 0;
+            for (const term of terms) {
+              if (item.name.toLowerCase().includes(term)) score += 3;
+              else if (hay.includes(term)) score += 1;
+            }
+            return { item, score };
+          })
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, limit)
+          .map((x) => x.item);
+      };
+
+      const describeTool = async (toolRef: string) => {
+        const direct = baseByName.get(toolRef);
+        if (direct) {
+          return {
+            namespace: direct.target === "t3_mcp" ? "t3" : "core",
+            name: direct.name,
+            description: direct.description,
+            inputSchema: direct.inputSchema,
+          };
+        }
+        const mcpMatch = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/.exec(toolRef);
+        if (mcpMatch?.[1] && mcpMatch[2]) {
+          const resolved = deps.userMcp.resolveServerName(mcpMatch[1]);
+          if (resolved) {
+            const list = await deps.userMcp.listTools(resolved, { timeoutMs: 15_000 });
+            const hit = list.find((t) => t.name === mcpMatch[2]);
+            if (hit) return { namespace: resolved, ...hit };
+          }
+        }
+        const dot = toolRef.indexOf(".");
+        if (dot > 0) {
+          const ns = toolRef.slice(0, dot);
+          const tn = toolRef.slice(dot + 1);
+          const resolved = deps.userMcp.resolveServerName(ns);
+          if (resolved) {
+            const list = await deps.userMcp.listTools(resolved, { timeoutMs: 15_000 });
+            const hit = list.find((t) => t.name === tn);
+            if (hit) return { namespace: resolved, ...hit };
+          }
+        }
+        // Fallback: scan configured MCP servers for bare tool name.
+        for (const cfg of deps.userMcp.getConfigs()) {
+          const r = await listNamespaceToolsSafe(cfg.name);
+          const hit = r.tools.find((t) => t.name === toolRef);
+          if (hit) return { namespace: cfg.name, ...hit };
+        }
+        throw new Error(`Tool '${toolRef}' not found`);
+      };
+
+      const textHelper = (val: unknown): string => {
+        if (typeof val === "string") return val;
+        if (val && typeof val === "object" && "content" in val && Array.isArray((val as { content: unknown }).content)) {
+          return ((val as { content: Array<{ type?: string; text?: string }> }).content)
+            .filter((b) => b.type === "text" && typeof b.text === "string")
+            .map((b) => b.text!)
+            .join("\n");
+        }
+        return formatAny(val);
+      };
+
+      const imageHelper = (pathOrBase64: string, mimeType?: string): string => {
+        if (!pathOrBase64) throw new Error("image() requires a file path or base64 data");
+        let b64 = pathOrBase64;
+        let mime = mimeType ?? "image/png";
+        const maybePath = resolveFsPath(pathOrBase64, ctx.cwd);
+        if (existsSync(maybePath)) {
+          assertPathAllowed(maybePath, ctx.cwd);
+          b64 = readFileSync(maybePath).toString("base64");
+          mime = mimeType ?? EXT_MIME[extname(maybePath).toLowerCase()] ?? "image/png";
+        } else if (pathOrBase64.startsWith("data:")) {
+          const m = /^data:([^;]+);base64,(.+)$/.exec(pathOrBase64);
+          if (m?.[1] && m[2]) {
+            mime = m[1];
+            b64 = m[2];
+          }
+        }
+        collectedImages.push({ data: b64, mimeType: mime });
+        return `[queued image: ${mime}]`;
+      };
+
+      const sandboxConsole = {
+        log: (...a: unknown[]) => logs.push(a.map(formatAny).join(" ")),
+        info: (...a: unknown[]) => logs.push(a.map(formatAny).join(" ")),
+        warn: (...a: unknown[]) => logs.push("[warn] " + a.map(formatAny).join(" ")),
+        error: (...a: unknown[]) => logs.push("[error] " + a.map(formatAny).join(" ")),
+      };
+
+      const activeScriptTimers = new Set<ReturnType<typeof setTimeout>>();
+      const trackedSetTimeout = (fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+        const t = setTimeout(() => {
+          activeScriptTimers.delete(t);
+          fn(...rest);
+        }, ms);
+        activeScriptTimers.add(t);
+        return t;
+      };
+      const trackedClearTimeout = (t: ReturnType<typeof setTimeout>) => {
+        activeScriptTimers.delete(t);
+        clearTimeout(t);
+      };
+
+      const sandbox = vm.createContext({
+        tools: toolsProxy,
+        api,
+        searchTools,
+        describeTool,
+        describeNamespace,
+        ALL_TOOLS,
+        listResources: (ns: string) => deps.userMcp.listResources(ns),
+        listResourceTemplates: (ns: string) => deps.userMcp.listResourceTemplates(ns),
+        readResource: (ns: string, uri: string) => deps.userMcp.readResource(ns, uri),
+        store: (key: string, value: unknown) => {
+          deps.sessionStore.set(String(key), value);
+          return value;
+        },
+        load: (key: string) => deps.sessionStore.get(String(key)),
+        text: textHelper,
+        image: imageHelper,
+        exit: (value?: unknown) => {
+          throw new ExitSignal(value);
+        },
+        console: sandboxConsole,
+        setTimeout: trackedSetTimeout,
+        clearTimeout: trackedClearTimeout,
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        TextDecoder,
+        Buffer,
+      });
+
+      const wrapped = `(async () => {\n${code}\n})()`;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+
+      try {
+        const script = new vm.Script(wrapped, { filename: "codemode.js" });
+        const runPromise = Promise.resolve(script.runInContext(sandbox, { timeout: Math.min(timeoutMs, 10_000) }));
+
+        const resultValue = await new Promise<unknown>((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`codemode timed out after ${timeoutMs}ms`)), timeoutMs);
+          if (ctx.signal) {
+            if (ctx.signal.aborted) {
+              reject(new Error("codemode aborted"));
+              return;
+            }
+            onAbort = () => reject(new Error("codemode aborted"));
+            ctx.signal.addEventListener("abort", onAbort, { once: true });
+          }
+          runPromise.then(resolve, (err) => {
+            if (err instanceof ExitSignal) resolve(err.value);
+            else reject(err);
+          });
+        });
+
+        const parts: string[] = [];
+        if (logs.length > 0) {
+          parts.push(logs.join("\n"));
+        }
+        if (resultValue !== undefined) {
+          parts.push(typeof resultValue === "string" ? resultValue : formatAny(resultValue));
+        }
+        let body = redactSecrets(parts.join("\n\n").trim() || "(ok — no return value)");
+        if (body.length > MAX_OUTPUT_CHARS) {
+          body = `${body.slice(0, MAX_OUTPUT_CHARS)}\n...[codemode output truncated at ${MAX_OUTPUT_CHARS} chars]`;
+        }
+        const content: McpContentBlock[] = [{ type: "text", text: body }];
+        for (const img of collectedImages.slice(0, 4)) {
+          content.push({ type: "image", data: img.data, mimeType: img.mimeType });
+        }
+        return { content, isError: false };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const logPrefix = logs.length > 0 ? `Logs before error:\n${logs.join("\n")}\n\n` : "";
+        return textResult(redactSecrets(`${logPrefix}codemode error: ${msg}`), true);
+      } finally {
+        if (timer) clearTimeout(timer);
+        for (const t of activeScriptTimers) clearTimeout(t);
+        activeScriptTimers.clear();
+        if (onAbort && ctx.signal) ctx.signal.removeEventListener("abort", onAbort);
+      }
+    },
+  };
+}
+
+/** Optional helper to persist a base64 image block to a temp path (used in tests/debug). */
+export function writeTempCodemodeImage(base64: string, mimeType = "image/png"): string {
+  const dir = join(tmpdir(), "gemini-web-acp-codemode-images");
+  mkdirSync(dir, { recursive: true });
+  const hash = createHash("sha256").update(base64).digest("hex").slice(0, 12);
+  const ext = mimeType === "image/jpeg" ? ".jpg" : mimeType === "image/webp" ? ".webp" : ".png";
+  const p = join(dir, `cm-${Date.now()}-${randomBytes(3).toString("hex")}-${hash}${ext}`);
+  writeFileSync(p, Buffer.from(base64, "base64"));
+  return p;
+}
