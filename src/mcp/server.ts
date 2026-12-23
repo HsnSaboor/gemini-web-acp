@@ -177,6 +177,7 @@ export interface RunningMcpServer {
   port: number;
   url: string;
   isPrimary: boolean;
+  hasInFlightRequests(): boolean;
   registerSession(sessionId: string): Promise<void>;
   unregisterSession(sessionId: string): Promise<void>;
   stop(): void;
@@ -201,6 +202,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
   let isPrimary = true;
   let stopped = false;
   let checking = false;
+  let inFlightMcpRequests = 0;
   let lastPrimaryHubId: string | null = null;
   let monitorTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -247,7 +249,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     }
   };
 
-  const handler = async (req: Request): Promise<Response> => {
+  const handleRequest = async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
     if (url.pathname === "/healthz") {
       return Response.json({
@@ -555,6 +557,16 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     return rpcErr(id, -32601, `Method not found: ${method}`);
   };
 
+  const handler = async (req: Request): Promise<Response> => {
+    const isMcp = new URL(req.url).pathname.startsWith("/mcp/");
+    if (isMcp) inFlightMcpRequests++;
+    try {
+      return await handleRequest(req);
+    } finally {
+      if (isMcp) inFlightMcpRequests--;
+    }
+  };
+
   const stopMonitor = () => {
     if (monitorTimer) {
       clearInterval(monitorTimer);
@@ -680,6 +692,9 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     },
     get isPrimary() {
       return isPrimary;
+    },
+    hasInFlightRequests() {
+      return inFlightMcpRequests > 0;
     },
     async registerSession(sessionId) {
       ownSessions.add(sessionId);

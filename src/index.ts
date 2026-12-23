@@ -100,17 +100,28 @@ async function runAcp(): Promise<void> {
       initialMtimeMs = 0;
     }
     if (initialMtimeMs > 0) {
+      let consecutiveIdleUpgradeTicks = 0;
       binaryWatchTimer = setInterval(() => {
-        if (!acpServer || !acpServer.isIdle()) return;
+        if (!acpServer || !acpServer.isIdle() || mcpServer.hasInFlightRequests()) {
+          consecutiveIdleUpgradeTicks = 0;
+          return;
+        }
         try {
           const currentMtimeMs = statSync(execPath).mtimeMs;
           if (currentMtimeMs > initialMtimeMs + 500) {
+            consecutiveIdleUpgradeTicks += 1;
+            // Require two consecutive idle ticks (~20s) with zero local turns and zero
+            // in-flight MCP/peer HTTP requests so stdout is flushed and T3 Code treats
+            // the idle exit silently (never surfacing a mid-turn Provider error).
+            if (consecutiveIdleUpgradeTicks < 2) return;
             logStderr(
               "acp",
-              `Detected updated binary at ${execPath}; exiting cleanly while idle so T3 Code respawns latest version`,
+              `Detected updated binary at ${execPath}; exiting cleanly after idle grace window so T3 Code respawns latest version`,
             );
             cleanup();
             process.exit(0);
+          } else {
+            consecutiveIdleUpgradeTicks = 0;
           }
         } catch {
           // Ignore transient ENOENT during atomic install rename.
