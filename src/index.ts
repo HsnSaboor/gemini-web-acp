@@ -1,3 +1,5 @@
+import { statSync } from "node:fs";
+import { basename } from "node:path";
 import {
   ACCOUNTS_PATH,
   CONFIG_PATH,
@@ -71,12 +73,53 @@ async function runAcp(): Promise<void> {
     onSessionUnregistered: (sid) => mcpServer.unregisterSession(sid),
   });
 
+  let cleanedUp = false;
+  let binaryWatchTimer: ReturnType<typeof setInterval> | null = null;
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (binaryWatchTimer) {
+      clearInterval(binaryWatchTimer);
+      binaryWatchTimer = null;
+    }
     mcpServer.stop();
     pool.dispose();
     ardia.dispose();
     telemetry.close();
   };
+
+  // When running as the compiled `gemini-web-acp` binary, detect on-disk upgrades
+  // (`bun run install-bin`) and exit cleanly once completely idle so T3 Code respawns
+  // the latest binary instead of keeping a stale primary hub alive across turns.
+  const execPath = process.execPath;
+  if (basename(execPath).startsWith("gemini-web-acp")) {
+    let initialMtimeMs = 0;
+    try {
+      initialMtimeMs = statSync(execPath).mtimeMs;
+    } catch {
+      initialMtimeMs = 0;
+    }
+    if (initialMtimeMs > 0) {
+      binaryWatchTimer = setInterval(() => {
+        if (!acpServer || !acpServer.isIdle()) return;
+        try {
+          const currentMtimeMs = statSync(execPath).mtimeMs;
+          if (currentMtimeMs > initialMtimeMs + 500) {
+            logStderr(
+              "acp",
+              `Detected updated binary at ${execPath}; exiting cleanly while idle so T3 Code respawns latest version`,
+            );
+            cleanup();
+            process.exit(0);
+          }
+        } catch {
+          // Ignore transient ENOENT during atomic install rename.
+        }
+      }, 10_000);
+      binaryWatchTimer.unref?.();
+    }
+  }
+
   process.once("SIGINT", () => {
     cleanup();
     process.exit(0);

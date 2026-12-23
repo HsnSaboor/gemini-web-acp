@@ -126,6 +126,14 @@ export class AcpServer {
     return null;
   }
 
+  isIdle(): boolean {
+    if (this.sessionPromptQueues.size > 0 || this.pendingOutbound.size > 0) return false;
+    for (const s of this.sessions.values()) {
+      if (s.activeTurn || s.inFlightToolCalls > 0) return false;
+    }
+    return true;
+  }
+
   private send(msg: Record<string, unknown>): void {
     this.writeLine(JSON.stringify({ jsonrpc: "2.0", ...msg }));
   }
