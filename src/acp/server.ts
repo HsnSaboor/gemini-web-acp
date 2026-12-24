@@ -578,6 +578,14 @@ export class AcpServer {
                     toMode: created.interactionMode,
                   };
                 }
+              } else if (created.hasSentFirstTurn) {
+                const matchingSlot = created.getSlot(created.assignedAccountId, created.interactionMode);
+                if (!matchingSlot?.conversationUrl && !created.conversationUrl) {
+                  const hasHistory = this.telemetry.getSessionMessages(created.sessionId, 1).length > 0;
+                  if (hasHistory) {
+                    created.pendingHandoffReason = "session_resume";
+                  }
+                }
               }
               this.sessions.set(created.sessionId, created);
               return created;
@@ -978,6 +986,7 @@ export class AcpServer {
         const sumResult = await this.executor.runTurn({
           session,
           promptText: summaryPrompt,
+          getHandoffContext: () => this.telemetry.getSessionMessages(session.sessionId, 60),
           signal: session.abortController!.signal,
           onChunk: (delta) => {
             if (delta) turn.textOutputChunks.push(delta);

@@ -916,7 +916,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           needsConfirm?: boolean;
           confirmMessage?: string | null;
         }
-      | { ok: false; result: PromptTurnResult };
+      | { ok: false; result: PromptTurnResult; emittedAnswerText?: boolean };
 
     const runRound = async (roundOpts: {
       prompt: string;
@@ -1246,15 +1246,27 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
         if (/HTTP (401|403)/.test(errMsg)) {
           this.bootstrap.invalidate(account);
+          if (roundCursor?.cid) {
+            this.cursors.set(cKey, roundCursor);
+          }
           return {
             ok: false,
+            emittedAnswerText: hasEmittedAnswerText,
             result: {
-              text: `Authentication rejected for ${account.id}. Run "gemini-web-acp import-cookies".`,
+              text:
+                combinedText() ||
+                `Authentication rejected for ${account.id}. Run "gemini-web-acp import-cookies".`,
               accountId: account.id,
               accountTier: account.tier,
               status: "error",
               driver: "http_utls",
               errorMessage: errMsg,
+              submittedToGemini: Boolean(roundOpts.isRelay || requestSent),
+              conversationUrl: roundCursor?.cid
+                ? conversationUrlFromCid(account.user_index, roundCursor.cid)
+                : session.conversationUrl,
+              cursorRid: roundCursor?.rid || null,
+              cursorRcid: roundCursor?.rcid || null,
             },
           };
         }
@@ -1263,6 +1275,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
         return {
           ok: false,
+          emittedAnswerText: hasEmittedAnswerText,
           result: {
             text: combinedText() || errMsg,
             accountId: account.id,
@@ -1291,15 +1304,25 @@ export class GeminiHttpDriver implements PromptExecutor {
         const message = (statusError as { message: string }).message;
         const httpStatus = (statusError as { httpStatus?: number }).httpStatus;
         if (httpStatus === 401 || httpStatus === 403) this.bootstrap.invalidate(account);
+        if (roundCursor?.cid) {
+          this.cursors.set(cKey, roundCursor);
+        }
         return {
           ok: false,
+          emittedAnswerText: hasEmittedAnswerText,
           result: {
-            text: message,
+            text: combinedText() || message,
             accountId: account.id,
             accountTier: account.tier,
             status: httpStatus === 401 || httpStatus === 403 ? "error" : "schema_drift",
             driver: "http_utls",
             errorMessage: message,
+            submittedToGemini: Boolean(roundOpts.isRelay || requestSent),
+            conversationUrl: roundCursor?.cid
+              ? conversationUrlFromCid(account.user_index, roundCursor.cid)
+              : session.conversationUrl,
+            cursorRid: roundCursor?.rid || null,
+            cursorRcid: roundCursor?.rcid || null,
           },
         };
       }
@@ -1367,6 +1390,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           // Transient concurrent/rejected generation error — do not corrupt session cursor.
           return {
             ok: false,
+            emittedAnswerText: hasEmittedAnswerText,
             result: {
               text: combinedText() || `Gemini Web rejected generation on ${account.id} (Bard error 1061).`,
               accountId: account.id,
@@ -1506,8 +1530,11 @@ export class GeminiHttpDriver implements PromptExecutor {
       isRelay: boolean;
     }): Promise<(PromptTurnResult & { nonRetryable?: boolean }) | null> => {
       let currentOpts = roundOpts;
-      const withFollowUpFlag = (res: PromptTurnResult): PromptTurnResult & { nonRetryable?: boolean } => {
-        if (!round1Completed && !currentOpts.isRelay) return res;
+      const withFollowUpFlag = (
+        res: PromptTurnResult,
+        emittedAnswerText = false,
+      ): PromptTurnResult & { nonRetryable?: boolean } => {
+        if (!round1Completed && !currentOpts.isRelay && !emittedAnswerText) return res;
         const resolvedUrl =
           res.conversationUrl ??
           (latestCursor?.cid ? conversationUrlFromCid(account.user_index, latestCursor.cid) : session.conversationUrl);
@@ -1528,6 +1555,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           if (
             !authRetried &&
             !signal.aborted &&
+            !outcome.emittedAnswerText &&
             /HTTP (?:401|403)|signed out \(status 16\)|Authentication rejected/i.test(errStr)
           ) {
             authRetried = true;
@@ -1567,7 +1595,7 @@ export class GeminiHttpDriver implements PromptExecutor {
 
           // On Bard error 1061 (transient concurrent/rejected generation), retry once after a short backoff
           // on the same account without corrupting the session cursor; if retry fails, allow pool failover.
-          if (!bard1061Retried && !signal.aborted && /Bard error 1061/i.test(errStr)) {
+          if (!bard1061Retried && !signal.aborted && !outcome.emittedAnswerText && /Bard error 1061/i.test(errStr)) {
             bard1061Retried = true;
             const delayMs = this.channelOptions.retry1061DelayMs ?? DEFAULT_RETRY_1061_DELAY_MS;
             logStderr("gemini-http", `Bard error 1061 on ${account.id} — retrying once after ${delayMs}ms`);
@@ -1696,7 +1724,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             continue;
           }
 
-          return withFollowUpFlag(outcome.result);
+          return withFollowUpFlag(outcome.result, Boolean(outcome.emittedAnswerText));
         }
         applyRoundSuccess(outcome);
         if (!outcome.needsConfirm) return null;

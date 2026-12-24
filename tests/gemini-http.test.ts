@@ -4481,6 +4481,125 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
           isRateLimitText("To handle HTTP 429, display a friendly message asking the user to try again later."),
         ).toBe(false);
       }
+
+      // 11. Wave 10 Track 1: Mid-stream HTTP 401 after emitting text does not replay prompt and preserves text/cursor
+      {
+        let initCalls = 0;
+        let getPollCount = 0;
+        const chunks: string[] = [];
+        const makePartialFrame = (cid: string, rid: string, rcid: string, text: string) => {
+          const payload = new Array(43).fill(null);
+          payload[1] = [cid, rid];
+          const candidate = new Array(38).fill(null);
+          candidate[0] = rcid;
+          candidate[1] = [text];
+          candidate[8] = [1];
+          payload[4] = [candidate];
+          payload[39] = "e6fa609c3fa255c0";
+          payload[42] = "Neon";
+          const msg = [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+          const f1 = JSON.stringify([[1, msg]]);
+          return `${f1.length}\n${f1}`;
+        };
+        const clientW10 = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              initCalls += 1;
+              return new Response(`[["c","sid_w10_401"]]`, {
+                status: 200,
+                headers: { "x-http-session-id": "gsid_w10_401" },
+              });
+            }
+            if (url.includes("processSession") && init?.method === "POST") {
+              return new Response("", { status: 200 });
+            }
+            if (url.includes("processSession")) {
+              getPollCount += 1;
+              if (getPollCount === 1) {
+                return new Response(makePartialFrame("c_w10_mid401", "r_w10_1", "rc_w10_1", "Partial streamed answer"), {
+                  status: 200,
+                });
+              }
+              return new Response("Unauthorized", { status: 401 });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        clientW10.setProfileCookies(accounts[0]!.profile, [
+          { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        ]);
+        const bootstrapW10 = new BootstrapCache(clientW10);
+        const poolW10 = new GeminiHttpPool([accounts[0]!], clientW10, bootstrapW10, cfg.gemini_http);
+        const driverW10 = new GeminiHttpDriver(clientW10, bootstrapW10, poolW10, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        const sessionW10 = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+        const resW10 = await driverW10.runTurn({
+          session: sessionW10,
+          promptText: "mid-stream 401 test",
+          onChunk: (d) => chunks.push(d),
+          onNotice: () => {},
+          signal: new AbortController().signal,
+        });
+        expect(initCalls).toBe(1);
+        expect(getPollCount).toBe(2);
+        expect(resW10.status).toBe("error");
+        expect(resW10.text).toContain("Partial streamed answer");
+        expect(resW10.submittedToGemini).toBe(true);
+        expect(resW10.conversationUrl).toContain("w10_mid401");
+        expect(chunks.join("")).toContain("Partial streamed answer");
+        driverW10.dispose();
+      }
+
+      // 12. Wave 10 Track 1: BotGuardSolver.getToken honors AbortSignal while waiting on singleton queue
+      {
+        const { BotGuardSolver } = await import("../src/gemini-http/botguard.ts");
+        let releaseFirst!: () => void;
+        const firstGate = new Promise<void>((r) => {
+          releaseFirst = r;
+        });
+        let snapshotCalls = 0;
+        const solver = new BotGuardSolver({
+          retryDelayMs: 5,
+          fetchImpl: async () => new Response("", { status: 200 }),
+        });
+        // Inject a mock client via getClient so the first caller stalls inside snapshot()
+        const mockClient = {
+          snapshot: async () => {
+            snapshotCalls += 1;
+            if (snapshotCalls === 1) {
+              await firstGate;
+            }
+            return "A".repeat(120);
+          },
+          shutdown: () => {},
+        };
+        (solver as unknown as { getClient: () => Promise<unknown> }).getClient = async () => mockClient;
+        const firstPromise = solver.getToken(5000);
+        await Bun.sleep(10);
+        const acB = new AbortController();
+        const t0 = Date.now();
+        const secondPromise = solver.getToken(5000, acB.signal);
+        setTimeout(() => acB.abort(new Error("cancelled while queued")), 25);
+        await expect(secondPromise).rejects.toThrow(/abort|cancel/i);
+        expect(Date.now() - t0).toBeLessThan(1000);
+
+        // A third caller queued behind B must still wait for A to finish (mutual exclusion) and then succeed
+        let thirdDone = false;
+        const thirdPromise = solver.getToken(5000).then((tok) => {
+          thirdDone = true;
+          return tok;
+        });
+        await Bun.sleep(20);
+        expect(thirdDone).toBe(false);
+        releaseFirst();
+        const [firstTok, thirdTok] = await Promise.all([firstPromise, thirdPromise]);
+        expect(firstTok.response.length).toBe(120);
+        expect(thirdTok.response.length).toBe(120);
+        await solver.dispose();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

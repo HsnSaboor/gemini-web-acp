@@ -1445,6 +1445,102 @@ describe("Track 2 S-tier audit regressions", () => {
         expect(db.getConversationSlots(sid)).toEqual([]);
         await acp.shutdown();
       }
+
+      // 4. Wave 10 Track 2: /compact passes getHandoffContext AND session/load restores pendingHandoffReason after fork/mode-switch
+      {
+        let compactSawHandoffCount = -1;
+        const out: Array<Record<string, unknown>> = [];
+        const acp = new AcpServer({
+          config: cfg,
+          telemetry: db,
+          executor: {
+            runTurn: async (params) => {
+              if (params.promptText.includes("Summarize this conversation")) {
+                compactSawHandoffCount = params.getHandoffContext ? params.getHandoffContext().length : -1;
+                return {
+                  text: "Compacted summary with full history.",
+                  accountId: "mualim-pro",
+                  accountTier: "pro",
+                  status: "ok",
+                  driver: "http_utls",
+                  conversationUrl: "https://gemini.google.com/u/1/app/compact-w10",
+                };
+              }
+              return {
+                text: "Initial reply",
+                accountId: "mualim-pro",
+                accountTier: "pro",
+                status: "ok",
+                driver: "http_utls",
+                conversationUrl: "https://gemini.google.com/u/1/app/parent-w10",
+              };
+            },
+          },
+          writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+        });
+        await acp.handleMessage({ jsonrpc: "2.0", id: 30, method: "session/new", params: { cwd: dir } });
+        const parentSid = ((out.find((m) => m.id === 30) as { result?: { sessionId?: string } })?.result?.sessionId)!;
+        await acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 31,
+          method: "session/prompt",
+          params: { sessionId: parentSid, prompt: [{ type: "text", text: "Hello parent" }] },
+        });
+        // Fork creates a session with hasSentFirstTurn=true, conversationUrl=null, and copied messages
+        await acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 32,
+          method: "session/fork",
+          params: { sessionId: parentSid, cwd: dir },
+        });
+        const forkSid = ((out.find((m) => m.id === 32) as { result?: { sessionId?: string } })?.result?.sessionId)!;
+        await acp.shutdown();
+
+        // Reload forked session in a fresh AcpServer instance
+        const out2: Array<Record<string, unknown>> = [];
+        const acp2 = new AcpServer({
+          config: cfg,
+          telemetry: db,
+          executor: {
+            runTurn: async (params) => {
+              if (params.promptText.includes("Summarize this conversation")) {
+                compactSawHandoffCount = params.getHandoffContext ? params.getHandoffContext().length : -1;
+                return {
+                  text: "Compacted summary with full history.",
+                  accountId: "mualim-pro",
+                  accountTier: "pro",
+                  status: "ok",
+                  driver: "http_utls",
+                  conversationUrl: "https://gemini.google.com/u/1/app/compact-w10",
+                };
+              }
+              return {
+                text: "ok",
+                accountId: "mualim-pro",
+                accountTier: "pro",
+                status: "ok",
+                driver: "http_utls",
+              };
+            },
+          },
+          writeLine: (line) => out2.push(JSON.parse(line) as Record<string, unknown>),
+        });
+        await acp2.handleMessage({ jsonrpc: "2.0", id: 33, method: "session/load", params: { sessionId: forkSid, cwd: dir } });
+        const loadedFork = acp2.getSession(forkSid)!;
+        expect(loadedFork.hasSentFirstTurn).toBe(true);
+        expect(loadedFork.conversationUrl).toBeNull();
+        expect(loadedFork.pendingHandoffReason).toBe("session_resume");
+
+        // Now run /compact on the loaded fork — must pass getHandoffContext with the copied messages
+        await acp2.handleMessage({
+          jsonrpc: "2.0",
+          id: 34,
+          method: "session/prompt",
+          params: { sessionId: forkSid, prompt: [{ type: "text", text: "/compact" }] },
+        });
+        expect(compactSawHandoffCount).toBeGreaterThanOrEqual(2);
+        await acp2.shutdown();
+      }
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });

@@ -1087,6 +1087,13 @@ for await (const chunk of Bun.stdin.stream()) {
         url: "http://127.0.0.1:1/mcp",
       });
       await expect(httpClient.ensureInitialized(500, abortedAc.signal)).rejects.toThrow(/abort/i);
+
+      // Wave 10 Track 3: expandMcpValueAsync kills grandchild processes and bounds stream drain on timeout
+      const { expandMcpValueAsync } = await import("../src/mcp/user-mcp.ts");
+      const expandStart = Date.now();
+      const expanded = await expandMcpValueAsync("!sleep 5; echo late", { timeoutMs: 200 });
+      expect(expanded).toBe("");
+      expect(Date.now() - expandStart).toBeLessThan(2000);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -314,13 +314,20 @@ export class BotGuardSolver {
   }
 
   async getToken(timeoutMs = 15000, signal?: AbortSignal): Promise<BotGuardToken> {
+    if (signal?.aborted) throw createAbortError(signal);
     let release!: () => void;
     const previous = this.queue;
     this.queue = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await previous;
+    let acquired = false;
     try {
+      if (signal) {
+        await raceWithSignal(previous, signal);
+      } else {
+        await previous;
+      }
+      acquired = true;
       if (signal?.aborted) throw createAbortError(signal);
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (signal?.aborted) throw createAbortError(signal);
@@ -347,7 +354,12 @@ export class BotGuardSolver {
       }
       throw new Error("BotGuard unavailable");
     } finally {
-      release();
+      if (acquired) {
+        release();
+      } else {
+        // Preserve mutual exclusion for subsequent waiters until `previous` actually finishes.
+        previous.finally(release);
+      }
     }
   }
 }

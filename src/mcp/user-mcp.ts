@@ -72,32 +72,105 @@ export function expandMcpValue(raw: string, opts?: { expandTilde?: boolean }): s
 }
 
 /** Asynchronous expansion supporting `!command` (non-blocking Bun.spawn) plus `${VAR}` / `~/`. */
-export async function expandMcpValueAsync(raw: string, opts?: { expandTilde?: boolean }): Promise<string> {
+export async function expandMcpValueAsync(
+  raw: string,
+  opts?: { expandTilde?: boolean; timeoutMs?: number },
+): Promise<string> {
   const trimmed = raw.trim();
   if (trimmed.startsWith("!")) {
     const cmd = trimmed.slice(1).trim();
     if (!cmd) return "";
+    const timeoutMs = opts?.timeoutMs ?? 5_000;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let stdoutReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let stderrReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    const cancelReaders = () => {
+      try {
+        stdoutReader?.cancel().catch(() => {});
+      } catch {
+        // Ignore.
+      }
+      try {
+        stderrReader?.cancel().catch(() => {});
+      } catch {
+        // Ignore.
+      }
+    };
+    const readStream = async (
+      stream: ReadableStream<Uint8Array> | number | undefined,
+      onReader: (r: ReadableStreamDefaultReader<Uint8Array> | null) => void,
+    ): Promise<string> => {
+      if (!stream || typeof stream === "number") return "";
+      const reader = stream.getReader();
+      onReader(reader);
+      const decoder = new TextDecoder();
+      let out = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          out += decoder.decode(value, { stream: true });
+        }
+        out += decoder.decode();
+      } catch {
+        // Stream cancelled on timeout or drain deadline.
+      } finally {
+        onReader(null);
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore.
+        }
+      }
+      return out;
+    };
     try {
-      const proc = Bun.spawn(["bash", "-lc", cmd], {
+      const argv = HAS_SETSID ? ["setsid", "bash", "-lc", cmd] : ["bash", "-lc", cmd];
+      const proc = Bun.spawn(argv, {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
       });
-      let timedOut = false;
-      timer = setTimeout(() => {
-        timedOut = true;
+      const killTree = () => {
+        if (HAS_SETSID && proc.pid > 0) {
+          try {
+            process.kill(-proc.pid, "SIGKILL");
+          } catch {
+            // Ignore.
+          }
+        }
         try {
           proc.kill("SIGKILL");
         } catch {
           // Ignore.
         }
-      }, 5_000);
-      const [stdoutText, stderrText, exitCode] = await Promise.all([
-        proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
-        proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
-        proc.exited,
-      ]);
+      };
+      let timedOut = false;
+      timer = setTimeout(() => {
+        timedOut = true;
+        killTree();
+        cancelReaders();
+      }, timeoutMs);
+      const stdoutDone = readStream(proc.stdout, (r) => {
+        stdoutReader = r;
+      });
+      const stderrDone = readStream(proc.stderr, (r) => {
+        stderrReader = r;
+      });
+      const exitCode = await proc.exited;
+      const drainTimeout = new Promise<void>((resolve) => {
+        drainTimer = setTimeout(() => {
+          cancelReaders();
+          resolve();
+        }, 500);
+      });
+      await Promise.race([Promise.all([stdoutDone, stderrDone]).then(() => {}), drainTimeout]);
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+      const [stdoutText, stderrText] = await Promise.all([stdoutDone, stderrDone]);
       if (timedOut) {
         logStderr("user-mcp", `Command expansion timed out (${cmd})`);
         return "";
@@ -112,6 +185,8 @@ export async function expandMcpValueAsync(raw: string, opts?: { expandTilde?: bo
       return "";
     } finally {
       if (timer) clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
+      cancelReaders();
     }
   }
   return expandMcpValue(raw, opts);
