@@ -109,10 +109,9 @@ export const TASK_MODE_GUARDRAIL = [
 
 const NEON_MODEL_ID = "e6fa609c3fa255c0";
 const HELIUM_MODEL_ID = "56fdd199312815e2";
-
-// Google can front different backend hashes for the same marketed model (e.g. Neon).
-// Only treat a response as a downgrade when the served model name does not match the
-// requested badge; otherwise a valid Neon response would be rejected on a hash rollout.
+// Gemini can serve new backend hashes (for example cf41b0e0dd7d53e5) and label them
+// inconsistently across Chat/Task frames (Neon, Helium, or "4 Hydrogen"). Only reject
+// a response when the served hash is the known canonical hash of the opposite model.
 export function isServedModelDowngrade(params: {
   requestedHash: string;
   requestedBadge: string;
@@ -120,11 +119,9 @@ export function isServedModelDowngrade(params: {
   servedName: string | null;
 }): boolean {
   if (!params.servedHash || params.servedHash === params.requestedHash) return false;
-  const served = (params.servedName ?? "").trim().toLowerCase();
-  if (!served) return true;
-  const badge = params.requestedBadge.trim().toLowerCase();
-  if (badge && served.includes(badge)) return false;
-  return true;
+  if (params.servedHash === HELIUM_MODEL_ID) return true;
+  if (params.servedHash === NEON_MODEL_ID) return true;
+  return false;
 }
 const MAX_VISUAL_RELAYS = 2;
 const MAX_AUTO_CONFIRMS = 4;

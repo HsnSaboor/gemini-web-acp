@@ -4677,13 +4677,21 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
 
 
 describe("model downgrade detection", () => {
-  test("accepts a different hash when the served model badge still matches", () => {
+  test("accepts new backend hashes regardless of inconsistent served labels", () => {
     expect(
       isServedModelDowngrade({
         requestedHash: "e6fa609c3fa255c0",
         requestedBadge: "Neon",
         servedHash: "cf41b0e0dd7d53e5",
-        servedName: "Neon",
+        servedName: "Helium",
+      }),
+    ).toBe(false);
+    expect(
+      isServedModelDowngrade({
+        requestedHash: "56fdd199312815e2",
+        requestedBadge: "Helium",
+        servedHash: "cf41b0e0dd7d53e5",
+        servedName: "4 Hydrogen",
       }),
     ).toBe(false);
   });
