@@ -584,4 +584,73 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       srv.stop();
     }
   });
+
+  test("rejects post-cancel and post-endTurn MCP tool calls so Gemini Web cannot keep mutating after Stop", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-cancel-mcp-"));
+    writeFileSync(join(dir, "secret.txt"), "do-not-read-after-cancel", "utf8");
+    const cfg = defaultConfig("cancel-mcp-secret-0123456789");
+    cfg.mcp.port = 0;
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+
+    const startedEvents: string[] = [];
+    const sess = await SessionContext.create({
+      cwd: dir,
+      config: cfg,
+      emitUpdate: (_sid, update) => {
+        if (update.sessionUpdate === "tool_call") startedEvents.push(String(update.name));
+      },
+    });
+    const srv = startMcpServer({
+      config: cfg.mcp,
+      getSession: (id) => (!id || id === sess.sessionId ? sess : null),
+    });
+
+    const callRead = async () => {
+      const res = await fetch(srv.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "read", arguments: { path: "secret.txt", session_id: sess.sessionId } },
+        }),
+      });
+      return (await res.json()) as { result: { content: Array<{ text?: string }>; isError?: boolean } };
+    };
+
+    try {
+      // Active turn succeeds.
+      sess.beginTurn("read secret.txt");
+      const ok = await callRead();
+      expect(ok.result.isError).toBeFalsy();
+      expect(ok.result.content[0]?.text).toContain("do-not-read-after-cancel");
+      expect(startedEvents.length).toBe(1);
+
+      // Immediately after session.cancel(), MCP rejects without executing or emitting tool_call.
+      sess.cancel();
+      const afterCancel = await callRead();
+      expect(afterCancel.result.isError).toBe(true);
+      expect(afterCancel.result.content[0]?.text).toContain("cancelled by the user");
+      expect(startedEvents.length).toBe(1);
+
+      // Even after endTurn() clears abortController, straggler tool calls are still rejected.
+      sess.endTurn();
+      const afterEnd = await callRead();
+      expect(afterEnd.result.isError).toBe(true);
+      expect(afterEnd.result.content[0]?.text).toContain("cancelled by the user");
+      expect(startedEvents.length).toBe(1);
+
+      // Starting a new turn re-enables MCP tool execution cleanly.
+      sess.beginTurn("next turn");
+      const nextOk = await callRead();
+      expect(nextOk.result.isError).toBeFalsy();
+      expect(startedEvents.length).toBe(2);
+    } finally {
+      srv.stop();
+      sess.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

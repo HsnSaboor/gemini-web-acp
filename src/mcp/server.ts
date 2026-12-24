@@ -14,6 +14,7 @@ export interface McpSessionLike {
   delegationDepth: number;
   activeTurnUuid: string | null;
   abortController?: AbortController;
+  isTurnCancelledOrEnded?(): boolean;
   getTools(): McpToolEntry[];
   refreshTools?(): Promise<void>;
   queueToolImage?(filePath: string, toolName: string, hash: string): boolean;
@@ -462,6 +463,26 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           } else {
             return rpcOk(id, { ...textResult("Error: no active ACP session available", true) }, isModern);
           }
+        }
+
+        if (
+          session.abortController?.signal.aborted ||
+          session.isTurnCancelledOrEnded?.()
+        ) {
+          logStderr(
+            "mcp-hub",
+            `Rejected post-cancel/inactive tool call '${toolName}' for session ${session.sessionId}`,
+          );
+          return rpcOk(
+            id,
+            {
+              ...textResult(
+                "Error: This turn was cancelled by the user in T3 Code. Stop immediately and do not invoke any further tools.",
+                true,
+              ),
+            },
+            isModern,
+          );
         }
 
         let tool = session.getTools().find((t) => t.name === toolName);

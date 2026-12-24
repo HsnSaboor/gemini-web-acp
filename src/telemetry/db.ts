@@ -159,6 +159,8 @@ export interface ConversationSlotRecord {
   interaction_mode: InteractionMode;
   conversation_url: string;
   last_synced_message_id: number;
+  cursor_rid?: string | null;
+  cursor_rcid?: string | null;
   updated_at?: string;
 }
 
@@ -403,19 +405,21 @@ export class TelemetryDB {
 
     this.upsertConversationSlotStmt = this.db.prepare(`
       INSERT INTO session_conversations (
-        session_id, account_id, interaction_mode, conversation_url, last_synced_message_id, updated_at
+        session_id, account_id, interaction_mode, conversation_url, last_synced_message_id, cursor_rid, cursor_rcid, updated_at
       ) VALUES (
-        $session_id, $account_id, $interaction_mode, $conversation_url, $last_synced_message_id,
+        $session_id, $account_id, $interaction_mode, $conversation_url, $last_synced_message_id, $cursor_rid, $cursor_rcid,
         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
       )
       ON CONFLICT(session_id, account_id, interaction_mode) DO UPDATE SET
         conversation_url = excluded.conversation_url,
         last_synced_message_id = excluded.last_synced_message_id,
+        cursor_rid = COALESCE(excluded.cursor_rid, session_conversations.cursor_rid),
+        cursor_rcid = COALESCE(excluded.cursor_rcid, session_conversations.cursor_rcid),
         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     `);
 
     this.getConversationSlotsStmt = this.db.prepare(`
-      SELECT session_id, account_id, interaction_mode, conversation_url, last_synced_message_id, updated_at
+      SELECT session_id, account_id, interaction_mode, conversation_url, last_synced_message_id, cursor_rid, cursor_rcid, updated_at
       FROM session_conversations
       WHERE session_id = $session_id
       ORDER BY updated_at DESC
@@ -437,6 +441,8 @@ export class TelemetryDB {
     addColIfMissing("turns", "thinking_level", "TEXT NOT NULL DEFAULT 'high'");
     addColIfMissing("turns", "usage_5h_delta_pct", "REAL");
     addColIfMissing("quota_snapshots", "source_rpc", "TEXT DEFAULT 'jSf9Qc'");
+    addColIfMissing("session_conversations", "cursor_rid", "TEXT");
+    addColIfMissing("session_conversations", "cursor_rcid", "TEXT");
   }
 
   private mapSessionRow(row: Record<string, unknown> | null): SessionRecord | null {
@@ -571,6 +577,8 @@ export class TelemetryDB {
       $interaction_mode: slot.interaction_mode,
       $conversation_url: slot.conversation_url,
       $last_synced_message_id: Math.max(0, Math.floor(slot.last_synced_message_id)),
+      $cursor_rid: slot.cursor_rid ?? null,
+      $cursor_rcid: slot.cursor_rcid ?? null,
     });
   }
 
@@ -582,6 +590,8 @@ export class TelemetryDB {
       interaction_mode: r.interaction_mode === "task" ? "task" : "chat",
       conversation_url: String(r.conversation_url),
       last_synced_message_id: Number(r.last_synced_message_id ?? 0),
+      cursor_rid: r.cursor_rid == null ? null : String(r.cursor_rid),
+      cursor_rcid: r.cursor_rcid == null ? null : String(r.cursor_rcid),
       updated_at: r.updated_at == null ? undefined : String(r.updated_at),
     }));
   }

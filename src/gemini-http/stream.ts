@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, extname, join } from "node:path";
 import { buildContextHandoffBlock, type SessionHistoryMessage } from "../acp/handoff.ts";
 import type { NoticePayload, PromptExecutor, PromptTurnResult } from "../acp/server.ts";
 import type { SessionContext } from "../acp/session.ts";
@@ -30,6 +32,51 @@ import type { GeminiHttpPool } from "./pool.ts";
 import { buildModelExtensionHeader, nextReqId } from "./rpc.ts";
 import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "./markdown.ts";
 import { attachmentPayload, uploadPath, type UploadedAttachment } from "./upload.ts";
+
+/**
+ * Gemini Web's `processSession` inline form body rejects oversized prompts (~30-40K+ chars)
+ * with the canned fallback "I seem to be encountering an error. Can I try something else for you?".
+ * Above this threshold we offload the full prompt context into an uploaded `.md` attachment,
+ * which Gemini Web ingests cleanly into its 1M+ token context window.
+ */
+export const MAX_INLINE_PROMPT_CHARS = 24_000;
+
+const GEMINI_CANNED_ERROR_PATTERNS: readonly RegExp[] = [
+  /^I seem to be encountering an error\.\s*Can I try something else for you\??$/i,
+  /^Something went wrong(?:\s+and\s+no\s+content\s+was\s+generated)?\.?$/i,
+  /^There was an error generating a response\.?$/i,
+];
+
+export function isGeminiCannedErrorResponse(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 200) return false;
+  return GEMINI_CANNED_ERROR_PATTERNS.some((re) => re.test(trimmed));
+}
+
+export function offloadOversizedPrompt(
+  composedPrompt: string,
+  userPrompt: string,
+  maxChars = MAX_INLINE_PROMPT_CHARS,
+): { inlinePrompt: string; tempFilePath: string } | null {
+  if (composedPrompt.length <= maxChars) return null;
+  const dir = join(tmpdir(), "gemini-web-acp-prompt-offload");
+  mkdirSync(dir, { recursive: true });
+  const tempFilePath = join(dir, `prompt-context-${Date.now()}-${randomBytes(4).toString("hex")}.md`);
+  writeFileSync(tempFilePath, composedPrompt, "utf8");
+
+  const firstNewline = composedPrompt.indexOf("\n");
+  const headerLine = firstNewline > 0 ? composedPrompt.slice(0, firstNewline).trim() : "";
+  const userReqMatch = /<user_request>([\s\S]*?)<\/user_request>/i.exec(userPrompt);
+  const coreAsk = (userReqMatch?.[1] ?? userPrompt).trim();
+  const clippedAsk = coreAsk.length > 4_000 ? `${coreAsk.slice(0, 4_000)}\n...[see attached file for full text]` : coreAsk;
+
+  const inlineParts = [
+    headerLine,
+    `[Full prompt context (${composedPrompt.length} chars) was attached as "${basename(tempFilePath)}" to stay within Gemini Web's inline prompt limit. Read and follow the attached file completely before replying.]`,
+    clippedAsk ? `User request:\n${clippedAsk}` : "",
+  ].filter(Boolean);
+  return { inlinePrompt: inlineParts.join("\n\n"), tempFilePath };
+}
 
 export const CHAT_MODE_PREAMBLE = [
   "SYSTEM RULE (Chat Mode — MCP-First, Native Search/YouTube Allowed):",
@@ -357,11 +404,34 @@ export function buildProcessSessionInner(params: {
   return inner;
 }
 
+export function shouldFailoverFromPinnedAccount(result: PromptTurnResult): boolean {
+  if (result.status === "rate_limited") return true;
+  const msg = `${result.errorMessage ?? ""} ${result.text ?? ""}`;
+  return /HTTP (?:401|403)|Authentication rejected|AuthExpired|signed out|trust verification \(1033\)|Model mismatch:/i.test(
+    msg,
+  );
+}
+
+export interface ChannelTimeoutOptions {
+  idleTimeoutMs?: number;
+  maxConsecutiveIdleTimeouts?: number;
+  requestTimeoutMs?: number;
+}
+
+interface ActiveRoundHandle {
+  account: AccountEntry;
+  channel: ProcessSessionChannel;
+  getCursor: () => ConversationCursor | null;
+  cancelSent: boolean;
+}
+
 export class GeminiHttpDriver implements PromptExecutor {
   private readonly cursors = new Map<string, ConversationCursor>();
   private readonly appCache = new Map<string, { app: CustomMcpApp | null; allowed: boolean; cachedAt: number }>();
   private readonly taskOnboarded = new Map<string, boolean>();
+  private readonly activeRounds = new Map<string, ActiveRoundHandle>();
   private readonly fallbackDriver: ArdiaFallbackDriver | null;
+  private readonly channelOptions: ChannelTimeoutOptions;
   private calibration: DevmodeCalibration | null;
 
   constructor(
@@ -370,11 +440,44 @@ export class GeminiHttpDriver implements PromptExecutor {
     private readonly pool: GeminiHttpPool,
     private readonly config: AppConfig,
     private readonly telemetry?: TelemetryDB,
+    channelOptions?: ChannelTimeoutOptions,
   ) {
+    this.channelOptions = channelOptions ?? {};
     this.calibration = loadCalibration(config.gemini_http.calibration_path);
     this.fallbackDriver = config.gemini_http.fallback_enabled
       ? new ArdiaFallbackDriver(config.gemini_http.ardia_socket_path)
       : null;
+  }
+
+  private async sendServerCancel(handle: ActiveRoundHandle): Promise<void> {
+    if (handle.cancelSent) return;
+    handle.cancelSent = true;
+    const cursor = handle.getCursor();
+    const tasks: Array<Promise<unknown>> = [handle.channel.end(), handle.channel.terminate()];
+    if (cursor?.cid && cursor.rid) {
+      tasks.unshift(
+        cancelGeneration({
+          client: this.client,
+          bootstrap: this.bootstrap,
+          account: handle.account,
+          cid: cursor.cid,
+          rid: cursor.rid,
+          controlToken: cursor.controlToken,
+        }).catch((err) => {
+          logStderr("gemini-http", `cancelGeneration (NkpXw) failed on ${handle.account.id}: ${String(err)}`);
+        }),
+      );
+    }
+    await Promise.race([
+      Promise.allSettled(tasks),
+      new Promise((resolve) => setTimeout(resolve, 2_500)),
+    ]);
+  }
+
+  async cancelTurn(session: SessionContext): Promise<void> {
+    const handle = this.activeRounds.get(session.sessionId);
+    if (!handle) return;
+    await this.sendServerCancel(handle);
   }
 
   private cursorKey(sessionId: string, accountId: string, mode: InteractionMode): string {
@@ -507,6 +610,19 @@ export class GeminiHttpDriver implements PromptExecutor {
       if (session.model.pinnedAccountId || idx + 1 >= candidates.length) {
         return result;
       }
+
+      // Preserve sticky session pinning and prompt cache hits: when this session is already
+      // pinned to a healthy account, only rotate away on true account-level failures (rate limit,
+      // auth/trust rejection, or model downgrade). Transient stream/backend errors stay pinned.
+      const isStickyAccount = session.assignedAccountId === account.id;
+      if (isStickyAccount && !shouldFailoverFromPinnedAccount(result)) {
+        return result;
+      }
+      const nextAcc = candidates[idx + 1]!;
+      params.onNotice({
+        severity: "warning",
+        title: `Account ${account.id} failed (${lastError.slice(0, 100)}) — rotating to ${nextAcc.id}`,
+      });
     }
 
     return {
@@ -564,12 +680,18 @@ export class GeminiHttpDriver implements PromptExecutor {
     const slot = session.getSlot(account.id, session.interactionMode);
     if (!cursor && slot?.conversationUrl) {
       const cid = extractCidFromConversationUrl(slot.conversationUrl);
-      if (cid) cursor = { cid, rid: "", rcid: "" };
+      if (cid) {
+        cursor = {
+          cid,
+          rid: slot.cursorRid ?? "",
+          rcid: slot.cursorRcid ?? "",
+        };
+      }
     }
 
     let handoffBlock: string | null = null;
-    const pendingMode = session.consumePendingModeHandoff();
-    const pendingReason = session.consumePendingHandoffReason();
+    const pendingMode = session.pendingModeHandoff;
+    const pendingReason = session.pendingHandoffReason;
     const switchedAccount = Boolean(session.assignedAccountId && session.assignedAccountId !== account.id);
     if ((pendingMode || pendingReason || switchedAccount) && params.getHandoffContext) {
       const history = params.getHandoffContext();
@@ -604,6 +726,19 @@ export class GeminiHttpDriver implements PromptExecutor {
 
     let attachments: UploadedAttachment[] = [];
     const attachmentPaths = [...(params.imagePaths ?? []), ...(params.docPaths ?? [])];
+    let offloadedPromptFile: string | null = null;
+    if (composedPrompt.length > MAX_INLINE_PROMPT_CHARS && attachmentPaths.length < 10) {
+      const offloaded = offloadOversizedPrompt(composedPrompt, params.promptText);
+      if (offloaded) {
+        logStderr(
+          "gemini-http",
+          `Offloaded oversized inline prompt (${composedPrompt.length} chars) to attachment ${basename(offloaded.tempFilePath)}`,
+        );
+        composedPrompt = offloaded.inlinePrompt;
+        offloadedPromptFile = offloaded.tempFilePath;
+        attachmentPaths.push(offloaded.tempFilePath);
+      }
+    }
     const modelHeaderJson = this.modelHeaderJson(account, session, wiz);
     const uploadTask = attachmentPaths.length > 0
       ? Promise.all(
@@ -626,6 +761,13 @@ export class GeminiHttpDriver implements PromptExecutor {
         (err) => ({ ok: false as const, err }),
       ),
     ]);
+    if (offloadedPromptFile) {
+      try {
+        unlinkSync(offloadedPromptFile);
+      } catch {
+        // Best-effort temp cleanup.
+      }
+    }
     if (!uploadedAttachments.ok) {
       const msg = `Attachment upload failed on ${account.id}: ${String(uploadedAttachments.err)}`;
       return {
@@ -717,17 +859,32 @@ export class GeminiHttpDriver implements PromptExecutor {
         thinkingLevel: session.thinkingLevel,
         requestId,
         calibrationHeader,
+        ...this.channelOptions,
       });
 
       let roundText = "";
       let roundThought = "";
       let roundTitle: string | null = null;
-      let roundCursor: ConversationCursor | null = roundOpts.startCursor;
+      let roundCursor: ConversationCursor | null = roundOpts.startCursor
+        ? {
+            cid: roundOpts.startCursor.cid,
+            rid: roundOpts.startCursor.rid,
+            rcid: roundOpts.startCursor.rcid,
+          }
+        : null;
+      const activeHandle: ActiveRoundHandle = {
+        account,
+        channel,
+        getCursor: () => roundCursor,
+        cancelSent: false,
+      };
+      this.activeRounds.set(session.sessionId, activeHandle);
       let roundModelHash: string | null = null;
       let roundModelName: string | null = null;
       let limitNotice: string | null = null;
       let parseError: string | null = null;
       let sawActionCard = false;
+      let sawCannedError: string | null = null;
       let bardCode: number | null = null;
       let statusError: { message: string; httpStatus?: number } | null = null;
       let hasEmittedAnswerText = false;
@@ -776,7 +933,9 @@ export class GeminiHttpDriver implements PromptExecutor {
             sawActionCard = true;
           } else {
             const cleanText = sanitizeGeminiMarkdown(frame.text);
-            if (cleanText !== roundText) {
+            if (!hasEmittedAnswerText && isGeminiCannedErrorResponse(cleanText)) {
+              sawCannedError = cleanText;
+            } else if (cleanText !== roundText) {
               const delta = computeStreamDelta(roundText, cleanText);
               roundText = cleanText;
               if (delta && !signal.aborted) {
@@ -848,20 +1007,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           if (roundCursor?.cid) {
             this.cursors.set(cKey, roundCursor);
           }
-          if (roundCursor?.cid && roundCursor.rid && roundCursor.controlToken) {
-            void cancelGeneration({
-              client: this.client,
-              bootstrap: this.bootstrap,
-              account,
-              cid: roundCursor.cid,
-              rid: roundCursor.rid,
-              controlToken: roundCursor.controlToken,
-            }).catch(() => {});
-          }
-          await Promise.race([
-            Promise.allSettled([channel.end(), channel.terminate()]),
-            new Promise((resolve) => setTimeout(resolve, 3000)),
-          ]);
+          await this.sendServerCancel(activeHandle);
           return {
             ok: false,
             result: {
@@ -874,6 +1020,8 @@ export class GeminiHttpDriver implements PromptExecutor {
               conversationUrl: roundCursor?.cid
                 ? conversationUrlFromCid(account.user_index, roundCursor.cid)
                 : session.conversationUrl,
+              cursorRid: roundCursor?.rid || null,
+              cursorRcid: roundCursor?.rcid || null,
             },
           };
         }
@@ -922,6 +1070,10 @@ export class GeminiHttpDriver implements PromptExecutor {
             submittedToGemini: Boolean(roundCursor?.rid),
           },
         };
+      } finally {
+        if (this.activeRounds.get(session.sessionId) === activeHandle) {
+          this.activeRounds.delete(session.sessionId);
+        }
       }
 
       if (statusError) {
@@ -1035,6 +1187,21 @@ export class GeminiHttpDriver implements PromptExecutor {
         };
       }
 
+      if (sawCannedError && !hasEmittedAnswerText) {
+        return {
+          ok: false,
+          result: {
+            text: "",
+            accountId: account.id,
+            accountTier: account.tier,
+            status: "error",
+            driver: "http_utls",
+            submittedToGemini: true,
+            errorMessage: `Gemini Web returned a backend error on ${account.id}: ${sawCannedError}`,
+          },
+        };
+      }
+
       if (!needsConfirm && !roundOpts.isRelay && !roundText && !roundThought && !roundCursor?.cid) {
         return {
           ok: false,
@@ -1131,7 +1298,15 @@ export class GeminiHttpDriver implements PromptExecutor {
       acceptTerms: Boolean(taskMode && this.taskOnboarded.get(account.id)),
       isRelay: false,
     });
-    if (firstFailure) return firstFailure;
+    if (firstFailure) {
+      if (firstFailure.submittedToGemini) {
+        session.consumePendingModeHandoff();
+        session.consumePendingHandoffReason();
+      }
+      return firstFailure;
+    }
+    session.consumePendingModeHandoff();
+    session.consumePendingHandoffReason();
 
     for (let relayRound = 0; relayRound < MAX_VISUAL_RELAYS; relayRound += 1) {
       if (signal.aborted || !latestCursor?.cid) break;
@@ -1224,6 +1399,8 @@ export class GeminiHttpDriver implements PromptExecutor {
       conversationUrl: latestCursor?.cid
         ? conversationUrlFromCid(account.user_index, latestCursor.cid)
         : session.conversationUrl,
+      cursorRid: latestCursor?.rid || null,
+      cursorRcid: latestCursor?.rcid || null,
       conversationTitle: latestTitle,
       artifacts: artifacts.length > 0 ? artifacts : undefined,
       submittedToGemini: true,

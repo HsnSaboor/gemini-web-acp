@@ -27,6 +27,8 @@ export interface ConversationSlot {
   interactionMode: InteractionMode;
   conversationUrl: string;
   lastSyncedMessageId: number;
+  cursorRid?: string | null;
+  cursorRcid?: string | null;
 }
 
 export interface TurnCounters {
@@ -275,6 +277,8 @@ export class SessionContext implements McpSessionLike {
   pendingHandoffReason: HandoffReason | null = null;
   inheritedFromThread = false;
   cancelEpoch = 0;
+  private hasEverBegunTurn = false;
+  private turnCancelled = false;
   readonly conversationSlots = new Map<string, ConversationSlot>();
 
   private readonly explicitMcpServers: boolean;
@@ -444,11 +448,15 @@ export class SessionContext implements McpSessionLike {
 
   setSlot(slot: ConversationSlot): void {
     if (!slot.accountId || !slot.conversationUrl) return;
-    this.conversationSlots.set(SessionContext.slotKey(slot.accountId, slot.interactionMode), {
+    const key = SessionContext.slotKey(slot.accountId, slot.interactionMode);
+    const prev = this.conversationSlots.get(key);
+    this.conversationSlots.set(key, {
       accountId: slot.accountId,
       interactionMode: slot.interactionMode,
       conversationUrl: slot.conversationUrl,
       lastSyncedMessageId: Math.max(0, Math.floor(slot.lastSyncedMessageId)),
+      cursorRid: slot.cursorRid ?? prev?.cursorRid ?? null,
+      cursorRcid: slot.cursorRcid ?? prev?.cursorRcid ?? null,
     });
   }
 
@@ -460,6 +468,8 @@ export class SessionContext implements McpSessionLike {
           interactionMode: s.interaction_mode,
           conversationUrl: s.conversation_url,
           lastSyncedMessageId: s.last_synced_message_id,
+          cursorRid: s.cursor_rid ?? null,
+          cursorRcid: s.cursor_rcid ?? null,
         });
       } else {
         this.setSlot(s);
@@ -592,6 +602,8 @@ export class SessionContext implements McpSessionLike {
   }
 
   beginTurn(promptText: string): TurnCounters {
+    this.hasEverBegunTurn = true;
+    this.turnCancelled = false;
     this.abortController = new AbortController();
     this.lastToolFinishedAt = 0;
     this.lastLiveUsageEmitAt = 0;
@@ -950,7 +962,14 @@ export class SessionContext implements McpSessionLike {
     };
   }
 
+  isTurnCancelledOrEnded(): boolean {
+    if (this.abortController?.signal.aborted || this.turnCancelled) return true;
+    if (this.hasEverBegunTurn && this.activeTurn === null) return true;
+    return false;
+  }
+
   cancel(): void {
+    this.turnCancelled = true;
     this.abortController?.abort();
     this.piBridge.jobs.killAll();
   }

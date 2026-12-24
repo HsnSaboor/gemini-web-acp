@@ -1,4 +1,4 @@
-import { isAbsolute } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
 import pkg from "../../package.json" with { type: "json" };
 import {
@@ -44,6 +44,8 @@ export interface PromptTurnResult {
   driver?: DriverMode;
   usage5hDeltaPct?: number | null;
   conversationUrl?: string | null;
+  cursorRid?: string | null;
+  cursorRcid?: string | null;
   conversationTitle?: string | null;
   artifacts?: string[];
   errorMessage?: string;
@@ -1003,21 +1005,36 @@ export class AcpServer {
       }
     }
 
-    // Discover skills, inline full `<skill>` bodies for any referenced `/skill:<name>` or `$<name>`,
-    // and prepare Turn-1 workspace context (AGENTS.md / CLAUDE.md + codemode MCP namespaces + skill index).
+    // Discover skills, inline small `<skill>` bodies directly, and attach large `SKILL.md`
+    // files via `docPaths` so Gemini Web's inline prompt-text cap is never exceeded.
+    const MAX_SINGLE_INLINE_SKILL_CHARS = 4_000;
+    const MAX_TOTAL_INLINE_SKILL_CHARS = 8_000;
     const discoveredSkills = discoverSkills(session.cwd);
     const refSkills = matchReferencedSkills(rawPrompt, discoveredSkills);
     const compactionSummary = session.consumeCompactionSummary();
     const promptParts: string[] = [];
+    const docPaths = [...extracted.docPaths];
     if (compactionSummary) {
       promptParts.push(`[Compacted conversation context from previous turns:\n${compactionSummary}\n]`);
     }
     if (refSkills.length > 0) {
+      let inlinedSkillChars = 0;
       const skillBlocks = refSkills.map((s) => {
         const body = readSkillBody(s);
-        return body
-          ? `<skill name="${s.name}" path="${s.skillFile}">\n${body}\n</skill>`
-          : `[Skill referenced: ${s.name} -> read ${s.skillFile} before proceeding]`;
+        if (!body) {
+          return `[Skill referenced: ${s.name} -> read ${s.skillFile} before proceeding]`;
+        }
+        if (
+          body.length <= MAX_SINGLE_INLINE_SKILL_CHARS &&
+          inlinedSkillChars + body.length <= MAX_TOTAL_INLINE_SKILL_CHARS
+        ) {
+          inlinedSkillChars += body.length;
+          return `<skill name="${s.name}" path="${s.skillFile}">\n${body}\n</skill>`;
+        }
+        if (!docPaths.includes(s.skillFile)) {
+          docPaths.push(s.skillFile);
+        }
+        return `<skill name="${s.name}" path="${s.skillFile}" attached="true">Full skill instructions (${body.length} chars) are attached as "${basename(s.skillFile)}". Follow them completely.</skill>`;
       });
       promptParts.push(skillBlocks.join("\n\n"));
     }
@@ -1062,7 +1079,7 @@ export class AcpServer {
           promptText,
           systemContext,
           imagePaths: extracted.imagePaths,
-          docPaths: extracted.docPaths,
+          docPaths,
           getHandoffContext: () => this.telemetry.getSessionMessages(session.sessionId, 60),
           signal: session.abortController!.signal,
           onChunk: (delta) => {
@@ -1174,12 +1191,6 @@ export class AcpServer {
         logStderr("telemetry", `Failed to record turn ${turn.turnUuid}: ${String(err)}`);
       }
 
-      if (result.conversationUrl) {
-        session.conversationUrl = result.conversationUrl;
-      }
-      if (result.accountId && result.accountId !== "unknown" && result.accountId !== "none") {
-        session.assignedAccountId = result.accountId;
-      }
       const turnReachedGemini =
         result.status === "ok" ||
         result.status === "downgraded" ||
@@ -1188,6 +1199,18 @@ export class AcpServer {
             Boolean(result.conversationUrl) ||
             turn.mcpCallCount > 0 ||
             fullOutputText.trim().length > 0));
+
+      if (result.conversationUrl) {
+        session.conversationUrl = result.conversationUrl;
+      }
+      if (
+        turnReachedGemini &&
+        result.accountId &&
+        result.accountId !== "unknown" &&
+        result.accountId !== "none"
+      ) {
+        session.assignedAccountId = result.accountId;
+      }
 
       if (turnReachedGemini) {
         session.hasSentFirstTurn = true;
@@ -1240,11 +1263,16 @@ export class AcpServer {
             lastMsgId > 0
               ? lastMsgId
               : (this.telemetry.getSessionMessages(session.sessionId, 100).at(-1)?.id ?? 0);
+          const prevSlot = session.getSlot(result.accountId, session.interactionMode);
+          const cursorRid = result.cursorRid ?? prevSlot?.cursorRid ?? null;
+          const cursorRcid = result.cursorRcid ?? prevSlot?.cursorRcid ?? null;
           session.setSlot({
             accountId: result.accountId,
             interactionMode: session.interactionMode,
             conversationUrl: activeUrl,
             lastSyncedMessageId: syncedId,
+            cursorRid,
+            cursorRcid,
           });
           try {
             this.telemetry.upsertConversationSlot({
@@ -1253,6 +1281,8 @@ export class AcpServer {
               interaction_mode: session.interactionMode,
               conversation_url: activeUrl,
               last_synced_message_id: syncedId,
+              cursor_rid: cursorRid,
+              cursor_rcid: cursorRcid,
             });
           } catch (err) {
             logStderr("telemetry", `Failed to persist conversation slot for ${session.sessionId}: ${String(err)}`);
@@ -1371,6 +1401,8 @@ export class AcpServer {
               interactionMode: s.interaction_mode,
               conversationUrl: s.conversation_url,
               lastSyncedMessageId: remapId(s.last_synced_message_id),
+              cursorRid: s.cursor_rid ?? null,
+              cursorRcid: s.cursor_rcid ?? null,
             }))
           : prior.account_id && prior.conversation_url
             ? [
@@ -1379,6 +1411,8 @@ export class AcpServer {
                   interactionMode: prior.interaction_mode,
                   conversationUrl: prior.conversation_url,
                   lastSyncedMessageId: maxNewId,
+                  cursorRid: null,
+                  cursorRcid: null,
                 },
               ]
             : [];
@@ -1390,6 +1424,8 @@ export class AcpServer {
           interaction_mode: slot.interactionMode,
           conversation_url: slot.conversationUrl,
           last_synced_message_id: slot.lastSyncedMessageId,
+          cursor_rid: slot.cursorRid ?? null,
+          cursor_rcid: slot.cursorRcid ?? null,
         });
       }
       if (slotsToLoad.length > 0 || idMap.size > 0) {

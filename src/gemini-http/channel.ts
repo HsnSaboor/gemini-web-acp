@@ -8,6 +8,40 @@ export const CHANNEL_URL = "https://geminiweb-pa.clients6.google.com/v1/processS
 export const CHANNEL_COMMITTED = "response_committed";
 const CHANNEL_END_MESSAGE: unknown[] = [null, null, null, [1]];
 const MAX_CONSECUTIVE_EMPTY_EOFS = 3;
+export const DEFAULT_CHANNEL_IDLE_TIMEOUT_MS = 90_000;
+export const DEFAULT_CHANNEL_MAX_IDLE_TIMEOUTS = 2;
+export const DEFAULT_CHANNEL_REQUEST_TIMEOUT_MS = 30_000;
+
+function combineSignalWithTimeout(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean } {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => {
+    controller.abort(signal?.reason ?? new Error("processSession aborted"));
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onParentAbort();
+    } else {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`processSession request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
 
 export interface ChannelRecord {
   kind: "payload" | "end" | "bard_error" | "status_error";
@@ -256,6 +290,9 @@ export class ProcessSessionChannel {
       thinkingLevel: "low" | "medium" | "high";
       requestId: string;
       calibrationHeader?: string;
+      idleTimeoutMs?: number;
+      maxConsecutiveIdleTimeouts?: number;
+      requestTimeoutMs?: number;
     },
   ) {}
 
@@ -333,15 +370,23 @@ export class ProcessSessionChannel {
   async open(signal?: AbortSignal): Promise<void> {
     let lastBody = "";
     let lastStatus = 0;
+    const reqTimeout = this.params.requestTimeoutMs ?? DEFAULT_CHANNEL_REQUEST_TIMEOUT_MS;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const rid = randomInt(100000);
       const headers = this.channelAuthHeaders();
       const query =
         `VER=8&RID=${rid}&CVER=22&X-HTTP-Session-Id=gsessionid` +
         `&${encodeURIComponent("$httpHeaders")}=${encodeURIComponent(headers)}&zx=${zx()}&t=1`;
-      const res = await this.request("POST", query, "count=0", false, signal);
+      const combined = combineSignalWithTimeout(signal, reqTimeout);
+      let res: Response;
+      let text: string;
+      try {
+        res = await this.request("POST", query, "count=0", false, combined.signal);
+        text = await res.text();
+      } finally {
+        combined.cleanup();
+      }
       const gsessionid = res.headers.get("x-http-session-id") ?? "";
-      const text = await res.text();
       lastStatus = res.status;
       lastBody = text;
       if (!res.ok) {
@@ -368,12 +413,18 @@ export class ProcessSessionChannel {
       `&RID=${this.rid}&AID=${this.aid}&zx=${zx()}&t=1`;
     this.rid += 1;
     this.ofs += messages.length;
-    const res = await this.request("POST", query, bodyParts.join("&"), false, signal);
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`processSession send failed: HTTP ${res.status} ${text.slice(0, 200)}`);
+    const combined = combineSignalWithTimeout(signal, this.params.requestTimeoutMs ?? DEFAULT_CHANNEL_REQUEST_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await this.request("POST", query, bodyParts.join("&"), false, combined.signal);
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(`processSession send failed: HTTP ${res.status} ${text.slice(0, 200)}`);
+      }
+      await res.body?.cancel().catch(() => {});
+    } finally {
+      combined.cleanup();
     }
-    await res.body?.cancel().catch(() => {});
   }
 
   async end(signal?: AbortSignal): Promise<void> {
@@ -403,7 +454,10 @@ export class ProcessSessionChannel {
     onRecord: (record: ChannelRecord) => void | Promise<void>,
     signal?: AbortSignal,
   ): Promise<void> {
+    const idleTimeoutMs = this.params.idleTimeoutMs ?? DEFAULT_CHANNEL_IDLE_TIMEOUT_MS;
+    const maxIdleTimeouts = this.params.maxConsecutiveIdleTimeouts ?? DEFAULT_CHANNEL_MAX_IDLE_TIMEOUTS;
     let consecutiveEmptyEofs = 0;
+    let consecutiveIdleTimeouts = 0;
     while (true) {
       if (signal?.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
@@ -411,15 +465,29 @@ export class ProcessSessionChannel {
       const query =
         `gsessionid=${encodeURIComponent(this.gsessionid)}&VER=8&RID=rpc` +
         `&SID=${encodeURIComponent(this.sid)}&AID=${this.aid}&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`;
-      const res = await this.request("GET", query, undefined, false, signal);
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw new Error(`processSession receive failed: HTTP ${res.status} ${text.slice(0, 200)}`);
-      }
-      const reader = res.body?.getReader();
-      if (!reader) throw new Error("processSession response had no body");
+      const pollController = new AbortController();
+      let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      let timedOut = false;
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearIdleTimer = () => {
+        if (idleTimer !== null) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
+      const armIdleTimer = () => {
+        clearIdleTimer();
+        idleTimer = setTimeout(() => {
+          timedOut = true;
+          pollController.abort(new Error(`processSession idle timeout after ${idleTimeoutMs}ms`));
+          if (activeReader) void activeReader.cancel().catch(() => {});
+        }, idleTimeoutMs);
+        idleTimer.unref?.();
+      };
       const onAbort = () => {
-        void reader.cancel().catch(() => {});
+        clearIdleTimer();
+        pollController.abort(signal?.reason ?? new Error("processSession aborted"));
+        if (activeReader) void activeReader.cancel().catch(() => {});
       };
       if (signal) {
         if (signal.aborted) {
@@ -428,18 +496,39 @@ export class ProcessSessionChannel {
         }
         signal.addEventListener("abort", onAbort, { once: true });
       }
+
       let receivedAnyFrame = false;
+      let receivedAnyBytes = false;
       try {
+        armIdleTimer();
+        const res = await this.request("GET", query, undefined, false, pollController.signal);
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+          throw new Error(`processSession receive failed: HTTP ${res.status} ${text.slice(0, 200)}`);
+        }
+        const reader = res.body?.getReader();
+        if (!reader) throw new Error("processSession response had no body");
+        activeReader = reader;
+        if (signal?.aborted) {
+          void reader.cancel().catch(() => {});
+          throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
+        }
         const decoder = new TextDecoder();
         let buffer = "";
         while (true) {
+          armIdleTimer();
           const { done, value } = await reader.read();
           if (done) break;
+          if (value && value.byteLength > 0) {
+            receivedAnyBytes = true;
+            consecutiveIdleTimeouts = 0;
+          }
           buffer += decoder.decode(value, { stream: true });
           const parsed = parseChannelFrameItems(buffer);
           buffer = parsed.rest;
           if (parsed.items.length > 0 || parsed.records.length > 0) {
             receivedAnyFrame = true;
+            consecutiveIdleTimeouts = 0;
           }
           for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
           for (const record of parsed.records) {
@@ -455,18 +544,38 @@ export class ProcessSessionChannel {
           const parsed = parseChannelFrameItems(buffer);
           if (parsed.items.length > 0 || parsed.records.length > 0) {
             receivedAnyFrame = true;
+            consecutiveIdleTimeouts = 0;
           }
           for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
           for (const record of parsed.records) await onRecord(record);
           if (parsed.done) return;
         }
+      } catch (err) {
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
+        }
+        if (!timedOut) throw err;
       } finally {
+        clearIdleTimer();
+        activeReader = null;
         if (signal) signal.removeEventListener("abort", onAbort);
       }
       if (signal?.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
       }
-      if (receivedAnyFrame) {
+      if (timedOut) {
+        consecutiveIdleTimeouts += 1;
+        if (consecutiveIdleTimeouts >= maxIdleTimeouts) {
+          const totalSec = Math.round((idleTimeoutMs * consecutiveIdleTimeouts) / 1000);
+          throw new Error(`processSession stream stalled (no frames received for ${totalSec}s)`);
+        }
+        logStderr(
+          "gemini-http",
+          `processSession idle timeout (${consecutiveIdleTimeouts}/${maxIdleTimeouts}, ${idleTimeoutMs}ms) — reconnecting long-poll at AID=${this.aid}`,
+        );
+        continue;
+      }
+      if (receivedAnyFrame || receivedAnyBytes) {
         consecutiveEmptyEofs = 0;
       } else {
         consecutiveEmptyEofs += 1;

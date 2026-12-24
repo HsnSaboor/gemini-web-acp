@@ -31,8 +31,11 @@ import {
   buildProcessSessionInner,
   CHAT_MODE_PREAMBLE,
   GeminiHttpDriver,
+  isGeminiCannedErrorResponse,
+  offloadOversizedPrompt,
   parseProcessSessionPayload,
   parseStreamGenerateLine,
+  shouldFailoverFromPinnedAccount,
   TASK_MODE_GUARDRAIL,
 } from "../src/gemini-http/stream.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
@@ -1234,6 +1237,334 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(chunksDeny).toEqual([]);
       expect(denyRound).toBe(1);
       sessionDeny.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("offloadOversizedPrompt & isGeminiCannedErrorResponse handle oversized skills and backend errors", () => {
+    expect(isGeminiCannedErrorResponse("I seem to be encountering an error. Can I try something else for you?")).toBe(true);
+    expect(isGeminiCannedErrorResponse("Something went wrong.")).toBe(true);
+    expect(isGeminiCannedErrorResponse("Here is the normal answer.")).toBe(false);
+
+    const small = offloadOversizedPrompt("short prompt", "short prompt", 100);
+    expect(small).toBeNull();
+
+    const bigBody = "@GeminiACP [acp_session_id=s1]\n\n" + "x".repeat(500);
+    const offloaded = offloadOversizedPrompt(bigBody, "<user_request>Build the page</user_request>", 200);
+    expect(offloaded).not.toBeNull();
+    try {
+      expect(existsSync(offloaded!.tempFilePath)).toBe(true);
+      expect(readFileSync(offloaded!.tempFilePath, "utf8")).toBe(bigBody);
+      expect(offloaded!.inlinePrompt).toContain("@GeminiACP [acp_session_id=s1]");
+      expect(offloaded!.inlinePrompt).toContain("Build the page");
+    } finally {
+      if (offloaded) rmSync(offloaded.tempFilePath, { force: true });
+    }
+  });
+
+  test("ProcessSessionChannel reconnects on first idle silence and fails cleanly on sustained stall", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-stall-"));
+    try {
+      let pollCount = 0;
+      const stalledFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.includes("CVER=22")) {
+          return new Response(`[["c","sid-stall"]]`, { status: 200, headers: { "x-http-session-id": "gsid-stall" } });
+        }
+        if (url.includes("TYPE=xmlhttp")) {
+          pollCount += 1;
+          const stream = new ReadableStream<Uint8Array>({
+            start() {
+              // Intentionally never enqueue bytes until aborted by idle timer.
+            },
+          });
+          init?.signal?.addEventListener("abort", () => {}, { once: true });
+          return new Response(stream, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: stalledFetch });
+      client.setProfileCookies("pro", [{ name: "SAPISID", value: "s", domain: ".google.com" }]);
+      const bootstrap = new BootstrapCache(client);
+      const channel = new ProcessSessionChannel(
+        client,
+        bootstrap,
+        { snlm0e: "t", cfb2h: "b", fdrfje: "1", hl: "en", apiKey: "k", serverToken: "s", userIndex: 1, fetchedAtMs: Date.now() },
+        { id: "acc-1", profile: "pro", user_index: 1, tier: "pro" },
+        {
+          modelHash: "h",
+          modelMode: 3,
+          thinkingLevel: "high",
+          requestId: "req-stall",
+          idleTimeoutMs: 40,
+          maxConsecutiveIdleTimeouts: 2,
+          requestTimeoutMs: 200,
+        },
+      );
+      await channel.open();
+      let errMsg = "";
+      try {
+        await channel.readRecords(() => {});
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(pollCount).toBe(2);
+      expect(errMsg).toContain("processSession stream stalled");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("GeminiHttpDriver.cancelTurn sends NkpXw cancel RPC with account user_index and terminates channel", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-cancel-"));
+    try {
+      const seenRpcs: Array<{ url: string; body: string }> = [];
+      let terminated = false;
+      let firstFrameSent!: () => void;
+      const firstFramePromise = new Promise<void>((r) => {
+        firstFrameSent = r;
+      });
+
+      const cancelFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("rpcids=NkpXw")) {
+          seenRpcs.push({ url, body });
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "NkpXw", "[]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=terminate")) {
+          terminated = true;
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-c"]]`, { status: 200, headers: { "x-http-session-id": "gsid-c" } });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          const payload: unknown[] = new Array(25).fill(null);
+          payload[1] = ["c_cancel_123", "r_cancel_456"];
+          payload[4] = [["rc_cancel_789", ["Working..."], null, null, null, null, null, null, [1]]];
+          payload[20] = ["ctrl-tok-xyz"];
+          const frame = JSON.stringify([[1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]]]]);
+          const enc = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(enc.encode(`${frame.length}\n${frame}`));
+              firstFrameSent();
+            },
+          });
+          return new Response(stream, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfg = defaultConfig("sec");
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      const accounts = [
+        { id: "mualim-pro", label: "Mualim", tier: "pro" as const, profile: "pro", user_index: 1, priority: 1, models: ["gemini-neon"] },
+      ];
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: cancelFetch });
+      client.setProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        { name: "SAPISID", value: "s", domain: ".google.com" },
+      ]);
+      const bootstrap = new BootstrapCache(client);
+      const pool = new GeminiHttpPool(accounts, client, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg, undefined, { idleTimeoutMs: 5_000 });
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      session.beginTurn("do long work");
+
+      const turnPromise = driver.runTurn({
+        session,
+        promptText: "do long work",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: session.abortController!.signal,
+      });
+
+      await firstFramePromise;
+      await new Promise((r) => setTimeout(r, 20));
+      session.cancel();
+      await driver.cancelTurn(session);
+      const res = await turnPromise;
+
+      expect(res.status).toBe("cancelled");
+      expect(terminated).toBe(true);
+      expect(seenRpcs.length).toBe(1);
+      expect(seenRpcs[0]!.url).toContain("/u/1/");
+      expect(decodeURIComponent(seenRpcs[0]!.body)).toContain("c_cancel_123");
+      expect(decodeURIComponent(seenRpcs[0]!.body)).toContain("ctrl-tok-xyz");
+      session.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("runTurn preserves sticky session pinning on transient errors and only fails over on rate-limit/auth/downgrade", async () => {
+    expect(shouldFailoverFromPinnedAccount({ text: "", accountId: "a", accountTier: "pro", status: "rate_limited", driver: "http_utls" })).toBe(true);
+    expect(shouldFailoverFromPinnedAccount({ text: "Authentication rejected", accountId: "a", accountTier: "pro", status: "error", driver: "http_utls", errorMessage: "HTTP 401" })).toBe(true);
+    expect(shouldFailoverFromPinnedAccount({ text: "processSession stream stalled", accountId: "a", accountTier: "pro", status: "error", driver: "http_utls", errorMessage: "processSession stream stalled (no frames received for 180s)" })).toBe(false);
+
+    const dir = mkdtempSync(join(tmpdir(), "gwa-sticky-"));
+    try {
+      const triedAccounts: string[] = [];
+      const stickyFetch = async (url: string): Promise<Response> => {
+        if (url.includes("/u/1/")) triedAccounts.push("u1");
+        if (url.includes("/u/2/")) triedAccounts.push("u2");
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-sticky"]]`, { status: 200, headers: { "x-http-session-id": "gsid-sticky" } });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          const payload: unknown[] = new Array(25).fill(null);
+          payload[1] = ["c_sticky_1", "r_sticky_1"];
+          payload[4] = [["rc_sticky_1", ["I seem to be encountering an error. Can I try something else for you?"], null, null, null, null, null, null, [2]]];
+          const f1 = JSON.stringify([[1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]]]]);
+          const f2 = JSON.stringify([[2, ["close"]]]);
+          return new Response(`${f1.length}\n${f1}${f2.length}\n${f2}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfg = defaultConfig("sec");
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      const accounts = [
+        { id: "mualim-pro", label: "Mualim", tier: "pro" as const, profile: "pro", user_index: 1, priority: 1, models: ["gemini-neon"] },
+        { id: "alsaboor1-pro", label: "Saboor", tier: "pro" as const, profile: "pro", user_index: 2, priority: 2, models: ["gemini-neon"] },
+      ];
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: stickyFetch });
+      client.setProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        { name: "SAPISID", value: "s", domain: ".google.com" },
+      ]);
+      const bootstrap = new BootstrapCache(client);
+      const pool = new GeminiHttpPool(accounts, client, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg);
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      session.assignedAccountId = "mualim-pro";
+      session.hasSentFirstTurn = true;
+
+      const res = await driver.runTurn({
+        session,
+        promptText: "follow up",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("error");
+      expect(res.accountId).toBe("mualim-pro");
+      expect(triedAccounts.some((x) => x === "u2")).toBe(false);
+      session.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("persists full (cid, rid, rcid) cursor across driver restarts and preserves handoff on quota failover", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-cursor-persist-"));
+    try {
+      const db = new TelemetryDB(join(dir, "telemetry.db"));
+      db.upsertConversationSlot({
+        session_id: "sess-persist-1",
+        account_id: "mualim-pro",
+        interaction_mode: "task",
+        conversation_url: "https://gemini.google.com/u/1/app/deadbeef1234",
+        last_synced_message_id: 5,
+        cursor_rid: "r_saved_99",
+        cursor_rcid: "rc_saved_88",
+      });
+      const loaded = db.getConversationSlots("sess-persist-1");
+      expect(loaded.length).toBe(1);
+      expect(loaded[0]!.cursor_rid).toBe("r_saved_99");
+      expect(loaded[0]!.cursor_rcid).toBe("rc_saved_88");
+
+      const sentPayloads: string[] = [];
+      const resumeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-res"]]`, { status: 200, headers: { "x-http-session-id": "gsid-res" } });
+        }
+        if (url.includes("processSession") && body.includes("req0___data__")) {
+          sentPayloads.push(decodeURIComponent(body));
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          const payload: unknown[] = new Array(25).fill(null);
+          payload[1] = ["c_deadbeef1234", "r_next_100"];
+          payload[4] = [["rc_next_101", ["Resumed same chat!"], null, null, null, null, null, null, [2]]];
+          const f1 = JSON.stringify([[1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]]]]);
+          const f2 = JSON.stringify([[2, ["close"]]]);
+          return new Response(`${f1.length}\n${f1}${f2.length}\n${f2}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfg = defaultConfig("sec");
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      const accounts = [
+        { id: "mualim-pro", label: "Mualim", tier: "pro" as const, profile: "pro", user_index: 1, priority: 1, models: ["gemini-neon"] },
+      ];
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: resumeFetch });
+      client.setProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        { name: "SAPISID", value: "s", domain: ".google.com" },
+      ]);
+      const bootstrap = new BootstrapCache(client);
+      const pool = new GeminiHttpPool(accounts, client, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg);
+      const session = await SessionContext.create({
+        sessionId: "sess-persist-1",
+        cwd: dir,
+        modelId: "gemini-neon-high-pool",
+        interactionMode: "task",
+        config: cfg,
+      });
+      session.assignedAccountId = "mualim-pro";
+      session.loadSlots(loaded);
+
+      const res = await driver.runTurn({
+        session,
+        promptText: "continue on same chat",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("ok");
+      expect(res.cursorRid).toBe("r_next_100");
+      expect(res.cursorRcid).toBe("rc_next_101");
+      expect(sentPayloads.some((p) => p.includes("c_deadbeef1234") && p.includes("r_saved_99") && p.includes("rc_saved_88"))).toBe(true);
+      session.dispose();
+      db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

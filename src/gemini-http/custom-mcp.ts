@@ -203,16 +203,16 @@ export async function cancelGeneration(params: {
   account: Pick<AccountEntry, "id" | "profile" | "user_index">;
   cid: string;
   rid: string;
-  controlToken: string;
+  controlToken?: string;
 }): Promise<void> {
-  if (!params.cid || !params.rid || !params.controlToken) return;
+  if (!params.cid || !params.rid) return;
   await customRpc({
     client: params.client,
     bootstrap: params.bootstrap,
     account: params.account,
     rpcId: "NkpXw",
-    payload: [[params.cid, params.rid], [params.controlToken]],
-    sourcePath: "/app",
+    payload: [[params.cid, params.rid], params.controlToken ? [params.controlToken] : []],
+    sourcePath: `/u/${params.account.user_index}/app`,
     extension: "[0]",
   });
 }
