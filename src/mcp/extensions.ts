@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { logStderr } from "../config.ts";
 import { redactSecrets } from "./guard.ts";
-import { normalizeContentBlocks, textResult, type McpToolEntry } from "./pi-bridge.ts";
+import { normalizeContentBlocks, textResult, type McpToolEntry, type ToolExecContext } from "./pi-bridge.ts";
 
 interface PiExtensionToolShape {
   name?: string;
@@ -12,8 +12,8 @@ interface PiExtensionToolShape {
   parameters?: Record<string, unknown>;
   inputSchema?: Record<string, unknown>;
   destructive?: boolean;
-  execute?: (id: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
-  run?: (args: Record<string, unknown>) => Promise<unknown>;
+  execute?: (id: string, args: Record<string, unknown>, signal?: AbortSignal, ctx?: ToolExecContext) => Promise<unknown>;
+  run?: (args: Record<string, unknown>, ctx?: ToolExecContext) => Promise<unknown>;
 }
 
 function adaptExtensionTool(raw: PiExtensionToolShape): McpToolEntry | null {
@@ -29,8 +29,8 @@ function adaptExtensionTool(raw: PiExtensionToolShape): McpToolEntry | null {
     destructive: Boolean(raw.destructive),
     async execute(args, ctx) {
       const out = raw.execute
-        ? await raw.execute(`ext-${Date.now()}`, args, ctx.signal)
-        : await raw.run!(args);
+        ? await raw.execute(`ext-${Date.now()}`, args, ctx.signal, ctx)
+        : await raw.run!(args, ctx);
       if (out && typeof out === "object" && "content" in out && Array.isArray((out as { content: unknown }).content)) {
         return normalizeContentBlocks(out);
       }
@@ -40,7 +40,7 @@ function adaptExtensionTool(raw: PiExtensionToolShape): McpToolEntry | null {
 }
 
 /** Dynamically imports user pi extensions from ~/.pi/agent/extensions and <cwd>/.pi/extensions. */
-export async function loadPiExtensions(cwd: string): Promise<McpToolEntry[]> {
+export async function loadPiExtensions(cwd: string, reservedNames?: ReadonlySet<string>): Promise<McpToolEntry[]> {
   const dirs = [
     join(homedir(), ".pi", "agent", "extensions"),
     join(cwd, ".pi", "extensions"),
@@ -86,6 +86,9 @@ export async function loadPiExtensions(cwd: string): Promise<McpToolEntry[]> {
         for (const c of candidates) {
           const entry = adaptExtensionTool(c);
           if (entry && !seenNames.has(entry.name)) {
+            if (reservedNames?.has(entry.name)) {
+              logStderr("extensions", `Extension tool '${entry.name}' from ${fullPath} collides with built-in tool name`);
+            }
             seenNames.add(entry.name);
             loaded.push(entry);
           }

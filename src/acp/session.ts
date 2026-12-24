@@ -354,16 +354,61 @@ export class SessionContext implements McpSessionLike {
       opts.cwd,
       opts.config.mcp.load_user_mcp === false ? [] : undefined,
     );
+    // Register any non-T3 client-supplied ACP mcpServers (HTTP or stdio) into UserMcpManager.
+    if (Array.isArray(opts.mcpServers) && opts.mcpServers.length > 0) {
+      const clientConfigs: UserMcpServerConfig[] = [];
+      for (const entry of opts.mcpServers) {
+        if (!entry?.name || entry.name === "t3-code") continue;
+        const toRecord = (
+          items?: Array<{ name: string; value: string }> | Record<string, string>,
+        ): Record<string, string> | undefined => {
+          if (!items) return undefined;
+          if (Array.isArray(items)) {
+            const out: Record<string, string> = {};
+            for (const item of items) {
+              if (item?.name) out[item.name] = item.value;
+            }
+            return Object.keys(out).length > 0 ? out : undefined;
+          }
+          return Object.keys(items).length > 0 ? { ...items } : undefined;
+        };
+        if (typeof entry.url === "string" && entry.url) {
+          clientConfigs.push({
+            name: entry.name,
+            url: entry.url,
+            args: [],
+            headers: toRecord(entry.headers),
+            exposure: "direct",
+            enabled: true,
+            sourcePath: "acp:mcpServers",
+          });
+        } else if (typeof entry.command === "string" && entry.command) {
+          clientConfigs.push({
+            name: entry.name,
+            command: entry.command,
+            args: Array.isArray(entry.args) ? entry.args : [],
+            env: toRecord(entry.env),
+            exposure: "direct",
+            enabled: true,
+            sourcePath: "acp:mcpServers",
+          });
+        }
+      }
+      if (clientConfigs.length > 0) {
+        userMcp.addServerConfigs(clientConfigs);
+      }
+    }
     const t3Endpoint = resolveT3Endpoint(
       opts.mcpServers,
       opts.config.mcp.max_delegation_depth,
     );
     const t3Proxy = t3Endpoint ? new T3McpProxy(t3Endpoint) : null;
+    const builtinNames = new Set(piBridge.tools.map((t) => t.name));
     // Session creation is latency-sensitive in T3 Code; load extension tools, user MCP
     // servers and the T3 MCP tool inventory concurrently instead of serially.
     const [extensionTools, userDirectTools, t3Tools] = await Promise.all([
-      opts.config.mcp.load_pi_extensions ? loadPiExtensions(opts.cwd) : Promise.resolve([]),
-      opts.config.mcp.load_user_mcp === false
+      opts.config.mcp.load_pi_extensions ? loadPiExtensions(opts.cwd, builtinNames) : Promise.resolve([]),
+      opts.config.mcp.load_user_mcp === false && !(opts.mcpServers?.some((s) => s.name && s.name !== "t3-code"))
         ? Promise.resolve([])
         : userMcp.loadDirectTools(),
       t3Proxy ? t3Proxy.listTools() : Promise.resolve([]),
@@ -378,6 +423,14 @@ export class SessionContext implements McpSessionLike {
       userDirectTools,
       t3Tools,
     );
+  }
+
+  async refreshTools(): Promise<void> {
+    if (!this.t3Proxy) return;
+    const refreshed = await this.t3Proxy.listTools(true);
+    if (refreshed.length > 0) {
+      this.t3Tools = refreshed;
+    }
   }
 
   private static slotKey(accountId: string, mode: InteractionMode): string {

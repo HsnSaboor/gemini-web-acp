@@ -480,8 +480,19 @@ export class UserMcpManager {
 
   constructor(cwd: string, configs?: UserMcpServerConfig[]) {
     this.cwd = cwd;
-    this.configs = configs ?? loadUserMcpConfigs(cwd);
-    for (const cfg of this.configs) {
+    this.configs = [];
+    this.addServerConfigs(configs ?? loadUserMcpConfigs(cwd));
+  }
+
+  addServerConfigs(extra: UserMcpServerConfig[]): void {
+    for (const cfg of extra) {
+      if (!cfg?.name) continue;
+      const existingIdx = this.configs.findIndex((c) => c.name === cfg.name);
+      if (existingIdx >= 0) {
+        this.configs[existingIdx] = cfg;
+      } else {
+        this.configs.push(cfg);
+      }
       this.configByName.set(cfg.name, cfg);
       this.aliasToName.set(cfg.name, cfg.name);
       this.aliasToName.set(cfg.name.toLowerCase(), cfg.name);
@@ -565,25 +576,30 @@ export class UserMcpManager {
     }
   }
 
-  async listResources(serverName: string, timeoutMs = 10_000): Promise<UserMcpResource[]> {
+  async listResources(serverName: string, timeoutMs = 10_000, signal?: AbortSignal): Promise<UserMcpResource[]> {
     const client = this.getClient(serverName);
-    const res = await client.rpc<{ resources?: UserMcpResource[] }>("resources/list", {}, timeoutMs);
+    const res = await client.rpc<{ resources?: UserMcpResource[] }>("resources/list", {}, timeoutMs, signal);
     return res?.resources ?? [];
   }
 
-  async listResourceTemplates(serverName: string, timeoutMs = 10_000): Promise<Record<string, unknown>[]> {
+  async listResourceTemplates(
+    serverName: string,
+    timeoutMs = 10_000,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>[]> {
     const client = this.getClient(serverName);
     const res = await client.rpc<{ resourceTemplates?: Record<string, unknown>[] }>(
       "resources/templates/list",
       {},
       timeoutMs,
+      signal,
     );
     return res?.resourceTemplates ?? [];
   }
 
-  async readResource(serverName: string, uri: string, timeoutMs = 15_000): Promise<unknown> {
+  async readResource(serverName: string, uri: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<unknown> {
     const client = this.getClient(serverName);
-    return client.rpc("resources/read", { uri }, timeoutMs);
+    return client.rpc("resources/read", { uri }, timeoutMs, signal);
   }
 
   /**

@@ -516,4 +516,72 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       srv.stop();
     }
   });
+
+  test("negotiates initialize protocolVersion, advertises both versions in server/discover, and refreshes tools on unknown tool lookup", async () => {
+    const cfg = defaultConfig("proto-refresh-secret");
+    cfg.mcp.port = 0;
+    let refreshed = false;
+    const fakeSession = {
+      sessionId: "sess-refresh-1",
+      cwd: process.cwd(),
+      delegationDepth: 0,
+      activeTurnUuid: null,
+      getTools: () =>
+        refreshed
+          ? [
+              {
+                name: "lazy_t3_tool",
+                description: "Refreshed lazily",
+                inputSchema: { type: "object", properties: {} },
+                target: "t3_mcp" as const,
+                destructive: false,
+                execute: async () => ({ content: [{ type: "text" as const, text: "lazy-ok" }] }),
+              },
+            ]
+          : [],
+      async refreshTools() {
+        refreshed = true;
+      },
+    };
+    const srv = startMcpServer({ config: cfg.mcp, getSession: () => fakeSession });
+    try {
+      const discRes = await fetch(srv.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover" }),
+      });
+      const discJson = (await discRes.json()) as { result: { supportedVersions: string[] } };
+      expect(discJson.result.supportedVersions).toEqual(["2026-07-28", "2025-11-25"]);
+
+      const initRes = await fetch(srv.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "initialize",
+          params: { protocolVersion: "2099-01-01" },
+        }),
+      });
+      const initJson = (await initRes.json()) as { result: { protocolVersion: string } };
+      expect(initJson.result.protocolVersion).toBe("2025-11-25");
+
+      const callRes = await fetch(srv.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "lazy_t3_tool", arguments: {} },
+        }),
+      });
+      const callJson = (await callRes.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+      expect(refreshed).toBe(true);
+      expect(callJson.result.isError).toBeFalsy();
+      expect(callJson.result.content[0]?.text).toBe("lazy-ok");
+    } finally {
+      srv.stop();
+    }
+  });
 });

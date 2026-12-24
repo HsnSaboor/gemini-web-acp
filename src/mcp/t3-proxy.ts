@@ -86,11 +86,20 @@ export class T3McpProxy {
     delegationDepth: number,
     signal?: AbortSignal,
   ): Promise<McpToolResult> {
-    if (RECURSION_GUARDED_TOOLS.has(name) && delegationDepth >= this.maxDelegationDepth) {
+    const guardedTarget =
+      RECURSION_GUARDED_TOOLS.has(name)
+        ? name
+        : name === "tool_call" && typeof args.name === "string" && RECURSION_GUARDED_TOOLS.has(args.name)
+          ? args.name
+          : null;
+    if (guardedTarget && delegationDepth >= this.maxDelegationDepth) {
       return textResult(
-        `Recursion guard: '${name}' blocked at delegationDepth=${delegationDepth} (max=${this.maxDelegationDepth})`,
+        `Recursion guard: '${guardedTarget}' blocked at delegationDepth=${delegationDepth} (max=${this.maxDelegationDepth})`,
         true,
       );
+    }
+    if (this.cachedTools.length === 0) {
+      await this.listTools(true).catch(() => {});
     }
     const callArgs = { ...args };
     if (name === "t3_thread_wait" || (name === "delegate_task" && callArgs.mode === "wait")) {
@@ -232,11 +241,15 @@ export function resolveT3Endpoint(
   if (stdioEntry) {
     const stdioUrl = readEnvVarFromEntry(stdioEntry, "T3_ACP_MCP_ENDPOINT");
     if (stdioUrl) {
+      const exposure =
+        readEnvVarFromEntry(stdioEntry, "T3_ACP_MCP_TOOL_EXPOSURE") ??
+        process.env.T3_ACP_MCP_TOOL_EXPOSURE;
       return {
         url: stdioUrl,
         authorization:
           readEnvVarFromEntry(stdioEntry, "T3_ACP_MCP_AUTHORIZATION") ??
           process.env.T3_ACP_MCP_AUTHORIZATION,
+        ...(exposure ? { headers: { "X-T3-Mcp-Tool-Exposure": exposure } } : {}),
         maxDelegationDepth,
       };
     }
@@ -244,9 +257,11 @@ export function resolveT3Endpoint(
   // 3. Fallback to process environment.
   const envUrl = process.env.T3_ACP_MCP_ENDPOINT;
   if (envUrl) {
+    const exposure = process.env.T3_ACP_MCP_TOOL_EXPOSURE;
     return {
       url: envUrl,
       authorization: process.env.T3_ACP_MCP_AUTHORIZATION,
+      ...(exposure ? { headers: { "X-T3-Mcp-Tool-Exposure": exposure } } : {}),
       maxDelegationDepth,
     };
   }

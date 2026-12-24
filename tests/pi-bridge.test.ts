@@ -319,4 +319,52 @@ describe("pi-bridge & guard", () => {
       mockServer.stop(true);
     }
   });
+
+  test("normalizeContentBlocks synthesizes JSON text from structuredContent, snapshotBeforeMutation avoids same-ms collisions, and T3McpProxy guards nested tool_call + exposure header", async () => {
+    const { normalizeContentBlocks } = await import("../src/mcp/pi-bridge.ts");
+    const { resolveT3Endpoint } = await import("../src/mcp/t3-proxy.ts");
+
+    // 1. Synthesize text block when content is empty and structuredContent is present.
+    const norm = normalizeContentBlocks({
+      content: [],
+      structuredContent: { status: "ok", items: [1, 2, 3] },
+    });
+    expect(norm.content.length).toBe(1);
+    expect(norm.content[0]?.type).toBe("text");
+    expect(norm.content[0]?.text).toContain('"status":"ok"');
+    expect(norm.structuredContent).toEqual({ status: "ok", items: [1, 2, 3] });
+
+    // 2. Same-ms snapshots produce distinct filenames.
+    const snapDir = mkdtempSync(join(tmpdir(), "gemini-acp-snap-uniq-"));
+    try {
+      writeFileSync(join(snapDir, "doc.txt"), "v1");
+      const s1 = snapshotBeforeMutation(snapDir, "doc.txt");
+      const s2 = snapshotBeforeMutation(snapDir, "doc.txt");
+      expect(s1).not.toBeNull();
+      expect(s2).not.toBeNull();
+      expect(s1).not.toBe(s2);
+    } finally {
+      rmSync(snapDir, { recursive: true, force: true });
+    }
+
+    // 3. resolveT3Endpoint forwards T3_ACP_MCP_TOOL_EXPOSURE as X-T3-Mcp-Tool-Exposure.
+    const resolved = resolveT3Endpoint([
+      {
+        name: "t3-code",
+        env: [
+          { name: "T3_ACP_MCP_ENDPOINT", value: "http://127.0.0.1:9999/mcp" },
+          { name: "T3_ACP_MCP_AUTHORIZATION", value: "tok" },
+          { name: "T3_ACP_MCP_TOOL_EXPOSURE", value: "full" },
+        ],
+      },
+    ]);
+    expect(resolved?.headers?.["X-T3-Mcp-Tool-Exposure"]).toBe("full");
+
+    // 4. T3McpProxy recursion guard blocks nested tool_call({ name: "delegate_task" }) at max depth.
+    const proxy = new T3McpProxy({ url: "http://127.0.0.1:1/mcp", maxDelegationDepth: 2 });
+    const blocked = await proxy.callTool("tool_call", { name: "delegate_task", arguments: {} }, 2);
+    expect(blocked.isError).toBe(true);
+    expect(blocked.content[0]?.text).toContain("Recursion guard");
+    expect(blocked.content[0]?.text).toContain("delegate_task");
+  });
 });

@@ -58,6 +58,8 @@ function unwrapToolResult(
     } else if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
       collectedImages.push({ data: b.data, mimeType: b.mimeType });
       texts.push(`[image:${b.mimeType}]`);
+    } else if (b.type === "audio" && typeof b.mimeType === "string") {
+      texts.push(`[audio:${b.mimeType}]`);
     } else if (b.type === "resource" && b.resource) {
       texts.push(typeof b.resource.text === "string" ? b.resource.text : JSON.stringify(b.resource));
     } else if (b.type === "resource_link" && b.uri) {
@@ -132,14 +134,16 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
       const baseByName = new Map<string, McpToolEntry>(baseTools.map((t) => [t.name, t]));
       const logs: string[] = [];
       const collectedImages: Array<{ data: string; mimeType: string }> = [];
+      const scriptAbort = new AbortController();
+      const scriptCtx: ToolExecContext = { ...ctx, signal: scriptAbort.signal };
 
       const invokeBaseTool = async (tool: McpToolEntry, toolArgs: Record<string, unknown> = {}) => {
-        if (ctx.signal?.aborted) throw new Error("Aborted");
+        if (scriptAbort.signal.aborted) throw new Error("Aborted");
         if (tool.destructive && ctx.requestPermission) {
           const ok = await ctx.requestPermission(tool.name, toolArgs);
           if (!ok) throw new Error(`Permission denied for '${tool.name}'`);
         }
-        const res = await tool.execute(toolArgs, ctx);
+        const res = await tool.execute(toolArgs, scriptCtx);
         return unwrapToolResult(res, collectedImages);
       };
 
@@ -148,10 +152,10 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         toolName: string,
         toolArgs: Record<string, unknown> = {},
       ) => {
-        if (ctx.signal?.aborted) throw new Error("Aborted");
+        if (scriptAbort.signal.aborted) throw new Error("Aborted");
         const res = await deps.userMcp.callTool(serverName, toolName, toolArgs, {
           timeoutMs: Math.min(timeoutMs, 25_000),
-          signal: ctx.signal,
+          signal: scriptAbort.signal,
         });
         return unwrapToolResult(res, collectedImages);
       };
@@ -223,7 +227,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         serverName: string,
       ): Promise<{ server: string; ok: boolean; tools: UserMcpToolSpec[]; error?: string }> => {
         try {
-          const list = await deps.userMcp.listTools(serverName, { timeoutMs: 15_000, signal: ctx.signal });
+          const list = await deps.userMcp.listTools(serverName, { timeoutMs: 15_000, signal: scriptAbort.signal });
           return { server: serverName, ok: true, tools: list };
         } catch (err) {
           return { server: serverName, ok: false, tools: [], error: redactSecrets(String(err)) };
@@ -481,9 +485,9 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         describeTool,
         describeNamespace,
         ALL_TOOLS,
-        listResources: (ns: string) => deps.userMcp.listResources(ns),
-        listResourceTemplates: (ns: string) => deps.userMcp.listResourceTemplates(ns),
-        readResource: (ns: string, uri: string) => deps.userMcp.readResource(ns, uri),
+        listResources: (ns: string) => deps.userMcp.listResources(ns, 10_000, scriptAbort.signal),
+        listResourceTemplates: (ns: string) => deps.userMcp.listResourceTemplates(ns, 10_000, scriptAbort.signal),
+        readResource: (ns: string, uri: string) => deps.userMcp.readResource(ns, uri, 15_000, scriptAbort.signal),
         store: (key: string, value: unknown) => {
           deps.sessionStore.set(String(key), value);
           return value;
@@ -513,13 +517,20 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         const runPromise = Promise.resolve(script.runInContext(sandbox, { timeout: Math.min(timeoutMs, 10_000) }));
 
         const resultValue = await new Promise<unknown>((resolve, reject) => {
-          timer = setTimeout(() => reject(new Error(`codemode timed out after ${timeoutMs}ms`)), timeoutMs);
+          timer = setTimeout(() => {
+            scriptAbort.abort(new Error(`codemode timed out after ${timeoutMs}ms`));
+            reject(new Error(`codemode timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
           if (ctx.signal) {
             if (ctx.signal.aborted) {
+              scriptAbort.abort(ctx.signal.reason);
               reject(new Error("codemode aborted"));
               return;
             }
-            onAbort = () => reject(new Error("codemode aborted"));
+            onAbort = () => {
+              scriptAbort.abort(ctx.signal?.reason);
+              reject(new Error("codemode aborted"));
+            };
             ctx.signal.addEventListener("abort", onAbort, { once: true });
           }
           runPromise.then(resolve, (err) => {
@@ -534,6 +545,9 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         }
         if (resultValue !== undefined) {
           parts.push(typeof resultValue === "string" ? resultValue : formatAny(resultValue));
+        }
+        if (collectedImages.length > 4) {
+          parts.push(`[note: ${collectedImages.length - 4} additional image(s) omitted; max 4 per codemode call]`);
         }
         let body = redactSecrets(parts.join("\n\n").trim() || "(ok — no return value)");
         if (body.length > MAX_OUTPUT_CHARS) {
@@ -550,6 +564,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         return textResult(redactSecrets(`${logPrefix}codemode error: ${msg}`), true);
       } finally {
         finished = true;
+        if (!scriptAbort.signal.aborted) scriptAbort.abort();
         if (timer) clearTimeout(timer);
         for (const t of activeScriptTimers) clearTimeout(t);
         activeScriptTimers.clear();

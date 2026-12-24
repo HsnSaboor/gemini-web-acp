@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { resolveFsPath } from "../config.ts";
@@ -98,7 +99,7 @@ export function snapshotBeforeMutation(cwd: string, targetPath: string, maxSnaps
   const safeName = (rel.startsWith("..") ? basename(abs) : rel).replaceAll(sep, "__");
   const snapDir = join(cwd, SNAPSHOT_DIR);
   mkdirSync(snapDir, { recursive: true });
-  const dest = join(snapDir, `${Date.now()}-${safeName}`);
+  const dest = join(snapDir, `${Date.now()}-${randomBytes(3).toString("hex")}-${safeName}`);
   copyFileSync(abs, dest);
   try {
     const entries = readdirSync(snapDir).sort();

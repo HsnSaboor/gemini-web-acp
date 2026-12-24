@@ -15,6 +15,7 @@ export interface McpSessionLike {
   activeTurnUuid: string | null;
   abortController?: AbortController;
   getTools(): McpToolEntry[];
+  refreshTools?(): Promise<void>;
   queueToolImage?(filePath: string, toolName: string, hash: string): boolean;
   clearToolImages?(toolName: string): number;
   requestPermission?(toolName: string, args: Record<string, unknown>, toolCallId?: string): Promise<boolean>;
@@ -335,7 +336,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         return rpcOk(
           id,
           {
-            supportedVersions: [MCP_MODERN_VERSION],
+            supportedVersions: [MCP_MODERN_VERSION, MCP_LEGACY_DEFAULT_VERSION],
             capabilities: { tools: {} },
           },
           true,
@@ -347,10 +348,13 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           typeof params.protocolVersion === "string"
             ? params.protocolVersion
             : MCP_LEGACY_DEFAULT_VERSION;
+        const negotiated = SUPPORTED_MCP_VERSIONS.has(requested)
+          ? requested
+          : MCP_LEGACY_DEFAULT_VERSION;
         return rpcOk(
           id,
           {
-            protocolVersion: requested,
+            protocolVersion: negotiated,
             capabilities: { tools: {} },
             serverInfo: SERVER_INFO,
           },
@@ -460,7 +464,11 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           }
         }
 
-        const tool = session.getTools().find((t) => t.name === toolName);
+        let tool = session.getTools().find((t) => t.name === toolName);
+        if (!tool && session.refreshTools) {
+          await session.refreshTools().catch(() => {});
+          tool = session.getTools().find((t) => t.name === toolName);
+        }
         if (!tool) {
           return rpcOk(id, { ...textResult(`Error: unknown tool '${toolName}'`, true) }, isModern);
         }

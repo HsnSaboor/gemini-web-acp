@@ -266,4 +266,68 @@ describe("Pi-Bolt parity: codemode, user MCP, context & virtualized DOM", () => 
     }
   });
 
+  test("codemode aborts script-scoped AbortController on timeout, unwraps audio blocks, and notes omitted images (>4)", async () => {
+    let observedAborted = false;
+    const baseTools: McpToolEntry[] = [
+      {
+        name: "slow_tool",
+        description: "Waits until aborted",
+        inputSchema: { type: "object", properties: {} },
+        target: "pi_sdk",
+        destructive: false,
+        execute: (_args, ctx) =>
+          new Promise((resolve) => {
+            ctx.signal?.addEventListener(
+              "abort",
+              () => {
+                observedAborted = true;
+                resolve({ content: [{ type: "text", text: "aborted" }], isError: true });
+              },
+              { once: true },
+            );
+          }),
+      },
+      {
+        name: "audio_tool",
+        description: "Returns an audio block",
+        inputSchema: { type: "object", properties: {} },
+        target: "pi_sdk",
+        destructive: false,
+        execute: async () => ({
+          content: [{ type: "audio", data: "AAAA", mimeType: "audio/mp3" }],
+        }),
+      },
+    ];
+    const userMcp = new UserMcpManager(process.cwd(), []);
+    const codemode = createCodemodeTool({
+      getBaseTools: () => baseTools,
+      userMcp,
+      sessionStore: new Map(),
+    });
+
+    const timedOut = await codemode.execute(
+      { code: "return await tools.slow_tool({});", timeout_ms: 500 },
+      { cwd: process.cwd(), sessionId: "s-abort", delegationDepth: 0 },
+    );
+    expect(timedOut.isError).toBe(true);
+    expect(timedOut.content[0]?.text).toContain("timed out");
+    expect(observedAborted).toBe(true);
+
+    const mediaRes = await codemode.execute(
+      {
+        code: `
+          const a = await tools.audio_tool({});
+          for (let i = 0; i < 6; i++) image("aW1n", "image/png");
+          return a;
+        `,
+      },
+      { cwd: process.cwd(), sessionId: "s-media", delegationDepth: 0 },
+    );
+    expect(mediaRes.isError).toBe(false);
+    expect(mediaRes.content[0]?.text).toContain("[audio:audio/mp3]");
+    expect(mediaRes.content[0]?.text).toContain("2 additional image(s) omitted");
+    expect(mediaRes.content.filter((b) => b.type === "image").length).toBe(4);
+    userMcp.dispose();
+  });
+
 });

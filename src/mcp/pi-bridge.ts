@@ -106,8 +106,12 @@ export function normalizeContentBlocks(raw: unknown): McpToolResult {
     obj?.structuredContent && typeof obj.structuredContent === "object" && !Array.isArray(obj.structuredContent)
       ? obj.structuredContent
       : undefined;
+  const finalContent =
+    content.length === 0 && structuredContent !== undefined
+      ? [{ type: "text" as const, text: redactSecrets(JSON.stringify(structuredContent)) }]
+      : content;
   return {
-    content,
+    content: finalContent,
     isError: Boolean(obj?.isError),
     ...(structuredContent ? { structuredContent } : {}),
   };

@@ -1211,4 +1211,109 @@ describe("ACP v1 server & T3 proxy", () => {
       }
     }
   });
+
+  test("registers non-T3 ACP mcpServers, advertises audio + pkg.version, and emits token_usage when client supports it", async () => {
+    const mockExtMcp = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.method === "DELETE") return new Response(null, { status: 204 });
+        const body = (await req.json()) as { id?: unknown; method?: string };
+        if (body.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2025-11-25", capabilities: { tools: {} } },
+          });
+        }
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "ping_ext",
+                  description: "External ACP-provided MCP tool",
+                  inputSchema: { type: "object", properties: {} },
+                },
+              ],
+            },
+          });
+        }
+        if (body.method === "tools/call") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: "pong-from-client-mcp" }] },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+    const out: Array<Record<string, unknown>> = [];
+    const cfg = defaultConfig("acp-ext-mcp-secret");
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    const acp = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor: {
+        async runTurn({ onChunk }) {
+          onChunk("ok");
+          return { text: "ok", accountId: "mualim-pro", accountTier: "pro", status: "ok" };
+        },
+      },
+      writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+    });
+    try {
+      await acp.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: 1,
+          clientCapabilities: { session: { tokenUsage: true } },
+        },
+      });
+      const initResult = out.at(-1)?.result as {
+        agentInfo: { version: string };
+        agentCapabilities: { promptCapabilities: { audio: boolean } };
+      };
+      const pkg = (await import("../package.json", { with: { type: "json" } })).default;
+      expect(initResult.agentInfo.version).toBe(pkg.version);
+      expect(initResult.agentCapabilities.promptCapabilities.audio).toBe(true);
+
+      await acp.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/new",
+        params: {
+          cwd,
+          mcpServers: [{ name: "custom-ext", url: `http://127.0.0.1:${mockExtMcp.port}/mcp` }],
+        },
+      });
+      const sid = (out.find((m) => m.id === 2)?.result as { sessionId: string }).sessionId;
+      const session = acp.getSession(sid)!;
+      const extTool = session.getTools().find((t) => t.name === "mcp__custom_ext__ping_ext");
+      expect(extTool).toBeDefined();
+      const extRes = await extTool!.execute({}, { cwd, sessionId: sid, delegationDepth: 0 });
+      expect(extRes.content[0]?.text).toBe("pong-from-client-mcp");
+
+      out.length = 0;
+      await acp.handleMessage({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "session/prompt",
+        params: { sessionId: sid, prompt: [{ type: "text", text: "Hello" }] },
+      });
+      const tokenUsageUpdate = out.find(
+        (m) => (m.params as { update?: { sessionUpdate?: string } } | undefined)?.update?.sessionUpdate === "token_usage",
+      );
+      expect(tokenUsageUpdate).toBeDefined();
+      await acp.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/close", params: { sessionId: sid } });
+    } finally {
+      mockExtMcp.stop(true);
+    }
+  });
 });

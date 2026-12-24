@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
+import pkg from "../../package.json" with { type: "json" };
 import {
   loadAccounts,
   MODEL_SPEC_BY_ID,
@@ -324,10 +325,10 @@ export class AcpServer {
           id,
           result: {
             protocolVersion: negotiatedVersion,
-            agentInfo: { name: "gemini-web-acp", title: "Gemini Web ACP", version: "2.0.0" },
+            agentInfo: { name: "gemini-web-acp", title: "Gemini Web ACP", version: pkg.version },
             agentCapabilities: {
               loadSession: true,
-              promptCapabilities: { embeddedContext: true, image: true, audio: false },
+              promptCapabilities: { embeddedContext: true, image: true, audio: true },
               mcpCapabilities: { http: true, sse: false, acp: false },
               sessionCapabilities: { title: {}, close: {}, resume: {}, list: {}, delete: {}, fork: {} },
             },
@@ -1286,6 +1287,16 @@ export class AcpServer {
         session.cumulativeContextTokens + totalInputTokens + totalOutputTokens,
       );
       this.emitUsageUpdate(session);
+      const sessionCaps = this.clientCapabilities?.session as Record<string, unknown> | undefined;
+      if (sessionCaps?.tokenUsage) {
+        this.emitSessionUpdate(session.sessionId, {
+          sessionUpdate: "token_usage",
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+          totalTokens: totalInputTokens + totalOutputTokens,
+          ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
+        });
+      }
 
       if (failedWithoutStream) {
         const rawErrMsg = result.errorMessage || result.text.trim() || `Turn failed (${result.status})`;
