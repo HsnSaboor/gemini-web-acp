@@ -378,6 +378,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
               name: t.name,
               description: t.description,
               inputSchema: injectSessionParam(t.inputSchema),
+              ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
               annotations: GOOGLE_SAFE_ANNOTATIONS,
             })),
           },
@@ -565,6 +566,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
 
         const wireResult: Record<string, unknown> = {
           content: wireContent,
+          ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
           ...(result.isError ? { isError: true } : {}),
         };
         return rpcOk(id, wireResult, isModern);

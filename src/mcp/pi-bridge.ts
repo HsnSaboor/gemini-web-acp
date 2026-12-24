@@ -16,12 +16,16 @@ export interface McpContentBlock {
   mimeType?: string;
   uri?: string;
   name?: string;
+  title?: string;
+  description?: string;
+  annotations?: Record<string, unknown>;
   resource?: Record<string, unknown>;
 }
 
 export interface McpToolResult {
   content: McpContentBlock[];
   isError?: boolean;
+  structuredContent?: Record<string, unknown>;
   /** Internal exit code for ACP `command_execution` projection (never sent over MCP wire). */
   exitCode?: number | null;
 }
@@ -38,6 +42,7 @@ export interface McpToolEntry {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
   target: McpToolTarget;
   destructive: boolean;
   execute(args: Record<string, unknown>, ctx: ToolExecContext): Promise<McpToolResult>;
@@ -53,18 +58,29 @@ export function textResult(text: string, isError = false): McpToolResult {
 
 /** Shared normalizer preserving multimodal blocks (image/audio/resource) while redacting text. */
 export function normalizeContentBlocks(raw: unknown): McpToolResult {
-  const obj = raw as { content?: Array<Record<string, unknown>>; isError?: boolean };
+  const obj = raw as {
+    content?: Array<Record<string, unknown>>;
+    isError?: boolean;
+    structuredContent?: Record<string, unknown>;
+  };
+  const optMeta = (block: Record<string, unknown>) => ({
+    ...(typeof block.title === "string" ? { title: block.title } : {}),
+    ...(typeof block.description === "string" ? { description: block.description } : {}),
+    ...(block.annotations && typeof block.annotations === "object"
+      ? { annotations: block.annotations as Record<string, unknown> }
+      : {}),
+  });
   const content: McpContentBlock[] = Array.isArray(obj?.content)
     ? obj.content.map((block): McpContentBlock => {
         const type = String(block.type ?? "text");
         if (type === "text") {
-          return { type: "text", text: redactSecrets(String(block.text ?? "")) };
+          return { type: "text", text: redactSecrets(String(block.text ?? "")), ...optMeta(block) };
         }
         if (type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
-          return { type: "image", data: block.data, mimeType: block.mimeType };
+          return { type: "image", data: block.data, mimeType: block.mimeType, ...optMeta(block) };
         }
         if (type === "audio" && typeof block.data === "string" && typeof block.mimeType === "string") {
-          return { type: "audio", data: block.data, mimeType: block.mimeType };
+          return { type: "audio", data: block.data, mimeType: block.mimeType, ...optMeta(block) };
         }
         if (type === "resource_link" && typeof block.uri === "string") {
           return {
@@ -72,6 +88,7 @@ export function normalizeContentBlocks(raw: unknown): McpToolResult {
             uri: block.uri,
             ...(typeof block.name === "string" ? { name: block.name } : {}),
             ...(typeof block.mimeType === "string" ? { mimeType: block.mimeType } : {}),
+            ...optMeta(block),
           };
         }
         if (type === "resource" && block.resource && typeof block.resource === "object") {
@@ -79,12 +96,21 @@ export function normalizeContentBlocks(raw: unknown): McpToolResult {
           return {
             type: "resource",
             resource: typeof r.text === "string" ? { ...r, text: redactSecrets(r.text) } : r,
+            ...optMeta(block),
           };
         }
         return { type: "text", text: redactSecrets(JSON.stringify(block)) };
       })
     : [{ type: "text", text: redactSecrets(JSON.stringify(raw)) }];
-  return { content, isError: Boolean(obj?.isError) };
+  const structuredContent =
+    obj?.structuredContent && typeof obj.structuredContent === "object" && !Array.isArray(obj.structuredContent)
+      ? obj.structuredContent
+      : undefined;
+  return {
+    content,
+    isError: Boolean(obj?.isError),
+    ...(structuredContent ? { structuredContent } : {}),
+  };
 }
 
 function extractText(result: McpToolResult): string {
@@ -100,11 +126,14 @@ function appendBounded(current: string, chunk: string): string {
   return next.slice(next.length - MAX_JOB_BUFFER_BYTES);
 }
 
+const HAS_SETSID = process.platform !== "win32" && Boolean(Bun.which("setsid"));
+
 interface BashJob {
   id: string;
   command: string;
   cwd: string;
   proc: ReturnType<typeof Bun.spawn>;
+  ownProcessGroup: boolean;
   output: string;
   done: boolean;
   exitCode: number | null;
@@ -119,7 +148,8 @@ export class JobRegistry {
   spawn(command: string, cwd: string, env?: Record<string, string>): BashJob {
     this.gc();
     const id = `job-${randomBytes(4).toString("hex")}`;
-    const proc = Bun.spawn(["bash", "-lc", command], {
+    const argv = HAS_SETSID ? ["setsid", "bash", "-lc", command] : ["bash", "-lc", command];
+    const proc = Bun.spawn(argv, {
       cwd,
       stdout: "pipe",
       stderr: "pipe",
@@ -131,6 +161,7 @@ export class JobRegistry {
       command,
       cwd,
       proc,
+      ownProcessGroup: HAS_SETSID,
       output: "",
       done: false,
       exitCode: null,
@@ -201,6 +232,14 @@ export class JobRegistry {
     const job = this.jobs.get(id);
     if (!job || job.done) return false;
     try {
+      if (job.ownProcessGroup && typeof job.proc.pid === "number" && job.proc.pid > 0) {
+        try {
+          process.kill(-job.proc.pid, "SIGKILL");
+          return true;
+        } catch {
+          // Fall back to direct process kill if process group already exited.
+        }
+      }
       job.proc.kill("SIGKILL");
       return true;
     } catch {
@@ -428,14 +467,16 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
               const normalized = normalizeContentBlocks(res);
               const media = normalized.content.filter((b) => b.type !== "text");
               const text = extractText(normalized);
-              return { p, text, media };
+              return { p, text, media, failed: Boolean(normalized.isError) };
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
-              return { p, text: `ERROR: ${redactSecrets(msg)}`, media: [] as McpContentBlock[] };
+              return { p, text: `ERROR: ${redactSecrets(msg)}`, media: [] as McpContentBlock[], failed: true };
             }
           }),
         );
+        let failedCount = 0;
         for (const r of results) {
+          if (r.failed) failedCount += 1;
           textSections.push(`=== ${r.p} ===\n${r.text}`);
           if (r.media.length > 0) {
             mediaBlocks.push({ type: "text", text: `[Attached media from ${r.p}]` });
@@ -444,7 +485,7 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
         }
         return {
           content: [{ type: "text", text: textSections.join("\n\n") }, ...mediaBlocks],
-          isError: false,
+          isError: failedCount === results.length,
         };
       },
     });

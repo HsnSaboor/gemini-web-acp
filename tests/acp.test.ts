@@ -1176,4 +1176,39 @@ describe("ACP v1 server & T3 proxy", () => {
     await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/close", params: { sessionId: cbSid } });
     await acp.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/close", params: { sessionId: supSid } });
   });
+
+  test("extractPromptPayload stages audio ContentBlock and .mp3/.wav file attachments for upload", async () => {
+    const mp3Path = join(cwd, "voice-note.mp3");
+    writeFileSync(mp3Path, Buffer.from("ID3-fake-mp3-data"));
+    const extracted = extractPromptPayload([
+      {
+        type: "text",
+        text: `Transcribe this clip\n[Attached audio "voice-note.mp3" is saved at: ${mp3Path}]`,
+      },
+      {
+        type: "audio",
+        mimeType: "audio/wav",
+        data: Buffer.from("RIFF-fake-wav").toString("base64"),
+      },
+    ]);
+    try {
+      expect(extracted.docPaths).toContain(mp3Path);
+      expect(extracted.docPaths.length).toBe(2);
+      expect(extracted.tempFiles.length).toBe(1);
+      expect(extracted.tempFiles[0]!.endsWith(".wav")).toBe(true);
+      const { mimeForFile, attachmentTypeFor } = await import("../src/gemini-http/upload.ts");
+      expect(mimeForFile(mp3Path)).toBe("audio/mpeg");
+      expect(attachmentTypeFor("audio/mpeg", mp3Path)).toBe(4);
+      expect(mimeForFile(extracted.tempFiles[0]!)).toBe("audio/wav");
+      expect(attachmentTypeFor("audio/wav", extracted.tempFiles[0]!)).toBe(4);
+    } finally {
+      for (const f of extracted.tempFiles) {
+        try {
+          rmSync(f, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
 });

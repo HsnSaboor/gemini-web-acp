@@ -15,6 +15,7 @@ const MAX_DEVMODE_WAIT_MS = 35_000;
 export interface T3EndpointConfig {
   url: string;
   authorization?: string;
+  headers?: Record<string, string>;
   maxDelegationDepth?: number;
 }
 
@@ -22,6 +23,7 @@ interface ListedRemoteTool {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
 }
 
 /** HTTP MCP proxy forwarding selected orchestration tools to T3_ACP_MCP_ENDPOINT. */
@@ -36,7 +38,7 @@ export class T3McpProxy {
     this.url = config.url;
     this.authorization = config.authorization;
     this.maxDelegationDepth = config.maxDelegationDepth ?? 2;
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...(config.headers ?? {}) };
     if (this.authorization) {
       headers.authorization = this.authorization.startsWith("Bearer ")
         ? this.authorization
@@ -47,6 +49,10 @@ export class T3McpProxy {
       headers,
       logTag: "t3-proxy",
     });
+  }
+
+  dispose(): void {
+    this.client.dispose();
   }
 
   async initialize(signal?: AbortSignal): Promise<void> {
@@ -63,6 +69,7 @@ export class T3McpProxy {
         name: t.name,
         description: t.description ?? `T3 Code orchestration tool: ${t.name}`,
         inputSchema: t.inputSchema ?? { type: "object", properties: {} },
+        ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
         target: "t3_mcp",
         destructive: RECURSION_GUARDED_TOOLS.has(t.name),
         execute: (args, ctx) => this.callTool(t.name, args, ctx.delegationDepth, ctx.signal),
@@ -93,13 +100,18 @@ export class T3McpProxy {
       callArgs.timeoutMs = Math.max(1000, Math.min(requested, MAX_DEVMODE_WAIT_MS));
     }
     try {
-      const res = await this.client.rpc<{ content?: Array<Record<string, unknown>>; isError?: boolean }>(
+      const res = await this.client.rpc<{
+        content?: Array<Record<string, unknown>>;
+        isError?: boolean;
+        structuredContent?: Record<string, unknown>;
+      }>(
         "tools/call",
         { name, arguments: callArgs },
         45_000,
         signal,
       );
-      let content = normalizeContentBlocks(res).content;
+      const normalized = normalizeContentBlocks(res);
+      let content = normalized.content;
 
       // Compact orchestrator_capabilities to save Gemini quota:
       // - Always prune disabled providers with no runnable models (`!canRunChildTask && models.length === 0`)
@@ -154,7 +166,11 @@ export class T3McpProxy {
           // Leave raw text untouched if JSON shape changes.
         }
       }
-      return { content, isError: Boolean(res.isError) };
+      return {
+        content,
+        isError: Boolean(res.isError),
+        ...(normalized.structuredContent ? { structuredContent: normalized.structuredContent } : {}),
+      };
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       const clean = raw.replace(/^Error:\s*/i, "");
@@ -191,16 +207,22 @@ export function resolveT3Endpoint(
   const httpEntry = mcpServers?.find((s) => s.name === "t3-code" && typeof s.url === "string" && s.url);
   if (httpEntry?.url) {
     let authorization: string | undefined;
+    const extraHeaders: Record<string, string> = {};
     if (Array.isArray(httpEntry.headers)) {
-      authorization = httpEntry.headers.find((h) => h.name.toLowerCase() === "authorization")?.value;
+      for (const h of httpEntry.headers) {
+        if (h.name.toLowerCase() === "authorization") authorization = h.value;
+        else extraHeaders[h.name] = h.value;
+      }
     } else if (httpEntry.headers && typeof httpEntry.headers === "object") {
       for (const [k, v] of Object.entries(httpEntry.headers)) {
         if (k.toLowerCase() === "authorization") authorization = v;
+        else extraHeaders[k] = v;
       }
     }
     return {
       url: httpEntry.url,
       authorization: authorization ?? process.env.T3_ACP_MCP_AUTHORIZATION,
+      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
       maxDelegationDepth,
     };
   }

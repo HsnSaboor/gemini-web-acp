@@ -34,6 +34,7 @@ export interface CodemodeDeps {
   getBaseTools: () => McpToolEntry[];
   userMcp: UserMcpManager;
   sessionStore: Map<string, unknown>;
+  allowlist?: string[];
 }
 
 function formatAny(val: unknown): string {
@@ -441,7 +442,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
             fileExists = false;
           }
           if (fileExists) {
-            assertPathAllowed(maybePath, ctx.cwd);
+            assertPathAllowed(maybePath, ctx.cwd, deps.allowlist);
             b64 = readFileSync(maybePath).toString("base64");
             mime = mimeType ?? EXT_MIME[extname(maybePath).toLowerCase()] ?? "image/png";
           }

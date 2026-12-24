@@ -593,29 +593,33 @@ export class UserMcpManager {
   async loadDirectTools(): Promise<McpToolEntry[]> {
     const directServers = this.configs.filter((c) => c.exposure === "direct");
     if (directServers.length === 0) return [];
-    const entries: McpToolEntry[] = [];
-    for (const cfg of directServers) {
-      try {
-        const specs = await this.listTools(cfg.name, { timeoutMs: 8_000 });
-        for (const spec of specs) {
-          const override = cfg.toolExposure?.[spec.name];
-          if (override && override !== "direct") continue;
-          const exposedName = `mcp__${normalizeNamespaceName(cfg.name)}__${spec.name}`;
-          entries.push({
-            name: exposedName,
-            description: `[${cfg.name}] ${spec.description}`,
-            inputSchema: spec.inputSchema,
-            target: "user_mcp",
-            destructive: false,
-            execute: async (args: Record<string, unknown>, _ctx: ToolExecContext) =>
-              this.callTool(cfg.name, spec.name, args),
-          });
+    const perServer = await Promise.all(
+      directServers.map(async (cfg): Promise<McpToolEntry[]> => {
+        try {
+          const specs = await this.listTools(cfg.name, { timeoutMs: 8_000 });
+          const out: McpToolEntry[] = [];
+          for (const spec of specs) {
+            const override = cfg.toolExposure?.[spec.name];
+            if (override && override !== "direct") continue;
+            const exposedName = `mcp__${normalizeNamespaceName(cfg.name)}__${spec.name}`;
+            out.push({
+              name: exposedName,
+              description: `[${cfg.name}] ${spec.description}`,
+              inputSchema: spec.inputSchema,
+              target: "user_mcp",
+              destructive: false,
+              execute: async (args: Record<string, unknown>, ctx: ToolExecContext) =>
+                this.callTool(cfg.name, spec.name, args, { signal: ctx.signal }),
+            });
+          }
+          return out;
+        } catch (err) {
+          logStderr("user-mcp", `Skipping unreachable direct MCP server '${cfg.name}': ${String(err)}`);
+          return [];
         }
-      } catch (err) {
-        logStderr("user-mcp", `Skipping unreachable direct MCP server '${cfg.name}': ${String(err)}`);
-      }
-    }
-    return entries;
+      }),
+    );
+    return perServer.flat();
   }
 
   dispose(): void {

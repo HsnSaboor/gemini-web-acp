@@ -218,9 +218,18 @@ export class StreamableHttpMcpClient {
   }
 
   dispose(): void {
+    const activeSid = this.sessionId;
+    const deleteHeaders = activeSid ? this.buildHeaders() : null;
     this.generation += 1;
     this.initialized = false;
     this.initPromise = null;
     this.sessionId = null;
+    if (activeSid && deleteHeaders) {
+      void fetch(this.url, {
+        method: "DELETE",
+        headers: deleteHeaders,
+        signal: AbortSignal.timeout(2_000),
+      }).catch(() => {});
+    }
   }
 }

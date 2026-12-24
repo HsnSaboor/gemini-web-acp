@@ -909,6 +909,7 @@ export class SessionContext implements McpSessionLike {
     this.conversationSlots.clear();
     this.codemodeStore.clear();
     this.permissionDecisions.clear();
+    this.t3Proxy?.dispose();
     this.userMcp.dispose();
     this.piBridge.dispose();
   }

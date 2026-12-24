@@ -213,4 +213,110 @@ describe("pi-bridge & guard", () => {
       mockT3.stop(true);
     }
   });
+
+  test("JobRegistry.kill terminates process-group grandchildren, read_files sets isError when all fail, and T3McpProxy sends DELETE + preserves structuredContent", async () => {
+    const bridge = createPiBridge(cwd, { softTimeoutSec: 1 });
+    try {
+      // 1. Process-group kill cleans up grandchildren spawned inside bash
+      const job = bridge.jobs.spawn("sleep 30 & echo child=$!; wait", cwd);
+      let match: RegExpExecArray | null = null;
+      for (let i = 0; i < 80; i += 1) {
+        match = /child=(\d+)/.exec(job.output);
+        if (match) break;
+        await Bun.sleep(25);
+      }
+      expect(match?.[1]).toBeTruthy();
+      const childPid = Number(match![1]);
+      expect(bridge.jobs.kill(job.id)).toBe(true);
+      await job.donePromise;
+      await Bun.sleep(60);
+      let childAlive = true;
+      try {
+        process.kill(childPid, 0);
+      } catch {
+        childAlive = false;
+      }
+      expect(childAlive).toBe(false);
+
+      // 2. read_files returns isError: true when every requested file fails
+      const readFilesTool = bridge.tools.find((t) => t.name === "read_files")!;
+      const allFail = await readFilesTool.execute(
+        { paths: ["does-not-exist-1.txt", "does-not-exist-2.txt"] },
+        { cwd, sessionId: "s-rf", delegationDepth: 0 },
+      );
+      expect(allFail.isError).toBe(true);
+      expect(allFail.content[0]?.text).toContain("ERROR:");
+    } finally {
+      bridge.dispose();
+    }
+
+    // 3. T3McpProxy preserves structuredContent, custom headers, outputSchema, and sends DELETE on dispose()
+    let sawDelete = false;
+    let sawCustomHeader = "";
+    const mockServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        sawCustomHeader = req.headers.get("x-t3-custom") || sawCustomHeader;
+        if (req.method === "DELETE") {
+          sawDelete = req.headers.get("mcp-session-id") === "t3-sess-del-1";
+          return new Response(null, { status: 204 });
+        }
+        const body = (await req.json()) as { id?: number; method?: string };
+        if (body.method === "initialize") {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: {} } }),
+            { headers: { "content-type": "application/json", "mcp-session-id": "t3-sess-del-1" } },
+          );
+        }
+        if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "structured_tool",
+                  description: "Returns structured content",
+                  inputSchema: { type: "object", properties: {} },
+                  outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+                },
+              ],
+            },
+          });
+        }
+        if (body.method === "tools/call") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [{ type: "text", text: "done", title: "Result", annotations: { audience: ["assistant"] } }],
+              structuredContent: { ok: true, count: 42 },
+            },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const proxy = new T3McpProxy({
+        url: `http://127.0.0.1:${mockServer.port}/mcp`,
+        headers: { "x-t3-custom": "hello-t3" },
+      });
+      const listed = await proxy.listTools();
+      expect(listed[0]?.outputSchema).toEqual({ type: "object", properties: { ok: { type: "boolean" } } });
+      const res = await proxy.callTool("structured_tool", {}, 0);
+      expect(res.isError).toBe(false);
+      expect(res.structuredContent).toEqual({ ok: true, count: 42 });
+      expect(res.content[0]?.title).toBe("Result");
+      expect(res.content[0]?.annotations).toEqual({ audience: ["assistant"] });
+      expect(sawCustomHeader).toBe("hello-t3");
+      proxy.dispose();
+      await Bun.sleep(50);
+      expect(sawDelete).toBe(true);
+    } finally {
+      mockServer.stop(true);
+    }
+  });
 });

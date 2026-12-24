@@ -44,6 +44,9 @@ describe("Pi-Bolt parity: codemode, user-mcp, skills, AGENTS.md context & stuck-
       hostname: "127.0.0.1",
       port: 0,
       async fetch(req) {
+        if (req.method === "DELETE") {
+          return new Response(null, { status: 204 });
+        }
         const body = (await req.json()) as { id?: number; method: string; params?: Record<string, unknown> };
         if (body.method === "initialize") {
           return Response.json(

@@ -91,6 +91,7 @@ const MIME_EXT: Record<string, string> = {
 };
 
 const IMAGE_VIDEO_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".svg", ".mp4", ".webm", ".mov"]);
+const AUDIO_EXTS = new Set([".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus"]);
 const DOC_EXTS = new Set([
   ".txt", ".md", ".markdown", ".pdf", ".doc", ".docx", ".rtf", ".odt", ".pptx",
   ".csv", ".tsv", ".xls", ".xlsx", ".json", ".yaml", ".yml", ".xml", ".html", ".htm",
@@ -163,13 +164,13 @@ export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
     }
     seen.add(trimmed);
     const ext = extname(trimmed).toLowerCase();
-    if (!IMAGE_VIDEO_EXTS.has(ext) && !DOC_EXTS.has(ext)) return;
+    if (!IMAGE_VIDEO_EXTS.has(ext) && !AUDIO_EXTS.has(ext) && !DOC_EXTS.has(ext)) return;
     const hash = hashPath(trimmed);
     if (hash && seenHashes.has(hash)) return;
     if (hash) seenHashes.add(hash);
     if (IMAGE_VIDEO_EXTS.has(ext)) imagePaths.push(trimmed);
     else docPaths.push(trimmed);
-    // Other binary formats (e.g. .apk, .mp3) remain accessible via local path + pi bash tool.
+    // Other binary formats (e.g. .apk) remain accessible via local path + pi bash tool.
   };
 
   const materializeBase64 = (data: string, mimeType: string, prefix: string): string | null => {
@@ -204,6 +205,7 @@ export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
     } else if (b.type === "audio" && typeof b.data === "string" && b.data.length > 0) {
       const file = materializeBase64(b.data, b.mimeType, "aud");
       if (file) {
+        docPaths.push(file);
         parts.push(`[Attached audio saved at: ${file}]`);
       }
     } else if (b.type === "resource_link" && b.uri) {
