@@ -32,6 +32,7 @@ import {
   CHAT_MODE_PREAMBLE,
   GeminiHttpDriver,
   isGeminiCannedErrorResponse,
+  isServedModelDowngrade,
   offloadOversizedPrompt,
   parseProcessSessionPayload,
   shouldFailoverFromPinnedAccount,
@@ -312,7 +313,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(res.text).toBe("Rotated reply OK");
       expect(chunks.join("")).toBe("Rotated reply OK");
       expect(notices.some((n) => n.includes("rotating to alsaboor1-pro"))).toBe(true);
-      expect(res.conversationUrl).toBe("https://gemini.google.com/u/2/app/rot999");
+      expect(res.conversationUrl).toBe("https://gemini.google.com/u/3/app/rot999");
 
       const prompt = buildDevmodePrompt({
         mention: "@GeminiACP",
@@ -2142,7 +2143,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         if (url.includes("/app")) return new Response(wizHtml, { status: 200 });
         if (url.includes("batchexecute")) return new Response(`)]}'\n\n[["wrb.fr","SFvMZb","[[]]"]]`, { status: 200 });
         if (url.includes("CVER=22")) {
-          const isAcc2 = decodeURIComponent(url).includes("X-Goog-AuthUser:2");
+          const isAcc2 = decodeURIComponent(url).includes("X-Goog-AuthUser:3");
           return new Response(`[["c","${isAcc2 ? "sid-a2" : "sid-a1"}"]]`, {
             status: 200,
             headers: { "x-http-session-id": isAcc2 ? "gsid-a2" : "gsid-a1" },
@@ -4671,5 +4672,30 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+
+describe("model downgrade detection", () => {
+  test("accepts a different hash when the served model badge still matches", () => {
+    expect(
+      isServedModelDowngrade({
+        requestedHash: "e6fa609c3fa255c0",
+        requestedBadge: "Neon",
+        servedHash: "cf41b0e0dd7d53e5",
+        servedName: "Neon",
+      }),
+    ).toBe(false);
+  });
+
+  test("rejects a true downgrade to another model badge", () => {
+    expect(
+      isServedModelDowngrade({
+        requestedHash: "e6fa609c3fa255c0",
+        requestedBadge: "Neon",
+        servedHash: "56fdd199312815e2",
+        servedName: "Helium",
+      }),
+    ).toBe(true);
   });
 });

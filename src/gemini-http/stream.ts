@@ -109,6 +109,23 @@ export const TASK_MODE_GUARDRAIL = [
 
 const NEON_MODEL_ID = "e6fa609c3fa255c0";
 const HELIUM_MODEL_ID = "56fdd199312815e2";
+
+// Google can front different backend hashes for the same marketed model (e.g. Neon).
+// Only treat a response as a downgrade when the served model name does not match the
+// requested badge; otherwise a valid Neon response would be rejected on a hash rollout.
+export function isServedModelDowngrade(params: {
+  requestedHash: string;
+  requestedBadge: string;
+  servedHash: string | null;
+  servedName: string | null;
+}): boolean {
+  if (!params.servedHash || params.servedHash === params.requestedHash) return false;
+  const served = (params.servedName ?? "").trim().toLowerCase();
+  if (!served) return true;
+  const badge = params.requestedBadge.trim().toLowerCase();
+  if (badge && served.includes(badge)) return false;
+  return true;
+}
 const MAX_VISUAL_RELAYS = 2;
 const MAX_AUTO_CONFIRMS = 4;
 const NULL_APP_CACHE_TTL_MS = 30_000;
@@ -1031,7 +1048,14 @@ export class GeminiHttpDriver implements PromptExecutor {
         if (frame.confirmCardError) parseError = frame.confirmCardError;
 
         // Abort immediately on model mismatch before persisting slot or streaming downgraded text.
-        if (roundModelHash && roundModelHash !== modelHash) {
+        if (
+          isServedModelDowngrade({
+            requestedHash: modelHash,
+            requestedBadge: session.model.observedBadge,
+            servedHash: roundModelHash,
+            servedName: roundModelName,
+          })
+        ) {
           abortStreamEarly = true;
           return false;
         }
@@ -1491,7 +1515,14 @@ export class GeminiHttpDriver implements PromptExecutor {
         };
       }
 
-      if (roundModelHash && roundModelHash !== modelHash) {
+      if (
+        isServedModelDowngrade({
+          requestedHash: modelHash,
+          requestedBadge: session.model.observedBadge,
+          servedHash: roundModelHash,
+          servedName: roundModelName,
+        })
+      ) {
         this.pool.markDowngraded(account.id);
         const msg = `Model mismatch: requested ${session.model.observedBadge} (${modelHash}), served ${roundModelName ?? "unknown"} (${roundModelHash}).`;
         return {

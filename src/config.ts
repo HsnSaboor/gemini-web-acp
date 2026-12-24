@@ -239,9 +239,9 @@ export function defaultConfig(secret = randomBytes(24).toString("hex")): AppConf
 export function defaultAccounts(): AccountsFile {
   return {
     accounts: [
-      { id: "mualim-pro", profile: "pro", user_index: 1, tier: "pro", models: ["gemini-neon", "gemini-helium"], priority: 1 },
-      { id: "alsaboor1-pro", profile: "pro", user_index: 2, tier: "pro", models: ["gemini-neon", "gemini-helium"], priority: 2 },
-      { id: "mughalistian-pro", profile: "pro", user_index: 3, tier: "pro", models: ["gemini-neon", "gemini-helium"], priority: 3 },
+      { id: "mualim-pro", profile: "pro", user_index: 2, tier: "pro", models: ["gemini-neon", "gemini-helium"], priority: 1 },
+      { id: "alsaboor1-pro", profile: "pro", user_index: 3, tier: "pro", models: ["gemini-neon", "gemini-helium"], priority: 2 },
+      { id: "mughalistian-pro", profile: "pro", user_index: 1, tier: "pro", models: ["gemini-neon", "gemini-helium"], priority: 3 },
       { id: "saboor-free", profile: "free", user_index: 0, tier: "free", models: ["gemini-helium"], priority: 10 },
     ],
   };
