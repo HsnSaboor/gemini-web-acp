@@ -404,9 +404,16 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         if (!isValidPort(payload.port) || !Array.isArray(payload.sessionIds)) {
           return Response.json({ ok: false, error: "Invalid port or sessionIds" }, { status: 400 });
         }
+        const activeSids = new Set<string>();
         for (const sid of payload.sessionIds) {
           if (typeof sid === "string" && sid) {
+            activeSids.add(sid);
             peers.set(sid, payload.port);
+          }
+        }
+        for (const [sid, port] of peers.entries()) {
+          if (port === payload.port && !activeSids.has(sid)) {
+            peers.delete(sid);
           }
         }
         return Response.json({ ok: true, hubId });
@@ -897,22 +904,26 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     }
   };
 
+  let hasSyncedPeerSessions = false;
+
   const reregisterAll = async (targetHubId?: string | null) => {
     for (const sid of ownSessions) {
       const res = await peerCall("/_peer/register", { sessionId: sid, port: getPort() });
       const ackHubId = res.hubId ?? targetHubId;
       if (res.ok && ackHubId) {
         registeredWithHubId.set(sid, ackHubId);
+        hasSyncedPeerSessions = true;
       }
     }
   };
 
   const syncAll = async (targetHubId?: string | null) => {
-    if (ownSessions.size === 0) return;
+    if (ownSessions.size === 0 && !hasSyncedPeerSessions) return;
     const sessionIds = [...ownSessions];
     const res = await peerCall("/_peer/sync", { port: getPort(), sessionIds });
     if (res.ok) {
       lastPeerSyncAt = Date.now();
+      hasSyncedPeerSessions = sessionIds.length > 0;
       const ackHubId = res.hubId ?? targetHubId;
       if (ackHubId) {
         for (const sid of sessionIds) {
@@ -943,7 +954,10 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             lastPrimaryHubId = currentHubId;
             await reregisterAll(currentHubId);
             lastPeerSyncAt = Date.now();
-          } else if (ownSessions.size > 0 && Date.now() - lastPeerSyncAt >= PEER_SYNC_INTERVAL_MS) {
+          } else if (
+            (ownSessions.size > 0 || hasSyncedPeerSessions) &&
+            Date.now() - lastPeerSyncAt >= PEER_SYNC_INTERVAL_MS
+          ) {
             await syncAll(currentHubId);
           }
           return;
@@ -1049,6 +1063,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       if (res.ok && ackHubId) {
         lastPrimaryHubId = ackHubId;
         registeredWithHubId.set(sessionId, ackHubId);
+        hasSyncedPeerSessions = true;
         lastPeerSyncAt = Date.now();
       }
       if (!res.ok && !isPrimary && !stopped) void checkAndElect();

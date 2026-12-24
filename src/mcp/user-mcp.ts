@@ -4,7 +4,14 @@ import { join } from "node:path";
 import { expandHome, logStderr } from "../config.ts";
 import { redactSecrets } from "./guard.ts";
 import { StreamableHttpMcpClient, raceWithSignal } from "./http-client.ts";
-import { normalizeContentBlocks, textResult, type McpToolEntry, type McpToolResult, type ToolExecContext } from "./pi-bridge.ts";
+import {
+  normalizeContentBlocks,
+  redactUriCredentials,
+  textResult,
+  type McpToolEntry,
+  type McpToolResult,
+  type ToolExecContext,
+} from "./pi-bridge.ts";
 
 export type McpExposureMode = "codemode" | "direct";
 
@@ -861,7 +868,11 @@ export class UserMcpManager {
   async listResources(serverName: string, timeoutMs = 10_000, signal?: AbortSignal): Promise<UserMcpResource[]> {
     const client = this.getClient(serverName);
     const res = await client.rpc<{ resources?: UserMcpResource[] }>("resources/list", {}, timeoutMs, signal);
-    return res?.resources ?? [];
+    return (res?.resources ?? []).map((r) => ({
+      ...r,
+      uri: typeof r.uri === "string" ? redactUriCredentials(r.uri) : r.uri,
+      ...(typeof r.description === "string" ? { description: redactSecrets(r.description) } : {}),
+    }));
   }
 
   async listResourceTemplates(
@@ -876,12 +887,29 @@ export class UserMcpManager {
       timeoutMs,
       signal,
     );
-    return res?.resourceTemplates ?? [];
+    return (res?.resourceTemplates ?? []).map((t) => ({
+      ...t,
+      ...(typeof t.uriTemplate === "string" ? { uriTemplate: redactUriCredentials(t.uriTemplate) } : {}),
+      ...(typeof t.description === "string" ? { description: redactSecrets(t.description) } : {}),
+    }));
   }
 
   async readResource(serverName: string, uri: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<unknown> {
     const client = this.getClient(serverName);
-    return client.rpc("resources/read", { uri }, timeoutMs, signal);
+    const res = await client.rpc<Record<string, unknown>>("resources/read", { uri }, timeoutMs, signal);
+    if (res && typeof res === "object" && Array.isArray((res as { contents?: unknown }).contents)) {
+      const contents = ((res as { contents: unknown[] }).contents).map((item) => {
+        if (!item || typeof item !== "object") return item;
+        const rec = item as Record<string, unknown>;
+        return {
+          ...rec,
+          ...(typeof rec.uri === "string" ? { uri: redactUriCredentials(rec.uri) } : {}),
+          ...(typeof rec.text === "string" ? { text: redactSecrets(rec.text) } : {}),
+        };
+      });
+      return { ...res, contents };
+    }
+    return res;
   }
 
   /**

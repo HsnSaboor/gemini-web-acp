@@ -580,11 +580,17 @@ export class AcpServer {
                 }
               } else if (created.hasSentFirstTurn) {
                 const matchingSlot = created.getSlot(created.assignedAccountId, created.interactionMode);
+                const latestMsg = this.telemetry.getSessionMessages(created.sessionId, 1)[0];
                 if (!matchingSlot?.conversationUrl && !created.conversationUrl) {
-                  const hasHistory = this.telemetry.getSessionMessages(created.sessionId, 1).length > 0;
-                  if (hasHistory) {
+                  if (latestMsg) {
                     created.pendingHandoffReason = "session_resume";
                   }
+                } else if (
+                  matchingSlot?.conversationUrl &&
+                  typeof latestMsg?.id === "number" &&
+                  matchingSlot.lastSyncedMessageId < latestMsg.id
+                ) {
+                  created.pendingHandoffReason = "mode_return";
                 }
               }
               this.sessions.set(created.sessionId, created);
@@ -1779,8 +1785,13 @@ export class AcpServer {
         if (idMap.size > 0) {
           if (prior.interaction_mode !== target.interactionMode) {
             target.pendingModeHandoff = { fromMode: prior.interaction_mode, toMode: target.interactionMode };
-          } else if (!matchingSlot) {
+          } else if (!matchingSlot?.conversationUrl) {
             target.pendingHandoffReason = "session_resume";
+          } else {
+            const latestMsgId = Math.max(0, ...idMap.values());
+            if (matchingSlot.lastSyncedMessageId < latestMsgId) {
+              target.pendingHandoffReason = "mode_return";
+            }
           }
         }
         logStderr(

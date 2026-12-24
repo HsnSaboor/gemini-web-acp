@@ -4600,6 +4600,74 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         expect(thirdTok.response.length).toBe(120);
         await solver.dispose();
       }
+
+      // 13. Wave 11 Track 1: Mid-stream HTTP 429 after emitting text preserves cursor, sets submittedToGemini, and consumes handoff
+      {
+        let getPollCount = 0;
+        const makePartialFrame = (cid: string, rid: string, rcid: string, text: string) => {
+          const payload = new Array(43).fill(null);
+          payload[1] = [cid, rid];
+          const candidate = new Array(38).fill(null);
+          candidate[0] = rcid;
+          candidate[1] = [text];
+          candidate[8] = [1];
+          payload[4] = [candidate];
+          payload[39] = "e6fa609c3fa255c0";
+          payload[42] = "Neon";
+          const msg = [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+          const f1 = JSON.stringify([[1, msg]]);
+          return `${f1.length}\n${f1}`;
+        };
+        const clientW11 = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              return new Response(`[["c","sid_w11_429"]]`, {
+                status: 200,
+                headers: { "x-http-session-id": "gsid_w11_429" },
+              });
+            }
+            if (url.includes("processSession") && init?.method === "POST") {
+              return new Response("", { status: 200 });
+            }
+            if (url.includes("processSession")) {
+              getPollCount += 1;
+              if (getPollCount === 1) {
+                return new Response(makePartialFrame("c_w11_mid429", "r_w11_1", "rc_w11_1", "Partial before 429"), {
+                  status: 200,
+                });
+              }
+              return new Response("Too Many Requests", { status: 429 });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        clientW11.setProfileCookies(accounts[0]!.profile, [
+          { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        ]);
+        const bootstrapW11 = new BootstrapCache(clientW11);
+        const poolW11 = new GeminiHttpPool([accounts[0]!], clientW11, bootstrapW11, cfg.gemini_http);
+        const driverW11 = new GeminiHttpDriver(clientW11, bootstrapW11, poolW11, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        const sessionW11 = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+        sessionW11.pendingHandoffReason = "mode_switch";
+        const resW11 = await driverW11.runTurn({
+          session: sessionW11,
+          promptText: "mid-stream 429 test",
+          onChunk: () => {},
+          onNotice: () => {},
+          signal: new AbortController().signal,
+        });
+        expect(resW11.status).toBe("rate_limited");
+        expect(resW11.submittedToGemini).toBe(true);
+        expect(resW11.conversationUrl).toContain("w11_mid429");
+        expect(resW11.cursorRid).toBe("r_w11_1");
+        expect(resW11.cursorRcid).toBe("rc_w11_1");
+        expect(sessionW11.pendingHandoffReason).toBeNull();
+        driverW11.dispose();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

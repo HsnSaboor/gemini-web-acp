@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { resolveFsPath } from "../config.ts";
@@ -256,21 +256,30 @@ export function assertSafeBashCommand(command: string): void {
   }
 }
 
-function resolveCanonicalPath(filePath: string, cwd?: string): string {
+function resolveCanonicalPath(filePath: string, cwd?: string, depth = 0): string {
   const abs = resolveFsPath(filePath, cwd);
   try {
     return realpathSync(abs).replaceAll("\\", "/");
   } catch {
-    // Walk up to the nearest existing ancestor so symlinks above non-existent paths are resolved.
-    let cur = dirname(abs);
-    const tail: string[] = [basename(abs)];
-    while (cur && cur !== dirname(cur)) {
-      try {
-        const realCur = realpathSync(cur);
-        return join(realCur, ...tail.reverse()).replaceAll("\\", "/");
-      } catch {
-        tail.push(basename(cur));
-        cur = dirname(cur);
+    if (depth < 16) {
+      // Walk up from `abs` so dangling symlinks on the target or any intermediate segment
+      // are resolved before falling back to ancestor realpath resolution.
+      let probe = abs;
+      const suffix: string[] = [];
+      while (probe && probe !== dirname(probe)) {
+        try {
+          if (lstatSync(probe).isSymbolicLink()) {
+            const target = readlinkSync(probe);
+            const resolvedTarget = resolveFsPath(target, dirname(probe));
+            const nextPath = suffix.length > 0 ? join(resolvedTarget, ...suffix.reverse()) : resolvedTarget;
+            return resolveCanonicalPath(nextPath, cwd, depth + 1);
+          }
+          const realCur = realpathSync(probe);
+          return (suffix.length > 0 ? join(realCur, ...suffix.reverse()) : realCur).replaceAll("\\", "/");
+        } catch {
+          suffix.push(basename(probe));
+          probe = dirname(probe);
+        }
       }
     }
     return abs.replaceAll("\\", "/");

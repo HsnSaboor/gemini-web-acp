@@ -551,11 +551,11 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         const t = setTimeout(() => {
           activeScriptTimers.delete(t);
           if (!finished) {
-            try {
-              fn(...rest);
-            } catch (err) {
-              sandboxConsole.error(err instanceof Error ? err.message : String(err));
-            }
+            Promise.resolve()
+              .then(() => fn(...rest))
+              .catch((err) => {
+                sandboxConsole.error(err instanceof Error ? err.message : String(err));
+              });
           }
         }, ms);
         activeScriptTimers.add(t);

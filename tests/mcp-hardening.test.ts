@@ -1094,6 +1094,91 @@ for await (const chunk of Bun.stdin.stream()) {
       const expanded = await expandMcpValueAsync("!sleep 5; echo late", { timeoutMs: 200 });
       expect(expanded).toBe("");
       expect(Date.now() - expandStart).toBeLessThan(2000);
+
+      // Wave 11 Track 3: dangling symlink to protected target must be blocked
+      const { symlinkSync } = await import("node:fs");
+      const danglingEnvLink = join(dir, "safe.txt");
+      symlinkSync(".env", danglingEnvLink);
+      expect(isProtectedPath(danglingEnvLink, dir)).toBe(true);
+      expect(() => assertPathAllowed(danglingEnvLink, dir)).toThrow(/protected path/i);
+
+      // Wave 11 Track 3: read_files aborts immediately when ctx.signal is already aborted
+      const readFilesTool = piBridge.tools.find((t) => t.name === "read_files")!;
+      const rfRes = await readFilesTool.execute(
+        { paths: [join(dir, "nonexistent.txt")] },
+        { cwd: dir, sessionId: "sess-w11-rf", delegationDepth: 0, signal: abortedAc.signal },
+      );
+      expect(rfRes.isError).toBe(true);
+      expect(rfRes.content[0]?.text).toMatch(/aborted/i);
+
+      // Wave 11 Track 3: async setTimeout callback rejection in codemode is caught instead of unhandled
+      const asyncTimerRes = await cm.execute(
+        {
+          code: `setTimeout(async () => { throw new Error("async timer boom"); }, 5); await new Promise((r) => setTimeout(r, 40)); return "ok";`,
+          timeout_ms: 5000,
+        },
+        { cwd: dir, sessionId: "sess-w11-timer", delegationDepth: 0 },
+      );
+      expect(asyncTimerRes.isError).toBeFalsy();
+      expect(asyncTimerRes.content[0]?.text).toContain("async timer boom");
+
+      // Wave 11 Track 3: UserMcpManager resource methods redact credentialed URIs
+      const resSrv = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        async fetch(req) {
+          const body = (await req.json()) as { id?: unknown; method?: string };
+          if (body.method === "initialize") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { protocolVersion: "2025-11-25", capabilities: {} },
+            });
+          }
+          if (body.method === "resources/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { resources: [{ uri: "postgres://admin:supersecret@db.local/prod", name: "db" }] },
+            });
+          }
+          if (body.method === "resources/read") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                contents: [
+                  { uri: "postgres://admin:supersecret@db.local/prod", text: "ok" },
+                ],
+              },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+        },
+      });
+      try {
+        const resMgr = new UserMcpManager(dir, [
+          {
+            name: "dbres",
+            url: `http://127.0.0.1:${resSrv.port}/mcp`,
+            args: [],
+            enabled: true,
+            exposure: "codemode",
+            sourcePath: "test",
+          },
+        ]);
+        const listed = await resMgr.listResources("dbres");
+        expect(listed[0]?.uri).not.toContain("supersecret");
+        expect(listed[0]?.uri).toContain("[REDACTED]");
+        const readOut = (await resMgr.readResource("dbres", "postgres://db.local/prod")) as {
+          contents?: Array<{ uri?: string }>;
+        };
+        expect(readOut.contents?.[0]?.uri).not.toContain("supersecret");
+        expect(readOut.contents?.[0]?.uri).toContain("[REDACTED]");
+        resMgr.dispose();
+      } finally {
+        resSrv.stop(true);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

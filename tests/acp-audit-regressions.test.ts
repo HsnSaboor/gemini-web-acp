@@ -1541,6 +1541,82 @@ describe("Track 2 S-tier audit regressions", () => {
         expect(compactSawHandoffCount).toBeGreaterThanOrEqual(2);
         await acp2.shutdown();
       }
+
+      // 5. Wave 11 Track 2: session/load restores pendingHandoffReason="mode_return" when matchingSlot lags latest message
+      {
+        const out: Array<Record<string, unknown>> = [];
+        const acp = new AcpServer({
+          config: cfg,
+          telemetry: db,
+          executor: {
+            runTurn: async (params) => ({
+              text: `reply in ${params.session.interactionMode}`,
+              accountId: "mualim-pro",
+              accountTier: "pro",
+              status: "ok",
+              driver: "http_utls",
+              conversationUrl:
+                params.session.interactionMode === "chat"
+                  ? "https://gemini.google.com/u/1/app/chat-w11"
+                  : "https://gemini.google.com/u/1/app/task-w11",
+            }),
+          },
+          writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+        });
+        await acp.handleMessage({ jsonrpc: "2.0", id: 40, method: "session/new", params: { cwd: dir } });
+        const sid = ((out.find((m) => m.id === 40) as { result?: { sessionId?: string } })?.result?.sessionId)!;
+        // Turn 1 in chat mode
+        await acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 41,
+          method: "session/prompt",
+          params: { sessionId: sid, prompt: [{ type: "text", text: "Turn 1 chat" }] },
+        });
+        // Switch to task mode and run Turn 2
+        await acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 42,
+          method: "session/set_mode",
+          params: { sessionId: sid, modeId: "task" },
+        });
+        await acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 43,
+          method: "session/prompt",
+          params: { sessionId: sid, prompt: [{ type: "text", text: "Turn 2 task" }] },
+        });
+        // Switch back to chat mode without running Turn 3 yet, then shut down
+        await acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 44,
+          method: "session/set_mode",
+          params: { sessionId: sid, modeId: "chat" },
+        });
+        await acp.shutdown();
+
+        // Reload in a fresh AcpServer: chat slot exists, but lags behind Turn 2 task messages
+        const out2: Array<Record<string, unknown>> = [];
+        const acp2 = new AcpServer({
+          config: cfg,
+          telemetry: db,
+          executor: {
+            runTurn: async () => ({
+              text: "ok",
+              accountId: "mualim-pro",
+              accountTier: "pro",
+              status: "ok",
+              driver: "http_utls",
+            }),
+          },
+          writeLine: (line) => out2.push(JSON.parse(line) as Record<string, unknown>),
+        });
+        await acp2.handleMessage({ jsonrpc: "2.0", id: 45, method: "session/load", params: { sessionId: sid, cwd: dir } });
+        const reloaded = acp2.getSession(sid)!;
+        expect(reloaded.interactionMode).toBe("chat");
+        expect(reloaded.conversationUrl).toBe("https://gemini.google.com/u/1/app/chat-w11");
+        expect(reloaded.pendingHandoffReason).toBe("mode_return");
+        await acp2.shutdown();
+      }
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });

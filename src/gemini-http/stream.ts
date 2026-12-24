@@ -1232,8 +1232,13 @@ export class GeminiHttpDriver implements PromptExecutor {
           if (!this.pool.isCooledDown(account.id)) {
             this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
           }
+          const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
+          if (preserveProgress && roundCursor?.cid) {
+            this.cursors.set(cKey, roundCursor);
+          }
           return {
             ok: false,
+            emittedAnswerText: hasEmittedAnswerText,
             result: {
               text: combinedText() || `Account ${account.id} returned HTTP 429 rate limit.`,
               accountId: account.id,
@@ -1241,6 +1246,16 @@ export class GeminiHttpDriver implements PromptExecutor {
               status: "rate_limited",
               driver: "http_utls",
               errorMessage: `HTTP 429 on ${account.id}`,
+              ...(preserveProgress
+                ? {
+                    submittedToGemini: true,
+                    conversationUrl: roundCursor?.cid
+                      ? conversationUrlFromCid(account.user_index, roundCursor.cid)
+                      : session.conversationUrl,
+                    cursorRid: roundCursor?.rid || null,
+                    cursorRcid: roundCursor?.rcid || null,
+                  }
+                : {}),
             },
           };
         }
@@ -1336,15 +1351,29 @@ export class GeminiHttpDriver implements PromptExecutor {
           if (!this.pool.isCooledDown(account.id)) {
             this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
           }
+          const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
+          if (preserveProgress && roundCursor?.cid) {
+            this.cursors.set(cKey, roundCursor);
+          }
           return {
             ok: false,
+            emittedAnswerText: hasEmittedAnswerText,
             result: {
               text: combinedText() || `Account ${account.id} hit usage limit (${code}).`,
               accountId: account.id,
               accountTier: account.tier,
               status: "rate_limited",
               driver: "http_utls",
-              ...(roundOpts.isRelay ? { submittedToGemini: true } : {}),
+              ...(preserveProgress
+                ? {
+                    submittedToGemini: true,
+                    conversationUrl: roundCursor?.cid
+                      ? conversationUrlFromCid(account.user_index, roundCursor.cid)
+                      : session.conversationUrl,
+                    cursorRid: roundCursor?.rid || null,
+                    cursorRcid: roundCursor?.rcid || null,
+                  }
+                : {}),
               errorMessage: `Usage limit on ${account.id} (${code})`,
             },
           };
@@ -1401,8 +1430,13 @@ export class GeminiHttpDriver implements PromptExecutor {
             },
           };
         }
+        const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
+        if (preserveProgress && roundCursor?.cid) {
+          this.cursors.set(cKey, roundCursor);
+        }
         return {
           ok: false,
+          emittedAnswerText: hasEmittedAnswerText,
           result: {
             text: combinedText() || `Gemini Web returned error ${code}.`,
             accountId: account.id,
@@ -1410,6 +1444,16 @@ export class GeminiHttpDriver implements PromptExecutor {
             status: code === 1052 ? "schema_drift" : "error",
             driver: "http_utls",
             errorMessage: `Bard error ${code}`,
+            ...(preserveProgress
+              ? {
+                  submittedToGemini: true,
+                  conversationUrl: roundCursor?.cid
+                    ? conversationUrlFromCid(account.user_index, roundCursor.cid)
+                    : session.conversationUrl,
+                  cursorRid: roundCursor?.rid || null,
+                  cursorRcid: roundCursor?.rcid || null,
+                }
+              : {}),
           },
         };
       }
@@ -1419,15 +1463,29 @@ export class GeminiHttpDriver implements PromptExecutor {
         if (!this.pool.isCooledDown(account.id)) {
           this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
         }
+        const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
+        if (preserveProgress && roundCursor?.cid) {
+          this.cursors.set(cKey, roundCursor);
+        }
         return {
           ok: false,
+          emittedAnswerText: hasEmittedAnswerText,
           result: {
             text: combinedText() || limitNotice || `Account ${account.id} hit usage limit.`,
             accountId: account.id,
             accountTier: account.tier,
             status: "rate_limited",
             driver: "http_utls",
-            ...(roundOpts.isRelay ? { submittedToGemini: true } : {}),
+            ...(preserveProgress
+              ? {
+                  submittedToGemini: true,
+                  conversationUrl: roundCursor?.cid
+                    ? conversationUrlFromCid(account.user_index, roundCursor.cid)
+                    : session.conversationUrl,
+                  cursorRid: roundCursor?.rid || null,
+                  cursorRcid: roundCursor?.rcid || null,
+                }
+              : {}),
             errorMessage: `Usage limit on ${account.id}`,
           },
         };

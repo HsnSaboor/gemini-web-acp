@@ -60,7 +60,7 @@ export function textResult(text: string, isError = false): McpToolResult {
   return { content: [{ type: "text", text }], isError };
 }
 
-function redactUriCredentials(uri: string): string {
+export function redactUriCredentials(uri: string): string {
   const withoutCreds = uri.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@?#\s]+@)/gi, "$1[REDACTED]@");
   return redactSecrets(withoutCreds);
 }
@@ -531,6 +531,9 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
       target: "pi_sdk",
       destructive: false,
       async execute(args, ctx) {
+        if (ctx.signal?.aborted) {
+          return textResult("Error: read_files aborted", true);
+        }
         const rawPaths = Array.isArray(args.paths) ? args.paths.map(String) : [];
         const paths = [...new Set(rawPaths)];
         if (paths.length === 0) return textResult("Error: paths must be a non-empty array", true);
@@ -545,15 +548,17 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
         const textSections: string[] = [];
         const mediaBlocks: McpContentBlock[] = [];
         type ReadEntry = { p: string; text: string; media: McpContentBlock[]; failed: boolean };
-        const results: ReadEntry[] = new Array(paths.length);
+        const results: Array<ReadEntry | undefined> = new Array(paths.length);
         let nextIdx = 0;
         const worker = async () => {
           while (true) {
+            if (ctx.signal?.aborted) return;
             const idx = nextIdx++;
             if (idx >= paths.length) return;
             const p = paths[idx]!;
             try {
               assertPathAllowed(p, ctx.cwd || cwd, opts.allowlist);
+              if (ctx.signal?.aborted) return;
               const res = await readTool.execute(
                 `batch-${randomBytes(4).toString("hex")}`,
                 { path: p, offset: 1, limit } as never,
@@ -572,8 +577,12 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
         await Promise.all(
           Array.from({ length: Math.min(READ_FILES_CONCURRENCY, paths.length) }, () => worker()),
         );
+        if (ctx.signal?.aborted) {
+          return textResult("Error: read_files aborted", true);
+        }
         let failedCount = 0;
         for (const r of results) {
+          if (!r) continue;
           if (r.failed) failedCount += 1;
           textSections.push(`=== ${r.p} ===\n${r.text}`);
           if (r.media.length > 0) {
