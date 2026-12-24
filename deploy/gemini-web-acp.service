@@ -1,0 +1,16 @@
+[Unit]
+Description=gemini-web-acp MCP daemon (browserless HTTP driver)
+After=network-online.target
+# The daemon exits cleanly when it detects a newer installed binary; restarting
+# is expected behaviour, so do not treat exit 0 as a failure.
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gemini-web-acp mcp
+Restart=always
+RestartSec=3
+WorkingDirectory=%h/code/gemini-web-acp
+Environment=HOME=%h
+
+[Install]
+WantedBy=default.target

@@ -36,6 +36,20 @@ bun run build
 bun run install-bin
 ```
 
+### Run the MCP daemon as a supervised service
+
+The daemon exits cleanly when it detects a newer installed binary, so it needs a
+supervisor to come back after `install-bin`. Without one it stays down and the
+tunnel serves a dead process.
+
+```bash
+bun run install-service   # install + enable the systemd --user unit
+bun run recycle           # restart via systemd (falls back to nohup if absent)
+```
+
+Files: `deploy/gemini-web-acp.service` and `deploy/recycle.sh`.
+Inspect with `systemctl --user status gemini-web-acp.service`.
+
 Initialize config and import cookies once from a logged-in Ardia session:
 
 ```bash
