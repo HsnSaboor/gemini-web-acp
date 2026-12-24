@@ -96,7 +96,7 @@ describe("ACP v1 server & T3 proxy", () => {
     rmSync(cwd, { recursive: true, force: true });
   });
 
-  test("initialize advertises http:true, acp:false and all 6 logical models", async () => {
+  test("initialize advertises http:true, acp:false and all 4 public logical models", async () => {
     const out: Array<Record<string, unknown>> = [];
     const cfg = defaultConfig();
     cfg.mcp.load_pi_extensions = false;
@@ -142,10 +142,8 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(init.availableModels.map((m) => m.modelId)).toEqual([
       "gemini-neon-high-pool",
       "gemini-neon-high-jio",
-      "gemini-task-pro-pool",
       "gemini-helium-high-pool",
       "gemini-helium-high-pro-pool",
-      "gemini-helium-task-pro-pool",
     ]);
 
     await acp.handleMessage({

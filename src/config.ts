@@ -60,16 +60,6 @@ export const MODEL_SPECS: readonly ModelSpec[] = [
     pinnedAccountId: "mualim-pro",
   },
   {
-    id: "gemini-task-pro-pool",
-    name: "Gemini Neon Task High (Pro Pool)",
-    description: "Neon Task mode with High thinking and a Turn-1 split-brain guardrail; rotates across AI Pro accounts.",
-    interactionMode: "task",
-    defaultThinking: "high",
-    accountModel: "gemini-neon",
-    observedBadge: "Neon",
-    tier: "pro",
-  },
-  {
     id: "gemini-helium-high-pool",
     name: "Gemini Helium High (Free Pool)",
     description: "Chat mode with High thinking; rotates across Free accounts (Helium).",
@@ -89,6 +79,20 @@ export const MODEL_SPECS: readonly ModelSpec[] = [
     observedBadge: "Helium",
     tier: "pro",
   },
+] as const;
+
+// Retained for existing threads/tests created before Task became a mode-only setting.
+const LEGACY_MODEL_SPECS: readonly ModelSpec[] = [
+  {
+    id: "gemini-task-pro-pool",
+    name: "Gemini Neon Task High (Pro Pool)",
+    description: "Neon Task mode with High thinking and a Turn-1 split-brain guardrail; rotates across AI Pro accounts.",
+    interactionMode: "task",
+    defaultThinking: "high",
+    accountModel: "gemini-neon",
+    observedBadge: "Neon",
+    tier: "pro",
+  },
   {
     id: "gemini-helium-task-pro-pool",
     name: "Gemini Helium Task High (Pro Pool)",
@@ -99,10 +103,10 @@ export const MODEL_SPECS: readonly ModelSpec[] = [
     observedBadge: "Helium",
     tier: "pro",
   },
-] as const;
+];
 
 export const MODEL_SPEC_BY_ID = new Map<string, ModelSpec>(
-  MODEL_SPECS.map((m) => [m.id, m]),
+  [...MODEL_SPECS, ...LEGACY_MODEL_SPECS].map((m) => [m.id, m]),
 );
 
 export function resolveModelSpec(modelId?: string): ModelSpec {
