@@ -2836,10 +2836,11 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
   });
 
   test("Wave 2 Track 1: BotGuardSolver timeout/abort safety, FNL retry+shutdown, API key override, no raw key literal, dispose", async () => {
-    // 1. Source file must not contain a raw Google API key literal (secret scanner guardrail).
+    // 1. Source file must not contain a raw Google API key literal (secret scanner guardrail),
+    // and must keep `resources: "usable"` (required by the BotGuard VM or snapshot returns FNL82,...).
     const botguardSrc = readFileSync(join(process.cwd(), "src/gemini-http/botguard.ts"), "utf8");
     expect(botguardSrc).not.toMatch(/AIza[0-9A-Za-z_-]{10,}/);
-    expect(botguardSrc).not.toContain('resources: "usable"');
+    expect(botguardSrc).toContain('resources: "usable"');
 
     // Helper: valid parseChallengeData wire format (unscrambled array shape accepted by bgutils-js).
     const makeChallengeResponse = () =>

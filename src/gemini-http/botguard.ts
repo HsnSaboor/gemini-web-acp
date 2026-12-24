@@ -149,11 +149,13 @@ export class BotGuardSolver {
 
   private ensureDomGlobals(): void {
     if (this.dom) return;
+    // BotGuard VM requires `resources: "usable"` (without it, snapshot fails with FNL82,...).
     const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", {
       url: "https://gemini.google.com/",
       referrer: "https://gemini.google.com/",
       pretendToBeVisual: true,
       runScripts: "dangerously",
+      resources: "usable",
     });
     const g = globalThis as Record<string, unknown>;
     const saved: Partial<Record<DomGlobalKey, PropertyDescriptor | undefined>> = {};
@@ -165,7 +167,7 @@ export class BotGuardSolver {
 
     const assignGlobal = (key: DomGlobalKey, value: unknown) => {
       try {
-        Object.defineProperty(g, key, { value, configurable: true, writable: true });
+        Object.defineProperty(g, key, { value, configurable: true, writable: true, enumerable: true });
       } catch {
         try {
           g[key] = value;
