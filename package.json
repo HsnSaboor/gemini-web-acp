@@ -14,7 +14,9 @@
     "install-bin": "install -Dm755 dist/gemini-web-acp ~/.local/bin/gemini-web-acp",
     "recycle": "bash deploy/recycle.sh",
     "install-restart": "bun run build && bun run install-bin && bun run recycle",
-    "install-service": "install -Dm644 deploy/gemini-web-acp.service \"$HOME/.config/systemd/user/gemini-web-acp.service\" && systemctl --user daemon-reload && systemctl --user enable --now gemini-web-acp.service"
+    "install-service": "install -Dm644 deploy/gemini-web-acp.service \"$HOME/.config/systemd/user/gemini-web-acp.service\" && systemctl --user daemon-reload && systemctl --user enable --now gemini-web-acp.service",
+    "setup-local": "bash scripts/setup-local.sh",
+    "smoke": "bun run scripts/smoke-e2e.ts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.16.0",
