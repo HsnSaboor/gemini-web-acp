@@ -18,13 +18,6 @@ export interface T3EndpointConfig {
   maxDelegationDepth?: number;
 }
 
-interface JsonRpcResponse<T = unknown> {
-  jsonrpc: "2.0";
-  id: number | string | null;
-  result?: T;
-  error?: { code: number; message: string; data?: unknown };
-}
-
 interface ListedRemoteTool {
   name: string;
   description?: string;
@@ -163,7 +156,9 @@ export class T3McpProxy {
       }
       return { content, isError: Boolean(res.isError) };
     } catch (err) {
-      return textResult(`T3 proxy error calling '${name}': ${redactSecrets(String(err))}`, true);
+      const raw = err instanceof Error ? err.message : String(err);
+      const clean = raw.replace(/^Error:\s*/i, "");
+      return textResult(`T3 proxy error calling '${name}': ${redactSecrets(clean)}`, true);
     }
   }
 }

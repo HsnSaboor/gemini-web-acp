@@ -30,13 +30,19 @@ function resolveCanonicalPath(filePath: string, cwd?: string): string {
   try {
     return realpathSync(abs).replaceAll("\\", "/");
   } catch {
-    // File may not exist yet (e.g. write target); resolve parent dir symlink if possible.
-    try {
-      const realParent = realpathSync(dirname(abs));
-      return join(realParent, basename(abs)).replaceAll("\\", "/");
-    } catch {
-      return abs.replaceAll("\\", "/");
+    // Walk up to the nearest existing ancestor so symlinks above non-existent paths are resolved.
+    let cur = dirname(abs);
+    const tail: string[] = [basename(abs)];
+    while (cur && cur !== dirname(cur)) {
+      try {
+        const realCur = realpathSync(cur);
+        return join(realCur, ...tail.reverse()).replaceAll("\\", "/");
+      } catch {
+        tail.push(basename(cur));
+        cur = dirname(cur);
+      }
     }
+    return abs.replaceAll("\\", "/");
   }
 }
 

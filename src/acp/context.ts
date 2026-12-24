@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { normalizeNamespaceName, type UserMcpServerConfig } from "../mcp/user-mcp.ts";
@@ -12,6 +12,7 @@ export interface ContextFile {
 const CONTEXT_FILENAMES = ["AGENTS.md", "CLAUDE.md"] as const;
 const MAX_SINGLE_CONTEXT_CHARS = 12_000;
 const MAX_TOTAL_CONTEXT_CHARS = 20_000;
+const MAX_WALK_DEPTH = 64;
 
 /**
  * Discovers global (`~/.pi/agent/AGENTS.md`) and ancestor/workspace `AGENTS.md` / `CLAUDE.md`
@@ -22,12 +23,17 @@ export function discoverContextFiles(
   opts?: { globalDir?: string; includeGlobal?: boolean },
 ): ContextFile[] {
   const includeGlobal = opts?.includeGlobal !== false;
-  const globalDir = opts?.globalDir ?? join(homedir(), ".pi", "agent");
+  const home = resolve(homedir());
+  const globalDir = opts?.globalDir ?? join(home, ".pi", "agent");
   const seen = new Set<string>();
   const orderedPaths: string[] = [];
 
   const pushIfExists = (p: string) => {
-    if (!existsSync(p)) return;
+    try {
+      if (!existsSync(p) || !statSync(p).isFile()) return;
+    } catch {
+      return;
+    }
     let canonical = p;
     try {
       canonical = realpathSync(p);
@@ -47,9 +53,11 @@ export function discoverContextFiles(
 
   // Walk from cwd up to filesystem root (or home), then emit top-down (root -> cwd).
   const ancestors: string[] = [];
-  let cur = resolve(cwd);
-  const home = resolve(homedir());
-  while (true) {
+  const visitedDirs = new Set<string>();
+  let cur = resolve(cwd && cwd.trim() ? cwd : process.cwd());
+  for (let depth = 0; depth < MAX_WALK_DEPTH; depth += 1) {
+    if (visitedDirs.has(cur)) break;
+    visitedDirs.add(cur);
     ancestors.push(cur);
     if (cur === home) break;
     const parent = dirname(cur);

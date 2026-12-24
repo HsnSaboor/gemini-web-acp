@@ -1,4 +1,18 @@
 /**
+ * Unwraps Gemini Web's server-side link sanitizer which rewrites custom schemes
+ * like `t3-thread://v2/...` into `https://www.google.com/search?q=t3-thread://...`
+ * (and sometimes double-encodes `%3A` as `%253A`).
+ */
+export function sanitizeGeminiMarkdown(text: string): string {
+  if (!text) return text;
+  if (!text.includes("google.com/search?q=")) return text;
+  return text.replace(
+    /https?:\/\/(?:www\.)?google\.com\/search\?q=(t3-thread:\/\/[^\s)>\]]+)/gi,
+    (_match, rawTarget: string) => rawTarget.replace(/%25([0-9A-Fa-f]{2})/g, "%$1"),
+  );
+}
+
+/**
  * Pure helper to determine which stable completed Markdown prefix can be emitted
  * without risking half-open tables or fenced code blocks breaking ACP appended chunks.
  */

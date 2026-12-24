@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { pathToFileURL } from "node:url";
+import { discoverContextFiles } from "../src/acp/context.ts";
 import { isRollbackOrRewindHandoff, parseInboundHandoff } from "../src/acp/handoff.ts";
 import { AcpServer, type PromptExecutor } from "../src/acp/server.ts";
 import { describeToolCall, SessionContext } from "../src/acp/session.ts";
@@ -898,5 +900,188 @@ describe("ACP v1 server & T3 proxy", () => {
     } finally {
       sess.dispose();
     }
+  });
+
+  test("schema_drift without streamed chunks returns JSON-RPC error and strips duplicate Error: prefixes", async () => {
+    const out: Array<Record<string, unknown>> = [];
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    let call = 0;
+    const acp = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor: {
+        async runTurn() {
+          call += 1;
+          if (call === 1) {
+            return {
+              text: "Error: Error: Gemini response schema changed unexpectedly",
+              accountId: "mualim-pro",
+              accountTier: "pro",
+              status: "schema_drift",
+              errorMessage: "Error: Error: Gemini response schema changed unexpectedly",
+            };
+          }
+          throw new Error("Error: Error: upstream socket reset");
+        },
+      },
+      writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+    });
+
+    await acp.handleMessage({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd } });
+    const sid = (out.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
+
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/prompt",
+      params: { sessionId: sid, prompt: [{ type: "text", text: "trigger schema drift" }] },
+    });
+    const driftReply = out.find((m) => m.id === 2) as {
+      error?: { code: number; message: string; data?: { status?: string } };
+      result?: unknown;
+    };
+    expect(driftReply.result).toBeUndefined();
+    expect(driftReply.error?.code).toBe(-32603);
+    expect(driftReply.error?.data?.status).toBe("schema_drift");
+    expect(driftReply.error?.message).toBe("Gemini response schema changed unexpectedly");
+    expect(driftReply.error?.message).not.toMatch(/^Error:\s*/i);
+
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "session/prompt",
+      params: { sessionId: sid, prompt: [{ type: "text", text: "trigger thrown double Error" }] },
+    });
+    const thrownReply = out.find((m) => m.id === 3) as { error?: { code: number; message: string } };
+    expect(thrownReply.error?.code).toBe(-32603);
+    expect(thrownReply.error?.message).toBe("upstream socket reset");
+  });
+
+  test("free-tier Helium reports 32_768 context window in live onToolEvent and end-of-turn usage_update", async () => {
+    const out: Array<Record<string, unknown>> = [];
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    const acp = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor: {
+        async runTurn({ session, onChunk }) {
+          for (let i = 1; i <= 3; i += 1) {
+            session.onToolEvent({
+              toolCallId: `tc-helium-${i}`,
+              toolName: "read",
+              target: "pi_sdk",
+              args: { path: "big.txt" },
+              argTokens: 100,
+              resultTokens: 20_000,
+              durationMs: 5,
+              isError: false,
+              resultText: "ok",
+            });
+          }
+          onChunk("Helium reply");
+          return {
+            text: "Helium reply",
+            accountId: "free-helium-1",
+            accountTier: "free",
+            status: "ok",
+          };
+        },
+      },
+      writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+    });
+
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/new",
+      params: { cwd, model: "gemini-helium-high-pool" },
+    });
+    const sid = (out.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
+
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/prompt",
+      params: { sessionId: sid, prompt: [{ type: "text", text: "test helium context limit" }] },
+    });
+
+    const usageUpdates = out
+      .filter(
+        (m) =>
+          m.method === "session/update" &&
+          (m.params as { update?: { sessionUpdate?: string } })?.update?.sessionUpdate === "usage_update",
+      )
+      .map((m) => (m.params as { update: { used: number; size: number } }).update);
+    // At least one live usage_update (at 3rd tool call) and one end-of-turn usage_update.
+    expect(usageUpdates.length).toBeGreaterThanOrEqual(2);
+    for (const u of usageUpdates) {
+      expect(u.size).toBe(32_768);
+      expect(u.used).toBeLessThanOrEqual(32_768);
+    }
+    expect(acp.getSession(sid)!.cumulativeContextTokens).toBe(32_768);
+  });
+
+  test("Scratch, non-existent, and omitted cwd work cleanly across session/new, context, skills, and file:// resource_link", async () => {
+    const missingDir = join(cwd, "does-not-exist-yet", "scratch-nested");
+    expect(discoverContextFiles(missingDir, { includeGlobal: false })).toEqual([]);
+    expect(Array.isArray(discoverSkills(missingDir))).toBe(true);
+
+    const out: Array<Record<string, unknown>> = [];
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    const acp = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor: {
+        async runTurn() {
+          return { text: "ok", accountId: "acc", accountTier: "pro", status: "ok" };
+        },
+      },
+      writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+    });
+
+    // Non-existent Scratch cwd
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/new",
+      params: {
+        cwd: missingDir,
+        mcpServers: [{ name: "t3-code", url: `http://127.0.0.1:${mockT3.port}/mcp` }],
+      },
+    });
+    const s1 = (out.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
+    const sess1 = acp.getSession(s1)!;
+    expect(sess1.cwd).toBe(missingDir);
+    expect(sess1.getTools().map((t) => t.name)).toContain("read");
+    expect(sess1.getTools().map((t) => t.name)).toContain("html_render");
+
+    // Omitted cwd falls back cleanly to process.cwd()
+    await acp.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/new", params: {} });
+    const s2 = (out.find((m) => m.id === 2)!.result as { sessionId: string }).sessionId;
+    expect(acp.getSession(s2)!.cwd).toBe(process.cwd());
+
+    // file:// resource_link with spaces and office/code extensions
+    const docxFile = join(cwd, "My Report (Final).docx");
+    const xlsxFile = join(cwd, "Q4 Budget.xlsx");
+    const tsFile = join(cwd, "helper file.ts");
+    writeFileSync(docxFile, "mock-docx");
+    writeFileSync(xlsxFile, "mock-xlsx");
+    writeFileSync(tsFile, "export const x = 1;\n");
+
+    const payload = extractPromptPayload([
+      { type: "resource_link", uri: pathToFileURL(docxFile).href, name: "My Report (Final).docx" },
+      { type: "resource_link", uri: pathToFileURL(xlsxFile).href, name: "Q4 Budget.xlsx" },
+      { type: "resource_link", uri: pathToFileURL(tsFile).href, name: "helper file.ts" },
+    ]);
+    expect(payload.docPaths).toEqual([docxFile, xlsxFile, tsFile]);
+
+    await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/close", params: { sessionId: s1 } });
+    await acp.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/close", params: { sessionId: s2 } });
   });
 });

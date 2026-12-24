@@ -379,7 +379,7 @@ class StdioMcpClient implements McpClientTransport {
         {
           protocolVersion: "2025-06-18",
           capabilities: {},
-          clientInfo: { name: "gemini-web-acp", version: "0.1.0" },
+          clientInfo: { name: "gemini-web-acp", version: "2.0.0" },
         },
         timeoutMs,
         signal,
@@ -519,7 +519,10 @@ export class UserMcpManager {
     return client;
   }
 
-  async listTools(serverName: string, opts?: { refresh?: boolean; timeoutMs?: number }): Promise<UserMcpToolSpec[]> {
+  async listTools(
+    serverName: string,
+    opts?: { refresh?: boolean; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<UserMcpToolSpec[]> {
     const resolved = this.resolveServerName(serverName);
     if (!resolved) throw new Error(`Unknown MCP server '${serverName}'`);
     if (!opts?.refresh && this.toolsCache.has(resolved)) {
@@ -528,7 +531,7 @@ export class UserMcpManager {
     const client = this.getClient(resolved);
     const res = await client.rpc<{
       tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
-    }>("tools/list", {}, opts?.timeoutMs ?? 12_000);
+    }>("tools/list", {}, opts?.timeoutMs ?? 12_000, opts?.signal);
     const specs: UserMcpToolSpec[] = (res?.tools ?? []).map((t) => ({
       server: resolved,
       name: t.name,
@@ -543,7 +546,7 @@ export class UserMcpManager {
     serverName: string,
     toolName: string,
     args: Record<string, unknown>,
-    opts?: { timeoutMs?: number },
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<McpToolResult> {
     const resolved = this.resolveServerName(serverName);
     if (!resolved) return textResult(`Unknown MCP server '${serverName}'`, true);
@@ -553,10 +556,12 @@ export class UserMcpManager {
         "tools/call",
         { name: toolName, arguments: args ?? {} },
         opts?.timeoutMs ?? 25_000,
+        opts?.signal,
       );
       return normalizeContentBlocks(res);
     } catch (err) {
-      return textResult(`MCP '${resolved}.${toolName}' error: ${redactSecrets(String(err))}`, true);
+      const msg = err instanceof Error ? err.message : String(err);
+      return textResult(`MCP '${resolved}.${toolName}' error: ${redactSecrets(msg)}`, true);
     }
   }
 

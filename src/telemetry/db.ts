@@ -238,6 +238,7 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_quota_account_captured ON quota_snapshots(account_id, captured_at);
+CREATE INDEX IF NOT EXISTS idx_quota_account_window_captured ON quota_snapshots(account_id, window_type, captured_at DESC);
 
 CREATE TABLE IF NOT EXISTS session_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -290,7 +291,7 @@ export class TelemetryDB {
       mkdirSync(dirname(resolved), { recursive: true });
     }
     this.db = new Database(resolved);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA_SQL);
     this.migrateSchema();
 
@@ -447,7 +448,7 @@ export class TelemetryDB {
       conversation_url: row.conversation_url == null ? null : String(row.conversation_url),
       model_id: String(row.model_id),
       interaction_mode: row.interaction_mode === "task" ? "task" : "chat",
-      thinking_level: String(row.thinking_level ?? "medium"),
+      thinking_level: String(row.thinking_level ?? "high"),
       cwd: String(row.cwd),
       title: row.title == null ? null : String(row.title),
       has_sent_first_turn: Boolean(row.has_sent_first_turn),
@@ -541,10 +542,12 @@ export class TelemetryDB {
   }
 
   deleteSession(sessionId: string): boolean {
-    this.deleteSessionMessagesStmt.run({ $session_id: sessionId });
-    this.deleteConversationSlotsStmt.run({ $session_id: sessionId });
-    const info = this.deleteSessionStmt.run({ $session_id: sessionId });
-    return info.changes > 0;
+    return this.db.transaction(() => {
+      this.deleteSessionMessagesStmt.run({ $session_id: sessionId });
+      this.deleteConversationSlotsStmt.run({ $session_id: sessionId });
+      const info = this.deleteSessionStmt.run({ $session_id: sessionId });
+      return info.changes > 0;
+    })();
   }
 
   recordSessionMessage(msg: Omit<SessionHistoryMessage, "id" | "created_at">): number {
@@ -634,9 +637,9 @@ export class TelemetryDB {
     }));
   }
 
-  getSessionContextTokens(sessionId: string): number {
+  getSessionContextTokens(sessionId: string, maxTokens = 1_048_576): number {
     const row = this.getSessionTokensStmt.get({ $session_id: sessionId }) as { used?: number } | null;
-    return Math.min(1_048_576, Math.max(0, Math.floor(row?.used ?? 0)));
+    return Math.min(maxTokens, Math.max(0, Math.floor(row?.used ?? 0)));
   }
 
   /**

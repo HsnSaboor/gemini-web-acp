@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -75,8 +75,12 @@ const MIME_EXT: Record<string, string> = {
   "image/avif": ".avif",
   "image/svg+xml": ".svg",
   "application/pdf": ".pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
   "text/plain": ".txt",
   "text/markdown": ".md",
+  "text/csv": ".csv",
   "application/json": ".json",
   "audio/mpeg": ".mp3",
   "audio/mp3": ".mp3",
@@ -151,7 +155,12 @@ export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
 
   const pushPath = (p: string) => {
     const trimmed = p.trim();
-    if (!trimmed || seen.has(trimmed) || !existsSync(trimmed)) return;
+    if (!trimmed || seen.has(trimmed)) return;
+    try {
+      if (!existsSync(trimmed) || !statSync(trimmed).isFile()) return;
+    } catch {
+      return;
+    }
     seen.add(trimmed);
     const ext = extname(trimmed).toLowerCase();
     if (!IMAGE_VIDEO_EXTS.has(ext) && !DOC_EXTS.has(ext)) return;
@@ -203,7 +212,11 @@ export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
         try {
           filePath = fileURLToPath(b.uri);
         } catch {
-          filePath = decodeURIComponent(b.uri.slice(7));
+          try {
+            filePath = decodeURIComponent(b.uri.slice(7));
+          } catch {
+            filePath = b.uri.slice(7);
+          }
         }
         pushPath(filePath);
         parts.push(`[resource: ${filePath}]`);

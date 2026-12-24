@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { loadPiExtensions } from "../src/mcp/extensions.ts";
 import { assertPathAllowed, isProtectedPath, redactSecrets, SNAPSHOT_DIR, snapshotBeforeMutation } from "../src/mcp/guard.ts";
 import { createPiBridge } from "../src/mcp/pi-bridge.ts";
+import { T3McpProxy } from "../src/mcp/t3-proxy.ts";
 
 describe("pi-bridge & guard", () => {
   let cwd = "";
@@ -158,6 +159,58 @@ describe("pi-bridge & guard", () => {
       await expect(grepTool.execute({ pattern: "SECRET", path: ".env" }, ctx)).rejects.toThrow(/protected path/i);
     } finally {
       bridge.dispose();
+    }
+
+    // Nested non-existent write path beneath a symlinked protected directory must also be blocked.
+    const fakeSsh = join(cwd, ".ssh");
+    mkdirSync(fakeSsh, { recursive: true });
+    symlinkSync(fakeSsh, join(cwd, "ssh-alias"));
+    expect(isProtectedPath("ssh-alias/nested/new-key", cwd)).toBe(true);
+  });
+
+  test("T3McpProxy preserves multimodal image blocks verbatim and avoids Error: Error: double-prefixing", async () => {
+    const png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const mockT3 = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: number; method?: string; params?: { name?: string } };
+        if (body.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18", capabilities: {} } });
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (body.method === "tools/call" && body.params?.name === "html_preview") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [
+                { type: "text", text: "Preview captured" },
+                { type: "image", mimeType: "image/png", data: png1x1 },
+              ],
+            },
+          });
+        }
+        return new Response("upstream failure", { status: 500 });
+      },
+    });
+
+    try {
+      const proxy = new T3McpProxy({ url: `http://127.0.0.1:${mockT3.port}/mcp` });
+      const okRes = await proxy.callTool("html_preview", { html: "<h1>Hi</h1>" }, 0);
+      expect(okRes.isError).toBe(false);
+      expect(okRes.content[0]?.text).toBe("Preview captured");
+      expect(okRes.content[1]).toEqual({ type: "image", mimeType: "image/png", data: png1x1 });
+
+      const errRes = await proxy.callTool("failing_tool", {}, 0);
+      expect(errRes.isError).toBe(true);
+      const errText = errRes.content[0]?.text ?? "";
+      expect(errText).toContain("T3 proxy error calling 'failing_tool': MCP HTTP 500");
+      expect(errText).not.toContain("Error: Error:");
+    } finally {
+      mockT3.stop(true);
     }
   });
 });

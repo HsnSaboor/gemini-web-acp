@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionContext } from "../src/acp/session.ts";
@@ -29,13 +29,17 @@ import {
 import {
   buildDevmodePrompt,
   buildProcessSessionInner,
+  CHAT_MODE_PREAMBLE,
   GeminiHttpDriver,
   parseProcessSessionPayload,
   parseStreamGenerateLine,
+  TASK_MODE_GUARDRAIL,
 } from "../src/gemini-http/stream.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
 import { encodeJSPBBase64 } from "../src/gemini-http/jspb.ts";
-import { parseChannelFrameItems } from "../src/gemini-http/channel.ts";
+import { drainChannelFrames, parseChannelFrameItems, ProcessSessionChannel } from "../src/gemini-http/channel.ts";
+import { sanitizeGeminiMarkdown } from "../src/gemini-http/markdown.ts";
+import { attachmentTypeFor, mimeForFile } from "../src/gemini-http/upload.ts";
 import { computeStreamDelta, stableMarkdownPrefix } from "../src/gemini-http/markdown.ts";
 import {
   buildCustomMcpPermissionPayload,
@@ -486,5 +490,580 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     expect(models[1]!.name).toBe("Helium");
     expect(models[1]!.mode).toBe(1);
     expect(models[1]!.tag).toBe("Helium4p0");
+  });
+
+  test("S-tier Chat & Task mode preambles cover all native overrides, Search/YouTube, codemode, and GFM", () => {
+    for (const preamble of [CHAT_MODE_PREAMBLE, TASK_MODE_GUARDRAIL]) {
+      expect(preamble).toContain("cloud microVM");
+      expect(preamble).toContain("Google Drive/Workspace");
+      expect(preamble).toContain("Gemini Canvas / Dynamic View / Generative UI");
+      expect(preamble).toContain("built-in browser");
+      expect(preamble).toContain("bash_poll");
+      expect(preamble).toContain("bash_kill");
+      expect(preamble).toContain("html_preview");
+      expect(preamble).toContain("html_render");
+      expect(preamble).toContain("preview_*");
+      expect(preamble).toContain("device_*");
+      expect(preamble).toContain("orchestrator_capabilities");
+      expect(preamble).toContain("delegate_task");
+      expect(preamble).toContain("t3_thread_*");
+      expect(preamble).toContain("codemode");
+      expect(preamble).toContain("tools.<ns>.<tool>");
+      expect(preamble).toContain("Google Search");
+      expect(preamble).toContain("YouTube Search");
+      expect(preamble).toContain("GitHub-Flavored Markdown");
+      expect(preamble).toContain("t3-thread://");
+    }
+    const chatPrompt = buildDevmodePrompt({
+      mention: "@GeminiACP",
+      sessionId: "s-chat",
+      mode: "chat",
+      thinkingLevel: "high",
+      userPrompt: "Hi",
+      includeSystemHeader: true,
+      includeTaskGuardrail: true,
+    });
+    expect(chatPrompt).toContain(CHAT_MODE_PREAMBLE);
+  });
+
+  test("suppresses late thought chunks once answer text begins streaming", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-thought-"));
+    try {
+      const cfg = defaultConfig();
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      const makePayload = (text: string | null, thought: string | null) => {
+        const payload = new Array(43).fill(null);
+        payload[1] = ["c_thought1", "r_thought1"];
+        const candidate = new Array(38).fill(null);
+        candidate[0] = "rc_thought1";
+        if (text !== null) candidate[1] = [text];
+        if (thought !== null) candidate[37] = [[thought]];
+        candidate[8] = [1];
+        payload[4] = [candidate];
+        payload[39] = "e6fa609c3fa255c0";
+        payload[42] = "Neon";
+        return payload;
+      };
+      const wrapFrames = (payloads: unknown[][]) => {
+        let out = "";
+        let id = 1;
+        for (const p of payloads) {
+          const msg = [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, p]]]]]];
+          const json = JSON.stringify([[id++, msg]]);
+          out += `${json.length}\n${json}`;
+        }
+        const closeJson = JSON.stringify([[id, ["close"]]]);
+        return out + `${closeJson.length}\n${closeJson}`;
+      };
+
+      const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-t"]]`, { status: 200, headers: { "x-http-session-id": "gsid-t" } });
+        }
+        if (url.includes("processSession") && init?.method === "POST") return new Response("", { status: 200 });
+        if (url.includes("processSession")) {
+          return new Response(
+            wrapFrames([
+              makePayload(null, "Initial thinking"),
+              makePayload("| Col A | Col B |\n| --- | --- |", "Initial thinking"),
+              makePayload("| Col A | Col B |\n| --- | --- |\n| 1 | 2 |", "Initial thinking\nLate thought after answer"),
+            ]),
+            { status: 200 },
+          );
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const httpClient = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: fakeFetch });
+      httpClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }, { name: "SAPISID", value: "s", domain: ".google.com" }]);
+      const bootstrap = new BootstrapCache(httpClient);
+      const pool = new GeminiHttpPool(defaultAccounts().accounts, httpClient, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, cfg);
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfg });
+
+      const chunks: string[] = [];
+      const thoughts: string[] = [];
+      const res = await driver.runTurn({
+        session,
+        promptText: "Build table",
+        onChunk: (d) => chunks.push(d),
+        onThought: (d) => thoughts.push(d),
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("ok");
+      expect(thoughts).toEqual(["Initial thinking"]);
+      expect(chunks.join("")).toBe("| Col A | Col B |\n| --- | --- |\n| 1 | 2 |");
+
+      session.dispose();
+      pool.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("automatically relays tool-returned images visually on same cursor and cleans up temp files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-relay-"));
+    try {
+      const cfg = defaultConfig();
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      const tempImg = join(dir, "tool-shot.png");
+      writeFileSync(tempImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      const missingImg = join(dir, "does-not-exist.png");
+
+      let round = 0;
+      let uploadStarts = 0;
+      let processFileCalls = 0;
+      const postedSendBodies: string[] = [];
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfg });
+
+      const channelFrame = (cid: string, rid: string, rcid: string, text: string) => {
+        const payload = new Array(43).fill(null);
+        payload[1] = [cid, rid];
+        const candidate = new Array(38).fill(null);
+        candidate[0] = rcid;
+        candidate[1] = [text];
+        candidate[8] = [2];
+        payload[4] = [candidate];
+        payload[39] = "e6fa609c3fa255c0";
+        payload[42] = "Neon";
+        const msg = [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+        const f1 = JSON.stringify([[1, msg]]);
+        const f2 = JSON.stringify([[2, ["close"]]]);
+        return `${f1.length}\n${f1}${f2.length}\n${f2}`;
+      };
+
+      const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t","h1eoVe":"https://push.clients6.google.com/upload/"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("upload/finalize-1")) {
+          return new Response("/contrib_service/ttl_1d/uploaded_shot.png", { status: 200 });
+        }
+        if (url.includes("push.clients6.google.com/upload/")) {
+          uploadStarts += 1;
+          return new Response("", { status: 200, headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/finalize-1" } });
+        }
+        if (url.includes("ProcessFile")) {
+          processFileCalls += 1;
+          const inner = JSON.stringify([null, null, null, ["file-id-123"]]);
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "ProcessFile", inner]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          round += 1;
+          return new Response(`[["c","sid-${round}"]]`, { status: 200, headers: { "x-http-session-id": `gsid-${round}` } });
+        }
+        if (url.includes("processSession") && init?.method === "POST") {
+          if (init.body) postedSendBodies.push(String(init.body));
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("processSession")) {
+          if (round === 1) {
+            session.queueToolImage(tempImg, "device_screenshot", "hash-1");
+            session.queueToolImage(missingImg, "device_screenshot", "hash-2");
+            return new Response(channelFrame("c_vis123", "r_vis1", "rc_vis1", "Captured screenshot."), { status: 200 });
+          }
+          return new Response(channelFrame("c_vis123", "r_vis2", "rc_vis2", "The button is aligned."), { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const httpClient = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: fakeFetch });
+      httpClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }, { name: "SAPISID", value: "s", domain: ".google.com" }]);
+      const bootstrap = new BootstrapCache(httpClient);
+      const pool = new GeminiHttpPool(defaultAccounts().accounts, httpClient, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, cfg);
+
+      const chunks: string[] = [];
+      const notices: string[] = [];
+      const res = await driver.runTurn({
+        session,
+        promptText: "Check the screenshot",
+        onChunk: (d) => chunks.push(d),
+        onNotice: (n) => notices.push(typeof n === "string" ? n : n.title),
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("ok");
+      expect(round).toBe(2);
+      expect(uploadStarts).toBe(1);
+      expect(processFileCalls).toBe(1);
+      expect(notices.some((n) => n.includes("Relaying 1 tool image(s) visually"))).toBe(true);
+      expect(res.text).toBe("Captured screenshot.\n\nThe button is aligned.");
+      expect(chunks.join("")).toBe("Captured screenshot.\n\nThe button is aligned.");
+      expect(existsSync(tempImg)).toBe(false);
+      // Follow-up round continues the exact same cid/rid/rcid and mentions tool name
+      const relaySend = decodeURIComponent(postedSendBodies[1] ?? "");
+      expect(relaySend).toContain("c_vis123");
+      expect(relaySend).toContain("r_vis1");
+      expect(relaySend).toContain("device_screenshot");
+
+      session.dispose();
+      pool.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves conversation cursor on cancel and retries transient resolveCustomApp failure after 30s", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-cancel-"));
+    const origNow = Date.now;
+    try {
+      const cfg = defaultConfig();
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      let sfvCalls = 0;
+      let turnNum = 0;
+      const sendBodies: string[] = [];
+      let abortCtrl = new AbortController();
+
+      const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          sfvCalls += 1;
+          if (sfvCalls === 1) return new Response("Transient 500", { status: 500 });
+          const inner = JSON.stringify([[["app999", "https://example.test/mcp", "@GeminiACP", null, null, null, [1, 0], null, null, null, ""]]]);
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", inner]])}\n`, { status: 200 });
+        }
+        if (url.includes("rpcids=PXXNzd")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "PXXNzd", "[null]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          turnNum += 1;
+          return new Response(`[["c","sid-c${turnNum}"]]`, { status: 200, headers: { "x-http-session-id": `gsid-c${turnNum}` } });
+        }
+        if (url.includes("processSession") && init?.method === "POST") {
+          if (init.body && !url.includes("TYPE=terminate")) sendBodies.push(String(init.body));
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("processSession")) {
+          const payload = new Array(43).fill(null);
+          payload[1] = ["c_keepme", `r_keep${turnNum}`];
+          const candidate = new Array(38).fill(null);
+          candidate[0] = `rc_keep${turnNum}`;
+          candidate[1] = [turnNum === 1 ? "Partial..." : "Continued OK"];
+          candidate[8] = [turnNum === 1 ? 1 : 2];
+          payload[4] = [candidate];
+          payload[39] = "e6fa609c3fa255c0";
+          payload[42] = "Neon";
+          const msg = [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+          const f1 = JSON.stringify([[1, msg]]);
+          if (turnNum === 1) {
+            const stream = new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(`${f1.length}\n${f1}`));
+                setTimeout(() => abortCtrl.abort(), 5);
+              },
+            });
+            return new Response(stream, { status: 200 });
+          }
+          const f2 = JSON.stringify([[2, ["close"]]]);
+          return new Response(`${f1.length}\n${f1}${f2.length}\n${f2}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      let fakeTime = 1_700_000_000_000;
+      Date.now = () => fakeTime;
+
+      const httpClient = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: fakeFetch });
+      httpClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }, { name: "SAPISID", value: "s", domain: ".google.com" }]);
+      const bootstrap = new BootstrapCache(httpClient);
+      const pool = new GeminiHttpPool(defaultAccounts().accounts, httpClient, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, cfg);
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfg });
+
+      const r1 = await driver.runTurn({
+        session,
+        promptText: "First",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: abortCtrl.signal,
+      });
+      expect(r1.status).toBe("cancelled");
+      expect(r1.conversationUrl).toContain("keepme");
+      expect(sfvCalls).toBe(1);
+
+      // Advance clock > 30s so null appCache entry expires and retries SFvMZb
+      fakeTime += 31_000;
+      const r2 = await driver.runTurn({
+        session,
+        promptText: "Second",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+      expect(r2.status).toBe("ok");
+      expect(r2.text).toBe("Continued OK");
+      expect(sfvCalls).toBe(2);
+      // Turn 2 must reuse c_keepme preserved from the cancelled turn!
+      const secondTurnSend = sendBodies.map((b) => decodeURIComponent(b)).find((b) => b.includes("Second")) ?? "";
+      expect(secondTurnSend).toContain("c_keepme");
+      expect(secondTurnSend).toContain("custom_mcp__app999");
+
+      session.dispose();
+      pool.dispose();
+    } finally {
+      Date.now = origNow;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("pool clearCooldown and updateQuotaCache auto-recovery restore recovered accounts", () => {
+    const cfg = defaultConfig();
+    const httpClient = new GeminiHttpClient();
+    const bootstrap = new BootstrapCache(httpClient);
+    const pool = new GeminiHttpPool(defaultAccounts().accounts, httpClient, bootstrap, cfg.gemini_http);
+
+    pool.markRateLimited("mualim-pro");
+    expect(pool.isCooledDown("mualim-pro")).toBe(true);
+    expect(pool.clearCooldown("mualim-pro")).toBe(true);
+    expect(pool.clearCooldown("mualim-pro")).toBe(false);
+    expect(pool.isCooledDown("mualim-pro")).toBe(false);
+
+    // Rate-limited again, <= 5% remaining must NOT auto-clear
+    pool.markRateLimited("mualim-pro");
+    pool.updateQuotaCache("mualim-pro", {
+      tierCode: 2,
+      isLimited: false,
+      rawJson: "[]",
+      windows: [{ windowType: "5h", windowCode: 1, usedPercent: 96, remainingPercent: 4, remainingUnits: 96, totalUnits: 2400, resetsAt: null }],
+    });
+    expect(pool.isCooledDown("mualim-pro")).toBe(true);
+
+    // > 5% remaining and !isLimited auto-clears cooldown
+    pool.updateQuotaCache("mualim-pro", {
+      tierCode: 2,
+      isLimited: false,
+      rawJson: "[]",
+      windows: [{ windowType: "5h", windowCode: 1, usedPercent: 20, remainingPercent: 80, remainingUnits: 1920, totalUnits: 2400, resetsAt: null }],
+    });
+    expect(pool.isCooledDown("mualim-pro")).toBe(false);
+    expect(pool.selectCandidates(resolveModelSpec("gemini-neon-high-jio")).map((a) => a.id)).toEqual(["mualim-pro"]);
+    pool.dispose();
+  });
+
+  test("persists rotated cookies for default.json profiles and schedules adaptive hfcr keepalive", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-cookie-"));
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    try {
+      const seedClient = new GeminiHttpClient({ cookiesDir: dir });
+      seedClient.saveProfileCookies("default", [
+        { name: "__Secure-1PSID", value: "seed", domain: ".google.com" },
+        { name: "SAPISID", value: "sapi", domain: ".google.com" },
+      ]);
+
+      const hfcrValues = [240, 15, 5000];
+      let rotateCall = 0;
+      const client = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url: string) => {
+          if (url.includes("RotateCookiesPage")) {
+            return new Response(`<script>init('-1', 658, 0, 0, 600)</script>`, { status: 200 });
+          }
+          if (url.includes("RotateCookies")) {
+            const next = hfcrValues[rotateCall++] ?? 600;
+            return new Response(`)]}'\n[["identity.hfcr", ${next}]]`, {
+              status: 200,
+              headers: { "set-cookie": "__Secure-1PSIDTS=rotated_ts; Domain=.google.com; Path=/; Secure" },
+            });
+          }
+          return new Response("", { status: 200 });
+        },
+      });
+
+      // Profile "pro" loads from default.json, then rotated cookies persist to pro.json
+      expect(client.loadProfileCookies("pro").length).toBe(2);
+      expect(existsSync(join(dir, "pro.json"))).toBe(false);
+      client.mergeSetCookies("pro", ["__Secure-1PSIDTS=merged_val; Domain=.google.com; Path=/"], "accounts.google.com");
+      expect(existsSync(join(dir, "pro.json"))).toBe(true);
+      const saved = JSON.parse(readFileSync(join(dir, "pro.json"), "utf8")) as { cookies: Array<{ name: string; value: string }> };
+      expect(saved.cookies.find((c) => c.name === "__Secure-1PSIDTS")?.value).toBe("merged_val");
+
+      // Adaptive keepalive honors identity.hfcr clamped between 60s and max(intervalSec, 1800)s
+      const scheduled: Array<{ fn: () => void; ms: number }> = [];
+      (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void, ms?: number) => {
+        scheduled.push({ fn, ms: ms ?? 0 });
+        return { unref: () => {} } as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout;
+      (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = (() => {}) as typeof clearTimeout;
+
+      client.startKeepalive(["pro"], 600);
+      expect(scheduled.map((s) => s.ms)).toEqual([600_000]);
+
+      // Tick 1 -> hfcr = 240s
+      scheduled.shift()!.fn();
+      await new Promise((r) => origSetTimeout(r, 10));
+      expect(scheduled.map((s) => s.ms)).toEqual([240_000]);
+
+      // Tick 2 -> hfcr = 15s (clamped up to 60s)
+      scheduled.shift()!.fn();
+      await new Promise((r) => origSetTimeout(r, 10));
+      expect(scheduled.map((s) => s.ms)).toEqual([60_000]);
+
+      // Tick 3 -> hfcr = 5000s (clamped down to 1800s)
+      scheduled.shift()!.fn();
+      await new Promise((r) => origSetTimeout(r, 10));
+      expect(scheduled.map((s) => s.ms)).toEqual([1_800_000]);
+
+      client.dispose();
+    } finally {
+      (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout;
+      (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = origClearTimeout;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("channel cursor parser handles multi-frame buffers, empty-EOF cap, abort safety, and expanded MIME types", async () => {
+    const f1 = JSON.stringify([[1, ["noop"]]]);
+    const f2 = JSON.stringify([[2, ["noop"]]]);
+    const partial = `99\n[[3,["incomplete"`;
+    const buf = `)]}'\n\n  ${f1.length}\n${f1}   ${f2.length}\n${f2}\n${partial}`;
+    const drained = drainChannelFrames(buf);
+    expect(drained.items.map((i) => i.id)).toEqual([1, 2]);
+    expect(drained.rest).toBe(partial);
+    expect(drained.done).toBe(false);
+
+    // Consecutive empty EOFs cap at 3 instead of spinning forever
+    let emptyGets = 0;
+    const httpClient = new GeminiHttpClient({
+      fetchImpl: async (url: string) => {
+        if (url.includes("CVER=22")) {
+          return new Response(`[["c","sid-eof"]]`, { status: 200, headers: { "x-http-session-id": "gsid-eof" } });
+        }
+        emptyGets += 1;
+        return new Response("", { status: 200 });
+      },
+    });
+    const bootstrap = new BootstrapCache(httpClient);
+    const channel = new ProcessSessionChannel(
+      httpClient,
+      bootstrap,
+      { snlm0e: "a", cfb2h: "b", fdrfje: "c", hl: "en", userIndex: 0, fetchedAtMs: Date.now() },
+      { id: "acc", profile: "pro", user_index: 0, tier: "pro" },
+      { modelHash: "e6fa609c3fa255c0", modelMode: 3, thinkingLevel: "high", requestId: "req-eof" },
+    );
+    await channel.open();
+    await expect(channel.readRecords(() => {})).rejects.toThrow(/consecutive empty responses/);
+    expect(emptyGets).toBe(3);
+
+    // Expanded MIME_BY_EXT coverage
+    expect(mimeForFile("icon.svg")).toBe("image/svg+xml");
+    expect(mimeForFile("pic.bmp")).toBe("image/bmp");
+    expect(mimeForFile("photo.avif")).toBe("image/avif");
+    expect(mimeForFile("spec.docx")).toBe("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    expect(mimeForFile("sheet.xlsx")).toBe("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    expect(mimeForFile("deck.pptx")).toBe("application/vnd.openxmlformats-officedocument.presentationml.presentation");
+    expect(mimeForFile("config.yaml")).toBe("text/yaml");
+    expect(mimeForFile("config.yml")).toBe("text/yaml");
+    expect(mimeForFile("feed.xml")).toBe("application/xml");
+    expect(mimeForFile("main.go")).toBe("text/plain");
+    expect(mimeForFile("lib.rs")).toBe("text/plain");
+    expect(mimeForFile("App.java")).toBe("text/plain");
+    expect(mimeForFile("main.dart")).toBe("text/plain");
+    expect(mimeForFile("Main.kt")).toBe("text/plain");
+    expect(mimeForFile("run.sh")).toBe("text/x-shellscript");
+    expect(mimeForFile("schema.sql")).toBe("text/plain");
+    expect(mimeForFile("app.css")).toBe("text/css");
+    expect(mimeForFile("theme.scss")).toBe("text/x-scss");
+    expect(attachmentTypeFor(mimeForFile("main.dart"), "main.dart")).toBe(16);
+    expect(attachmentTypeFor(mimeForFile("theme.scss"), "theme.scss")).toBe(16);
+  });
+
+  test("sanitizeGeminiMarkdown unwraps google search wrappers around t3-thread links and driver suppresses mid-stream mcpTool notices", async () => {
+    const mangled =
+      "See [Track 1](https://www.google.com/search?q=t3-thread://v2/env-1/thread:delegated-task:command%253Amcp%253Aabc) and [Bridge](https://www.google.com/search?q=t3-thread://v2/env-1/c1cb2c0a).";
+    expect(sanitizeGeminiMarkdown(mangled)).toBe(
+      "See [Track 1](t3-thread://v2/env-1/thread:delegated-task:command%3Amcp%3Aabc) and [Bridge](t3-thread://v2/env-1/c1cb2c0a).",
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), "gemini-mcp-notice-"));
+    try {
+      const cfg = defaultConfig("sec");
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      const fakeFetch = async (url: string): Promise<Response> => {
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-n1"]]`, { status: 200, headers: { "x-http-session-id": "gsid-n1" } });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          const makeFrame = (text: string, phase: number) => {
+            const payload = new Array(43).fill(null);
+            payload[1] = ["c_noticetest", "r_n1"];
+            const candidate = new Array(38).fill(null);
+            candidate[0] = "rc_n1";
+            candidate[1] = [text];
+            candidate[8] = [phase];
+            payload[4] = [candidate];
+            payload[24] = [["custom_mcp__app1", "delegate_task"]];
+            payload[39] = "e6fa609c3fa255c0";
+            payload[42] = "Neon";
+            return [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+          };
+          const f1 = JSON.stringify([[1, makeFrame("Part 1 [Link](https://www.google.com/search?q=t3-thread://v2/e/t1) ", 1)]]);
+          const f2 = JSON.stringify([[2, makeFrame("Part 1 [Link](https://www.google.com/search?q=t3-thread://v2/e/t1) Part 2.", 2)]]);
+          const f3 = JSON.stringify([[3, ["close"]]]);
+          return new Response(`${f1.length}\n${f1}${f2.length}\n${f2}${f3.length}\n${f3}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const httpClient = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: fakeFetch });
+      httpClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }, { name: "SAPISID", value: "s", domain: ".google.com" }]);
+      const bootstrap = new BootstrapCache(httpClient);
+      const pool = new GeminiHttpPool(defaultAccounts().accounts, httpClient, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, cfg);
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfg });
+
+      const chunks: string[] = [];
+      const notices: string[] = [];
+      const res = await driver.runTurn({
+        session,
+        promptText: "Run",
+        onChunk: (d) => chunks.push(d),
+        onNotice: (n) => notices.push(typeof n === "string" ? n : n.title),
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("ok");
+      expect(chunks.join("")).toBe("Part 1 [Link](t3-thread://v2/e/t1) Part 2.");
+      expect(notices.filter((n) => n.startsWith("MCP tool:"))).toEqual([]);
+      session.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

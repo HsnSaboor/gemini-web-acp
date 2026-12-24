@@ -150,6 +150,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         if (ctx.signal?.aborted) throw new Error("Aborted");
         const res = await deps.userMcp.callTool(serverName, toolName, toolArgs, {
           timeoutMs: Math.min(timeoutMs, 25_000),
+          signal: ctx.signal,
         });
         return unwrapToolResult(res, collectedImages);
       };
@@ -221,7 +222,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         serverName: string,
       ): Promise<{ server: string; ok: boolean; tools: UserMcpToolSpec[]; error?: string }> => {
         try {
-          const list = await deps.userMcp.listTools(serverName, { timeoutMs: 15_000 });
+          const list = await deps.userMcp.listTools(serverName, { timeoutMs: 15_000, signal: ctx.signal });
           return { server: serverName, ok: true, tools: list };
         } catch (err) {
           return { server: serverName, ok: false, tools: [], error: redactSecrets(String(err)) };
@@ -425,16 +426,24 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         if (!pathOrBase64) throw new Error("image() requires a file path or base64 data");
         let b64 = pathOrBase64;
         let mime = mimeType ?? "image/png";
-        const maybePath = resolveFsPath(pathOrBase64, ctx.cwd);
-        if (existsSync(maybePath)) {
-          assertPathAllowed(maybePath, ctx.cwd);
-          b64 = readFileSync(maybePath).toString("base64");
-          mime = mimeType ?? EXT_MIME[extname(maybePath).toLowerCase()] ?? "image/png";
-        } else if (pathOrBase64.startsWith("data:")) {
+        if (pathOrBase64.startsWith("data:")) {
           const m = /^data:([^;]+);base64,(.+)$/.exec(pathOrBase64);
           if (m?.[1] && m[2]) {
             mime = m[1];
             b64 = m[2];
+          }
+        } else if (!pathOrBase64.includes("\n") && pathOrBase64.length < 1024) {
+          const maybePath = resolveFsPath(pathOrBase64, ctx.cwd);
+          let fileExists = false;
+          try {
+            fileExists = existsSync(maybePath);
+          } catch {
+            fileExists = false;
+          }
+          if (fileExists) {
+            assertPathAllowed(maybePath, ctx.cwd);
+            b64 = readFileSync(maybePath).toString("base64");
+            mime = mimeType ?? EXT_MIME[extname(maybePath).toLowerCase()] ?? "image/png";
           }
         }
         collectedImages.push({ data: b64, mimeType: mime });
@@ -448,11 +457,13 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         error: (...a: unknown[]) => logs.push("[error] " + a.map(formatAny).join(" ")),
       };
 
+      let finished = false;
       const activeScriptTimers = new Set<ReturnType<typeof setTimeout>>();
       const trackedSetTimeout = (fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+        if (finished) return 0 as unknown as ReturnType<typeof setTimeout>;
         const t = setTimeout(() => {
           activeScriptTimers.delete(t);
-          fn(...rest);
+          if (!finished) fn(...rest);
         }, ms);
         activeScriptTimers.add(t);
         return t;
@@ -537,6 +548,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         const logPrefix = logs.length > 0 ? `Logs before error:\n${logs.join("\n")}\n\n` : "";
         return textResult(redactSecrets(`${logPrefix}codemode error: ${msg}`), true);
       } finally {
+        finished = true;
         if (timer) clearTimeout(timer);
         for (const t of activeScriptTimers) clearTimeout(t);
         activeScriptTimers.clear();

@@ -7,6 +7,7 @@ import { buildModelExtensionHeader, nextReqId } from "./rpc.ts";
 export const CHANNEL_URL = "https://geminiweb-pa.clients6.google.com/v1/processSession";
 export const CHANNEL_COMMITTED = "response_committed";
 const CHANNEL_END_MESSAGE: unknown[] = [null, null, null, [1]];
+const MAX_CONSECUTIVE_EMPTY_EOFS = 3;
 
 export interface ChannelRecord {
   kind: "payload" | "end" | "bard_error" | "status_error";
@@ -127,26 +128,58 @@ export function parseChannelContent(content: unknown): { records: ChannelRecord[
 }
 
 export function drainChannelFrames(buffer: string): ChannelFrameResult {
-  let rest = buffer;
+  let pos = 0;
+  const len = buffer.length;
   const items: Array<{ id: number; content: unknown }> = [];
   let done = false;
-  while (true) {
-    rest = rest.replace(/^\s+/, "");
-    if (rest.startsWith(")]}'")) {
-      const nl = rest.indexOf("\n");
-      rest = nl >= 0 ? rest.slice(nl + 1) : "";
+  while (pos < len) {
+    while (pos < len) {
+      const code = buffer.charCodeAt(pos);
+      if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11) {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+    if (pos >= len) break;
+
+    if (buffer.startsWith(")]}'", pos)) {
+      const nl = buffer.indexOf("\n", pos);
+      pos = nl >= 0 ? nl + 1 : len;
       continue;
     }
-    const prefix = /^(\d+)\s*/.exec(rest);
-    if (!prefix) break;
-    const bodyStart = prefix[0].length;
-    if (bodyStart >= rest.length) break;
+
+    const numStart = pos;
+    while (pos < len) {
+      const code = buffer.charCodeAt(pos);
+      if (code >= 48 && code <= 57) pos += 1;
+      else break;
+    }
+    if (pos === numStart) {
+      pos = numStart;
+      break;
+    }
+
+    let bodyStart = pos;
+    while (bodyStart < len) {
+      const code = buffer.charCodeAt(bodyStart);
+      if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11) {
+        bodyStart += 1;
+      } else {
+        break;
+      }
+    }
+    if (bodyStart >= len) {
+      pos = numStart;
+      break;
+    }
+
     let depth = 0;
     let inString = false;
     let escaped = false;
     let endIndex = -1;
-    for (let i = bodyStart; i < rest.length; i += 1) {
-      const ch = rest[i]!;
+    for (let i = bodyStart; i < len; i += 1) {
+      const ch = buffer[i]!;
       if (inString) {
         if (escaped) escaped = false;
         else if (ch === "\\") escaped = true;
@@ -163,9 +196,12 @@ export function drainChannelFrames(buffer: string): ChannelFrameResult {
         }
       }
     }
-    if (endIndex < 0) break;
-    const raw = rest.slice(bodyStart, endIndex);
-    rest = rest.slice(endIndex);
+    if (endIndex < 0) {
+      pos = numStart;
+      break;
+    }
+    const raw = buffer.slice(bodyStart, endIndex);
+    pos = endIndex;
     let frame: unknown;
     try {
       frame = JSON.parse(raw);
@@ -181,7 +217,7 @@ export function drainChannelFrames(buffer: string): ChannelFrameResult {
       if (parsed.done) done = true;
     }
   }
-  return { items, rest, done };
+  return { items, rest: pos > 0 ? buffer.slice(pos) : buffer, done };
 }
 
 export function parseChannelFrameItems(buffer: string): {
@@ -367,7 +403,11 @@ export class ProcessSessionChannel {
     onRecord: (record: ChannelRecord) => void | Promise<void>,
     signal?: AbortSignal,
   ): Promise<void> {
+    let consecutiveEmptyEofs = 0;
     while (true) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
+      }
       const query =
         `gsessionid=${encodeURIComponent(this.gsessionid)}&VER=8&RID=rpc` +
         `&SID=${encodeURIComponent(this.sid)}&AID=${this.aid}&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`;
@@ -378,29 +418,63 @@ export class ProcessSessionChannel {
       }
       const reader = res.body?.getReader();
       if (!reader) throw new Error("processSession response had no body");
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const parsed = parseChannelFrameItems(buffer);
-        buffer = parsed.rest;
-        for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
-        for (const record of parsed.records) {
-          await onRecord(record);
-          if (record.kind === "payload") {
-            const token = jspbString(record.payload, 25);
-            if (token === CHANNEL_COMMITTED) await this.end(signal);
-          }
+      const onAbort = () => {
+        void reader.cancel().catch(() => {});
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
         }
-        if (parsed.done) return;
+        signal.addEventListener("abort", onAbort, { once: true });
       }
-      if (buffer.trim()) {
-        const parsed = parseChannelFrameItems(buffer);
-        for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
-        for (const record of parsed.records) await onRecord(record);
-        if (parsed.done) return;
+      let receivedAnyFrame = false;
+      try {
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parsed = parseChannelFrameItems(buffer);
+          buffer = parsed.rest;
+          if (parsed.items.length > 0 || parsed.records.length > 0) {
+            receivedAnyFrame = true;
+          }
+          for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
+          for (const record of parsed.records) {
+            await onRecord(record);
+            if (record.kind === "payload") {
+              const token = jspbString(record.payload, 25);
+              if (token === CHANNEL_COMMITTED) await this.end(signal);
+            }
+          }
+          if (parsed.done) return;
+        }
+        if (buffer.trim()) {
+          const parsed = parseChannelFrameItems(buffer);
+          if (parsed.items.length > 0 || parsed.records.length > 0) {
+            receivedAnyFrame = true;
+          }
+          for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
+          for (const record of parsed.records) await onRecord(record);
+          if (parsed.done) return;
+        }
+      } finally {
+        if (signal) signal.removeEventListener("abort", onAbort);
+      }
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
+      }
+      if (receivedAnyFrame) {
+        consecutiveEmptyEofs = 0;
+      } else {
+        consecutiveEmptyEofs += 1;
+        if (consecutiveEmptyEofs >= MAX_CONSECUTIVE_EMPTY_EOFS) {
+          throw new Error(
+            `processSession stream closed after ${consecutiveEmptyEofs} consecutive empty responses`,
+          );
+        }
       }
     }
   }

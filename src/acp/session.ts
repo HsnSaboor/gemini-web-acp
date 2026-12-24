@@ -474,8 +474,16 @@ export class SessionContext implements McpSessionLike {
   }
 
   setThinkingLevel(level: string): ThinkingLevel {
-    this.thinkingLevel = resolveThinkingLevel(level);
+    const next = resolveThinkingLevel(level);
+    if (next !== this.thinkingLevel) {
+      this.thinkingLevel = next;
+      this.appliedTabState = null;
+    }
     return this.thinkingLevel;
+  }
+
+  getContextWindowLimit(): number {
+    return this.model.tier === "free" ? 32_768 : 1_048_576;
   }
 
   toThinkingConfigOption() {
@@ -565,7 +573,7 @@ export class SessionContext implements McpSessionLike {
     this.pendingHandoffReason = null;
     this.clearSlots();
     this.pendingCompactionSummary = summary;
-    this.cumulativeContextTokens = countTokens(summary);
+    this.cumulativeContextTokens = Math.min(this.getContextWindowLimit(), countTokens(summary));
   }
 
   queueToolImage(filePath: string, toolName: string, hash: string): boolean {
@@ -721,8 +729,9 @@ export class SessionContext implements McpSessionLike {
       const now = Date.now();
       if (this.activeTurn.mcpCallCount % 3 === 0 || now - this.lastLiveUsageEmitAt >= 5000) {
         this.lastLiveUsageEmitAt = now;
+        const contextLimit = this.getContextWindowLimit();
         const liveUsed = Math.min(
-          1_048_576,
+          contextLimit,
           this.cumulativeContextTokens +
             this.activeTurn.promptTokens +
             this.activeTurn.mcpResultTokens +
@@ -731,7 +740,7 @@ export class SessionContext implements McpSessionLike {
         this.emitUpdate?.(this.sessionId, {
           sessionUpdate: "usage_update",
           used: Math.floor(liveUsed),
-          size: 1_048_576,
+          size: contextLimit,
           cost: { amount: 0, currency: "USD" },
         });
       }
@@ -880,6 +889,8 @@ export class SessionContext implements McpSessionLike {
   dispose(): void {
     this.cancel();
     this.cleanupPendingImages();
+    this.preEditByToolCall.clear();
+    this.conversationSlots.clear();
     this.codemodeStore.clear();
     this.permissionDecisions.clear();
     this.userMcp.dispose();

@@ -91,7 +91,7 @@ export class StreamableHttpMcpClient {
     this.url = opts.url;
     this.staticHeaders = { ...(opts.headers ?? {}) };
     this.clientName = opts.clientName ?? "gemini-web-acp";
-    this.clientVersion = opts.clientVersion ?? "0.1.0";
+    this.clientVersion = opts.clientVersion ?? "2.0.0";
     this.protocolVersion = opts.protocolVersion ?? "2025-06-18";
     this.logTag = opts.logTag ?? "mcp-http-client";
   }

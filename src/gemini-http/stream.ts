@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { buildContextHandoffBlock, type SessionHistoryMessage } from "../acp/handoff.ts";
 import type { NoticePayload, PromptExecutor, PromptTurnResult } from "../acp/server.ts";
@@ -28,17 +28,30 @@ import {
 } from "./custom-mcp.ts";
 import type { GeminiHttpPool } from "./pool.ts";
 import { buildModelExtensionHeader, nextReqId } from "./rpc.ts";
-import { computeStreamDelta } from "./markdown.ts";
+import { computeStreamDelta, sanitizeGeminiMarkdown } from "./markdown.ts";
 import { attachmentPayload, uploadPath, type UploadedAttachment } from "./upload.ts";
 
-export const CHAT_MODE_PREAMBLE =
-  "SYSTEM RULE (Chat Mode — MCP-first, Native Search/YouTube Allowed): Use connected @GeminiACP MCP tools (`read`, `read_files`, `edit`, `write`, `bash`, `grep`, `find`, `ls`, `codemode`) for all repository reads, edits, git operations, and local tests. Use `html_preview` then `html_render` for inline T3 visuals. Format replies in clean GitHub-Flavored Markdown.";
+export const CHAT_MODE_PREAMBLE = [
+  "SYSTEM RULE (Chat Mode — MCP-First, Native Search/YouTube Allowed):",
+  "- ALWAYS prefer connected @GeminiACP MCP tools over Gemini Web's overlapping native tools: use `read`, `read_files`, `edit`, `write`, `bash`, `bash_poll`, `bash_kill`, `grep`, `find`, `ls` instead of Google's cloud microVM or Google Drive/Workspace; use `html_preview` -> `html_render` instead of Gemini Canvas / Dynamic View / Generative UI; use `preview_*` instead of Gemini's built-in browser; use `device_*` for mobile simulators/emulators and `orchestrator_capabilities` / `delegate_task` / `t3_thread_*` for subagents and threads.",
+  "- Use `codemode` to batch multiple tool calls in parallel or invoke configured Pi MCP servers (`tools.<ns>.<tool>`).",
+  "- Native **Google Search** and **YouTube Search** ARE allowed whenever live web or video lookup is needed.",
+  "- Format replies in clean GitHub-Flavored Markdown (headings, tables, fenced code blocks, and links; keep `t3-thread://` links verbatim).",
+].join("\n");
 
-export const TASK_MODE_GUARDRAIL =
-  "SYSTEM RULE (Task Mode — Split-Brain Guardrail): ALWAYS use connected @GeminiACP MCP tools (`read`, `read_files`, `edit`, `write`, `bash`, `grep`, `find`, `ls`, `codemode`) for repository files, edits, git operations, and local tests. NEVER save project changes in Google's cloud microVM or Drive. Use `html_preview` then `html_render` for inline T3 visuals.";
+export const TASK_MODE_GUARDRAIL = [
+  "SYSTEM RULE (Task Mode — Split-Brain Guardrail):",
+  "- ALWAYS use connected @GeminiACP MCP tools (`read`, `read_files`, `edit`, `write`, `bash`, `bash_poll`, `bash_kill`, `grep`, `find`, `ls`) for all repository files, edits, git operations, and local tests. NEVER save or execute project changes in Google's cloud microVM or Google Drive/Workspace.",
+  "- Override ALL overlapping Gemini Web native tools: use `html_preview` -> `html_render` instead of Gemini Canvas / Dynamic View / Generative UI; use `preview_*` instead of Gemini's built-in browser; use `device_*` for simulators/emulators; use `orchestrator_capabilities`, `delegate_task`, and `t3_thread_*` for delegation and thread management.",
+  "- Use `codemode` to batch multiple tool calls or invoke configured Pi MCP servers (`tools.<ns>.<tool>`).",
+  "- Native **Google Search** and **YouTube Search** ARE allowed whenever live web or video lookup is needed.",
+  "- Format replies in clean GitHub-Flavored Markdown (headings, tables, fenced code blocks, and links; keep `t3-thread://` links verbatim).",
+].join("\n");
 
 const NEON_MODEL_ID = "e6fa609c3fa255c0";
 const HELIUM_MODEL_ID = "56fdd199312815e2";
+const MAX_VISUAL_RELAYS = 2;
+const NULL_APP_CACHE_TTL_MS = 30_000;
 
 export interface ConversationCursor {
   cid: string;
@@ -345,7 +358,7 @@ export function buildProcessSessionInner(params: {
 
 export class GeminiHttpDriver implements PromptExecutor {
   private readonly cursors = new Map<string, ConversationCursor>();
-  private readonly appCache = new Map<string, { app: CustomMcpApp | null; allowed: boolean }>();
+  private readonly appCache = new Map<string, { app: CustomMcpApp | null; allowed: boolean; cachedAt: number }>();
   private readonly taskOnboarded = new Map<string, boolean>();
   private readonly fallbackDriver: ArdiaFallbackDriver | null;
   private calibration: DevmodeCalibration | null;
@@ -408,7 +421,9 @@ export class GeminiHttpDriver implements PromptExecutor {
 
   private async resolveCustomApp(account: AccountEntry): Promise<CustomMcpApp | null> {
     const cached = this.appCache.get(account.id);
-    if (cached) return cached.app;
+    if (cached && (cached.app !== null || Date.now() - cached.cachedAt < NULL_APP_CACHE_TTL_MS)) {
+      return cached.app;
+    }
     const mention = this.config.mcp.devmode_app_mention;
     try {
       const apps = await listCustomMcpApps(this.client, this.bootstrap, account);
@@ -422,11 +437,11 @@ export class GeminiHttpDriver implements PromptExecutor {
           logStderr("gemini-http", `Custom MCP permission sync failed for ${account.id}: ${String(err)}`);
         }
       }
-      this.appCache.set(account.id, { app, allowed });
+      this.appCache.set(account.id, { app, allowed, cachedAt: Date.now() });
       return app;
     } catch (err) {
       logStderr("gemini-http", `Custom MCP discovery failed for ${account.id}: ${String(err)}`);
-      this.appCache.set(account.id, { app: null, allowed: false });
+      this.appCache.set(account.id, { app: null, allowed: false, cachedAt: Date.now() });
       return null;
     }
   }
@@ -641,315 +656,503 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
     }
 
-    const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const inner = buildProcessSessionInner({
-      prompt: composedPrompt,
-      language: wiz.hl || "en",
-      cid: cursor?.cid,
-      rid: cursor?.rid,
-      rcid: cursor?.rcid,
-      customApp,
-      taskMode,
-      mode: session.interactionMode,
-      thinkingLevel: session.thinkingLevel,
-      modelMode: this.modelModeFor(session),
-      requestId,
-      attachments,
-    });
     const modelHash = this.modelHashFor(session);
-    const channel = new ProcessSessionChannel(this.client, this.bootstrap, wiz, account, {
-      modelHash,
-      modelMode: this.modelModeFor(session),
-      thinkingLevel: session.thinkingLevel,
-      requestId,
-      calibrationHeader:
-        this.calibration?.modelHeaderName === "x-goog-ext-525001261-jspb"
-          ? this.calibration.modelHeaderValue
-          : undefined,
-    });
+    const modelMode = this.modelModeFor(session);
+    const calibrationHeader =
+      this.calibration?.modelHeaderName === "x-goog-ext-525001261-jspb"
+        ? this.calibration.modelHeaderValue
+        : undefined;
 
     // Long-running Task turns must never be cut off by an absolute timer.
     // Requests run until the caller cancels (session/cancel) or the network returns.
 
-    let fullText = "";
-    let fullThought = "";
+    let accumulatedText = "";
     let latestTitle: string | null = null;
     let latestCursor: ConversationCursor | null = cursor;
     let seenModelHash: string | null = null;
     let seenModelName: string | null = null;
-    let limitNotice: string | null = null;
-    let failureReply = false;
-    let parseError: string | null = null;
-    let bardCode: number | null = null;
-    let statusError: { message: string; httpStatus?: number } | null = null;
     const collectedMedia = new Set<string>();
 
-    const consumeFrame = (frame: ParsedStreamFrame) => {
-      if (frame.controlToken) {
-        latestCursor = {
-          cid: frame.cid ?? latestCursor?.cid ?? "",
-          rid: frame.rid ?? latestCursor?.rid ?? "",
-          rcid: frame.rcid ?? latestCursor?.rcid ?? "",
-          controlToken: frame.controlToken,
+    type RoundOutcome =
+      | {
+          ok: true;
+          text: string;
+          thought: string;
+          title: string | null;
+          cursor: ConversationCursor | null;
+          modelHash: string | null;
+          modelName: string | null;
+          media: string[];
+        }
+      | { ok: false; result: PromptTurnResult };
+
+    const runRound = async (roundOpts: {
+      prompt: string;
+      startCursor: ConversationCursor | null;
+      roundAttachments: UploadedAttachment[];
+      acceptTerms: boolean;
+      isRelay: boolean;
+    }): Promise<RoundOutcome> => {
+      const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const inner = buildProcessSessionInner({
+        prompt: roundOpts.prompt,
+        language: wiz.hl || "en",
+        cid: roundOpts.startCursor?.cid,
+        rid: roundOpts.startCursor?.rid,
+        rcid: roundOpts.startCursor?.rcid,
+        customApp,
+        taskMode,
+        mode: session.interactionMode,
+        thinkingLevel: session.thinkingLevel,
+        modelMode,
+        requestId,
+        attachments: roundOpts.roundAttachments,
+      });
+      const channel = new ProcessSessionChannel(this.client, this.bootstrap, wiz, account, {
+        modelHash,
+        modelMode,
+        thinkingLevel: session.thinkingLevel,
+        requestId,
+        calibrationHeader,
+      });
+
+      let roundText = "";
+      let roundThought = "";
+      let roundTitle: string | null = null;
+      let roundCursor: ConversationCursor | null = roundOpts.startCursor;
+      let roundModelHash: string | null = null;
+      let roundModelName: string | null = null;
+      let limitNotice: string | null = null;
+      let parseError: string | null = null;
+      let bardCode: number | null = null;
+      let statusError: { message: string; httpStatus?: number } | null = null;
+      let hasEmittedAnswerText = false;
+      let insertedSeparator = false;
+      const needsSeparator = roundOpts.isRelay && accumulatedText.length > 0;
+      const roundMedia: string[] = [];
+
+      const combinedText = () =>
+        accumulatedText && roundText ? `${accumulatedText}\n\n${roundText}` : accumulatedText || roundText;
+
+      const consumeFrame = (frame: ParsedStreamFrame) => {
+        if (frame.controlToken) {
+          roundCursor = {
+            cid: frame.cid ?? roundCursor?.cid ?? "",
+            rid: frame.rid ?? roundCursor?.rid ?? "",
+            rcid: frame.rcid ?? roundCursor?.rcid ?? "",
+            controlToken: frame.controlToken,
+          };
+        } else if (frame.cid || frame.rid || frame.rcid) {
+          roundCursor = {
+            cid: frame.cid ?? roundCursor?.cid ?? "",
+            rid: frame.rid ?? roundCursor?.rid ?? "",
+            rcid: frame.rcid ?? roundCursor?.rcid ?? "",
+            controlToken: roundCursor?.controlToken,
+          };
+        }
+        if (frame.title) roundTitle = frame.title;
+        if (frame.modelHash) roundModelHash = frame.modelHash;
+        if (frame.modelName) roundModelName = frame.modelName;
+        if (frame.limitNotice) limitNotice = frame.limitNotice;
+        if (frame.confirmCardError) parseError = frame.confirmCardError;
+        // Do NOT emit params.onNotice for frame.mcpTool: our MCP server already emits
+        // native ACP tool_call/tool_call_update cards, and emitting mid-stream notices
+        // during processSession splits T3 Code's final assistant message inside the
+        // collapsed work-log timeline.
+        for (const m of frame.mediaUrls) roundMedia.push(m);
+        if (frame.thoughtText && frame.thoughtText !== roundThought) {
+          const delta = computeStreamDelta(roundThought, frame.thoughtText);
+          roundThought = frame.thoughtText;
+          if (delta && !hasEmittedAnswerText && !signal.aborted) {
+            params.onThought?.(delta);
+          }
+        }
+        if (frame.text) {
+          const cleanText = sanitizeGeminiMarkdown(frame.text);
+          if (cleanText !== roundText) {
+            const delta = computeStreamDelta(roundText, cleanText);
+            roundText = cleanText;
+            if (delta && !signal.aborted) {
+              hasEmittedAnswerText = true;
+              if (needsSeparator && !insertedSeparator) {
+                insertedSeparator = true;
+                params.onChunk("\n\n");
+              }
+              params.onChunk(delta);
+            }
+          }
+        }
+      };
+
+      try {
+        await channel.open(signal);
+        const configMessage = [
+          [
+            [1, modelHash, wiz.hl || "en", requestId],
+            0,
+            null,
+            null,
+            null,
+            null,
+            null,
+            [null, null, null, null, [inner, null, null, 1]],
+          ],
+        ];
+        const inputMessage = [null, [1, null, null, null, null, null, null, null, [roundOpts.prompt]]];
+        await channel.send([configMessage, inputMessage], signal);
+
+        if (roundOpts.acceptTerms) {
+          try {
+            await acceptTaskTerms({
+              client: this.client,
+              bootstrap: this.bootstrap,
+              account,
+              language: wiz.hl || "en",
+              termsToken: wiz.termsToken ?? "",
+            });
+          } catch (err) {
+            logStderr("gemini-http", `Task terms acceptance failed on ${account.id}: ${String(err)}`);
+          }
+        }
+
+        let finished = false;
+        await channel.readRecords(async (record: ChannelRecord) => {
+          if (finished) return;
+          if (record.kind === "bard_error") {
+            bardCode = record.bardCode ?? null;
+            return;
+          }
+          if (record.kind === "status_error") {
+            statusError = { message: record.error ?? "processSession status error", httpStatus: record.httpStatus };
+            finished = true;
+            return;
+          }
+          if (record.kind === "end") {
+            if (!record.payload) finished = true;
+            return;
+          }
+          if (record.kind === "payload" && record.payload) {
+            consumeFrame(parseProcessSessionPayload(record.payload));
+          }
+        }, signal);
+      } catch (err) {
+        if (signal.aborted) {
+          if (roundCursor?.cid) {
+            this.cursors.set(cKey, roundCursor);
+          }
+          if (roundCursor?.cid && roundCursor.rid && roundCursor.controlToken) {
+            void cancelGeneration({
+              client: this.client,
+              bootstrap: this.bootstrap,
+              account,
+              cid: roundCursor.cid,
+              rid: roundCursor.rid,
+              controlToken: roundCursor.controlToken,
+            }).catch(() => {});
+          }
+          await Promise.race([
+            Promise.allSettled([channel.end(), channel.terminate()]),
+            new Promise((resolve) => setTimeout(resolve, 3000)),
+          ]);
+          return {
+            ok: false,
+            result: {
+              text: combinedText(),
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "cancelled",
+              driver: "http_utls",
+              submittedToGemini: true,
+              conversationUrl: roundCursor?.cid
+                ? conversationUrlFromCid(account.user_index, roundCursor.cid)
+                : session.conversationUrl,
+            },
+          };
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        logStderr("gemini-http", `processSession error on ${account.id}: ${errMsg}`);
+        await channel.end().catch(() => {});
+        await channel.terminate().catch(() => {});
+        if (/HTTP 429/.test(errMsg)) {
+          const snap = await this.pool.captureAccountUsage(account, "rate_limit");
+          this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
+          return {
+            ok: false,
+            result: {
+              text: combinedText() || `Account ${account.id} returned HTTP 429 rate limit.`,
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "rate_limited",
+              driver: "http_utls",
+              errorMessage: `HTTP 429 on ${account.id}`,
+            },
+          };
+        }
+        if (/HTTP (401|403)/.test(errMsg)) {
+          this.bootstrap.invalidate(account);
+          return {
+            ok: false,
+            result: {
+              text: `Authentication rejected for ${account.id}. Run "gemini-web-acp import-cookies".`,
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "error",
+              driver: "http_utls",
+              errorMessage: errMsg,
+            },
+          };
+        }
+        return {
+          ok: false,
+          result: {
+            text: combinedText() || errMsg,
+            accountId: account.id,
+            accountTier: account.tier,
+            status: "error",
+            driver: "http_utls",
+            errorMessage: errMsg,
+            submittedToGemini: Boolean(roundCursor?.rid),
+          },
         };
-      } else if (frame.cid || frame.rid || frame.rcid) {
-        latestCursor = {
-          cid: frame.cid ?? latestCursor?.cid ?? "",
-          rid: frame.rid ?? latestCursor?.rid ?? "",
-          rcid: frame.rcid ?? latestCursor?.rcid ?? "",
-          controlToken: latestCursor?.controlToken,
+      }
+
+      if (statusError) {
+        const message = (statusError as { message: string }).message;
+        const httpStatus = (statusError as { httpStatus?: number }).httpStatus;
+        if (httpStatus === 401 || httpStatus === 403) this.bootstrap.invalidate(account);
+        return {
+          ok: false,
+          result: {
+            text: message,
+            accountId: account.id,
+            accountTier: account.tier,
+            status: httpStatus === 401 || httpStatus === 403 ? "error" : "schema_drift",
+            driver: "http_utls",
+            errorMessage: message,
+          },
         };
       }
-      if (frame.title) latestTitle = frame.title;
-      if (frame.modelHash) seenModelHash = frame.modelHash;
-      if (frame.modelName) seenModelName = frame.modelName;
-      if (frame.limitNotice) limitNotice = frame.limitNotice;
-      if (frame.failureReply) failureReply = true;
-      if (frame.confirmCardError) parseError = frame.confirmCardError;
-      if (frame.mcpTool) {
-        params.onNotice({ severity: "info", title: `MCP tool: ${frame.mcpTool}` });
+
+      if (parseError) {
+        return {
+          ok: false,
+          result: {
+            text: parseError,
+            accountId: account.id,
+            accountTier: account.tier,
+            status: "error",
+            driver: "http_utls",
+            errorMessage: parseError,
+          },
+        };
       }
-      for (const m of frame.mediaUrls) collectedMedia.add(m);
-      if (frame.thoughtText && frame.thoughtText !== fullThought) {
-        const delta = computeStreamDelta(fullThought, frame.thoughtText);
-        fullThought = frame.thoughtText;
-        if (delta) params.onThought?.(delta);
+
+      if (bardCode !== null) {
+        const code = bardCode;
+        if ([1030, 1036, 1037, 1068, 1095].includes(code)) {
+          const snap = await this.pool.captureAccountUsage(account, "rate_limit");
+          this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
+          return {
+            ok: false,
+            result: {
+              text: combinedText() || `Account ${account.id} hit usage limit (${code}).`,
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "rate_limited",
+              driver: "http_utls",
+              submittedToGemini: true,
+              errorMessage: `Usage limit on ${account.id} (${code})`,
+            },
+          };
+        }
+        if (code === 1033) {
+          return {
+            ok: false,
+            result: {
+              text: "Gemini Web account failed trust verification (1033).",
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "error",
+              driver: "http_utls",
+              errorMessage: "Account trust verification failed (1033)",
+            },
+          };
+        }
+        if (code === 1097) {
+          this.cursors.delete(cKey);
+          return {
+            ok: false,
+            result: {
+              text: "Gemini Web conversation expired (1097); retry starts a fresh conversation.",
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "error",
+              driver: "http_utls",
+              errorMessage: "Conversation expired (1097)",
+            },
+          };
+        }
+        return {
+          ok: false,
+          result: {
+            text: combinedText() || `Gemini Web returned error ${code}.`,
+            accountId: account.id,
+            accountTier: account.tier,
+            status: code === 1052 ? "schema_drift" : "error",
+            driver: "http_utls",
+            errorMessage: `Bard error ${code}`,
+          },
+        };
       }
-      if (frame.text && frame.text !== fullText) {
-        const delta = computeStreamDelta(fullText, frame.text);
-        fullText = frame.text;
-        if (delta) params.onChunk(delta);
+
+      if (isRateLimitText(roundText) || limitNotice) {
+        const snap = await this.pool.captureAccountUsage(account, "rate_limit");
+        this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
+        return {
+          ok: false,
+          result: {
+            text: combinedText() || limitNotice || `Account ${account.id} hit usage limit.`,
+            accountId: account.id,
+            accountTier: account.tier,
+            status: "rate_limited",
+            driver: "http_utls",
+            submittedToGemini: true,
+            errorMessage: `Usage limit on ${account.id}`,
+          },
+        };
+      }
+
+      if (roundModelHash && roundModelHash !== modelHash) {
+        this.pool.markDowngraded(account.id);
+        const msg = `Model mismatch: requested ${session.model.observedBadge} (${modelHash}), served ${roundModelName ?? "unknown"} (${roundModelHash}).`;
+        return {
+          ok: false,
+          result: {
+            text: combinedText() || msg,
+            accountId: account.id,
+            accountTier: account.tier,
+            status: "error",
+            driver: "http_utls",
+            submittedToGemini: true,
+            errorMessage: msg,
+          },
+        };
+      }
+
+      if (!roundOpts.isRelay && !roundText && !roundThought && !roundCursor?.cid) {
+        return {
+          ok: false,
+          result: {
+            text: "processSession returned no parseable content (possible schema drift).",
+            accountId: account.id,
+            accountTier: account.tier,
+            status: "schema_drift",
+            driver: "http_utls",
+            errorMessage: "Zero parseable processSession payloads",
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        text: roundText,
+        thought: roundThought,
+        title: roundTitle,
+        cursor: roundCursor,
+        modelHash: roundModelHash,
+        modelName: roundModelName,
+        media: roundMedia,
+      };
+    };
+
+    const applyRoundSuccess = (outcome: Extract<RoundOutcome, { ok: true }>) => {
+      if (outcome.cursor) latestCursor = outcome.cursor;
+      if (outcome.title) latestTitle = outcome.title;
+      if (outcome.modelHash) seenModelHash = outcome.modelHash;
+      if (outcome.modelName) seenModelName = outcome.modelName;
+      for (const m of outcome.media) collectedMedia.add(m);
+      accumulatedText =
+        accumulatedText && outcome.text
+          ? `${accumulatedText}\n\n${outcome.text}`
+          : accumulatedText || outcome.text;
+      if (latestCursor?.cid) {
+        this.cursors.set(cKey, latestCursor);
       }
     };
 
-    try {
-      await channel.open(signal);
-      const configMessage = [
-        [
-          [1, modelHash, wiz.hl || "en", requestId],
-          0,
-          null,
-          null,
-          null,
-          null,
-          null,
-          [null, null, null, null, [inner, null, null, 1]],
-        ],
-      ];
-      const inputMessage = [null, [1, null, null, null, null, null, null, null, [composedPrompt]]];
-      await channel.send([configMessage, inputMessage], signal);
+    const firstRound = await runRound({
+      prompt: composedPrompt,
+      startCursor: latestCursor,
+      roundAttachments: attachments,
+      acceptTerms: Boolean(taskMode && this.taskOnboarded.get(account.id)),
+      isRelay: false,
+    });
+    if (!firstRound.ok) return firstRound.result;
+    applyRoundSuccess(firstRound);
 
-      if (taskMode && this.taskOnboarded.get(account.id)) {
-        try {
-          await acceptTaskTerms({
-            client: this.client,
-            bootstrap: this.bootstrap,
-            account,
-            language: wiz.hl || "en",
-            termsToken: wiz.termsToken ?? "",
-          });
-        } catch (err) {
-          logStderr("gemini-http", `Task terms acceptance failed on ${account.id}: ${String(err)}`);
+    for (let relayRound = 0; relayRound < MAX_VISUAL_RELAYS; relayRound += 1) {
+      if (signal.aborted || !latestCursor?.cid) break;
+      const drained = session.drainToolImages();
+      if (drained.length === 0) break;
+
+      try {
+        const existing = drained.filter((img) => existsSync(img.path));
+        if (existing.length === 0) break;
+
+        params.onNotice({
+          severity: "info",
+          title: `Relaying ${existing.length} tool image(s) visually...`,
+        });
+
+        const settled = await Promise.allSettled(
+          existing.slice(0, 10).map((img) =>
+            uploadPath({
+              client: this.client,
+              bootstrap: this.bootstrap,
+              wiz,
+              account,
+              modelHeaderJson,
+              filePath: img.path,
+            }),
+          ),
+        );
+        const uploaded: UploadedAttachment[] = [];
+        for (const item of settled) {
+          if (item.status === "fulfilled") {
+            uploaded.push(item.value);
+          } else {
+            logStderr("gemini-http", `Tool image relay upload failed on ${account.id}: ${String(item.reason)}`);
+          }
+        }
+        if (uploaded.length === 0) break;
+
+        const toolNames = [...new Set(existing.map((img) => img.toolName).filter(Boolean))].join(", ") || "tool";
+        let relayPrompt =
+          `[acp_session_id=${session.sessionId}]\n\n` +
+          `The ${uploaded.length} tool-returned image(s) from ${toolNames} are now attached visually. ` +
+          `Inspect the attached image(s) and finish answering the user's request.`;
+        if (customApp) {
+          relayPrompt = customMcpPromptPrefix(customApp.name, relayPrompt);
+        }
+
+        const relayResult = await runRound({
+          prompt: relayPrompt,
+          startCursor: latestCursor,
+          roundAttachments: uploaded,
+          acceptTerms: false,
+          isRelay: true,
+        });
+        if (!relayResult.ok) return relayResult.result;
+        applyRoundSuccess(relayResult);
+      } finally {
+        for (const img of drained) {
+          try {
+            unlinkSync(img.path);
+          } catch {
+            // Ignore temp cleanup errors.
+          }
         }
       }
-
-      let finished = false;
-      await channel.readRecords(async (record: ChannelRecord) => {
-        if (finished) return;
-        if (record.kind === "bard_error") {
-          bardCode = record.bardCode ?? null;
-          return;
-        }
-        if (record.kind === "status_error") {
-          statusError = { message: record.error ?? "processSession status error", httpStatus: record.httpStatus };
-          finished = true;
-          return;
-        }
-        if (record.kind === "end") {
-          if (!record.payload) finished = true;
-          return;
-        }
-        if (record.kind === "payload" && record.payload) {
-          consumeFrame(parseProcessSessionPayload(record.payload));
-        }
-      }, signal);
-    } catch (err) {
-      if (signal.aborted) {
-        if (latestCursor?.cid && latestCursor.rid && latestCursor.controlToken) {
-          void cancelGeneration({
-            client: this.client,
-            bootstrap: this.bootstrap,
-            account,
-            cid: latestCursor.cid,
-            rid: latestCursor.rid,
-            controlToken: latestCursor.controlToken,
-          }).catch(() => {});
-        }
-        await Promise.race([
-          Promise.allSettled([channel.end(), channel.terminate()]),
-          new Promise((resolve) => setTimeout(resolve, 3000)),
-        ]);
-        return {
-          text: fullText,
-          accountId: account.id,
-          accountTier: account.tier,
-          status: "cancelled",
-          driver: "http_utls",
-          submittedToGemini: true,
-          conversationUrl: latestCursor?.cid ? conversationUrlFromCid(account.user_index, latestCursor.cid) : session.conversationUrl,
-        };
-      }
-      const isTimeout = signal.aborted;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      logStderr("gemini-http", `processSession error on ${account.id}: ${errMsg}`);
-      await channel.end().catch(() => {});
-      await channel.terminate().catch(() => {});
-      if (/HTTP 429/.test(errMsg)) {
-        const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-        this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
-        return {
-          text: fullText || `Account ${account.id} returned HTTP 429 rate limit.`,
-          accountId: account.id,
-          accountTier: account.tier,
-          status: "rate_limited",
-          driver: "http_utls",
-          errorMessage: `HTTP 429 on ${account.id}`,
-        };
-      }
-      if (/HTTP (401|403)/.test(errMsg)) {
-        this.bootstrap.invalidate(account);
-        return {
-          text: `Authentication rejected for ${account.id}. Run "gemini-web-acp import-cookies".`,
-          accountId: account.id,
-          accountTier: account.tier,
-          status: "error",
-          driver: "http_utls",
-          errorMessage: errMsg,
-        };
-      }
-      return {
-        text: fullText || errMsg,
-        accountId: account.id,
-        accountTier: account.tier,
-        status: isTimeout ? "error" : "error",
-        driver: "http_utls",
-        errorMessage: errMsg,
-        submittedToGemini: Boolean(latestCursor?.rid),
-      };
-    }
-
-    if (statusError) {
-      const message = (statusError as { message: string }).message;
-      const httpStatus = (statusError as { httpStatus?: number }).httpStatus;
-      if (httpStatus === 401 || httpStatus === 403) this.bootstrap.invalidate(account);
-      return {
-        text: message,
-        accountId: account.id,
-        accountTier: account.tier,
-        status: httpStatus === 401 || httpStatus === 403 ? "error" : "schema_drift",
-        driver: "http_utls",
-        errorMessage: message,
-      };
-    }
-
-    if (parseError) {
-      return {
-        text: parseError,
-        accountId: account.id,
-        accountTier: account.tier,
-        status: "error",
-        driver: "http_utls",
-        errorMessage: parseError,
-      };
-    }
-
-    if (bardCode !== null) {
-      const code = bardCode;
-      if ([1030, 1036, 1037, 1068, 1095].includes(code)) {
-        const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-        this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
-        return {
-          text: fullText || `Account ${account.id} hit usage limit (${code}).`,
-          accountId: account.id,
-          accountTier: account.tier,
-          status: "rate_limited",
-          driver: "http_utls",
-          submittedToGemini: true,
-          errorMessage: `Usage limit on ${account.id} (${code})`,
-        };
-      }
-      if (code === 1033) {
-        return {
-          text: "Gemini Web account failed trust verification (1033).",
-          accountId: account.id,
-          accountTier: account.tier,
-          status: "error",
-          driver: "http_utls",
-          errorMessage: "Account trust verification failed (1033)",
-        };
-      }
-      if (code === 1097) {
-        this.cursors.delete(cKey);
-        return {
-          text: "Gemini Web conversation expired (1097); retry starts a fresh conversation.",
-          accountId: account.id,
-          accountTier: account.tier,
-          status: "error",
-          driver: "http_utls",
-          errorMessage: "Conversation expired (1097)",
-        };
-      }
-      return {
-        text: fullText || `Gemini Web returned error ${code}.`,
-        accountId: account.id,
-        accountTier: account.tier,
-        status: code === 1052 ? "schema_drift" : "error",
-        driver: "http_utls",
-        errorMessage: `Bard error ${code}`,
-      };
-    }
-
-    if (isRateLimitText(fullText) || limitNotice) {
-      const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-      this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
-      return {
-        text: fullText || limitNotice || `Account ${account.id} hit usage limit.`,
-        accountId: account.id,
-        accountTier: account.tier,
-        status: "rate_limited",
-        driver: "http_utls",
-        submittedToGemini: true,
-        errorMessage: `Usage limit on ${account.id}`,
-      };
-    }
-
-    if (seenModelHash && seenModelHash !== modelHash) {
-      this.pool.markDowngraded(account.id);
-      const msg = `Model mismatch: requested ${session.model.observedBadge} (${modelHash}), served ${seenModelName ?? "unknown"} (${seenModelHash}).`;
-      return {
-        text: fullText || msg,
-        accountId: account.id,
-        accountTier: account.tier,
-        status: "error",
-        driver: "http_utls",
-        submittedToGemini: true,
-        errorMessage: msg,
-      };
-    }
-
-    if (!fullText && !fullThought && !latestCursor?.cid) {
-      return {
-        text: "processSession returned no parseable content (possible schema drift).",
-        accountId: account.id,
-        accountTier: account.tier,
-        status: "schema_drift",
-        driver: "http_utls",
-        errorMessage: "Zero parseable processSession payloads",
-      };
-    }
-
-    if (latestCursor?.cid) {
-      this.cursors.set(cKey, latestCursor);
     }
 
     const endUsageTask = this.config.telemetry.capture_usage_on_session_end
@@ -969,7 +1172,7 @@ export class GeminiHttpDriver implements PromptExecutor {
     }
 
     return {
-      text: fullText,
+      text: accumulatedText,
       observedModel: seenModelName ?? session.model.observedBadge,
       accountId: account.id,
       accountTier: account.tier,

@@ -39,6 +39,45 @@ function hasFlag(args: string[], name: string): boolean {
   return args.includes(name);
 }
 
+function startBinaryUpgradeWatcher(
+  scope: string,
+  isIdle: () => boolean,
+  onUpgrade: () => void,
+): () => void {
+  const execPath = process.execPath;
+  if (!basename(execPath).startsWith("gemini-web-acp")) return () => {};
+  let initialMtimeMs = 0;
+  try {
+    initialMtimeMs = statSync(execPath).mtimeMs;
+  } catch {
+    return () => {};
+  }
+  if (initialMtimeMs <= 0) return () => {};
+
+  let consecutiveIdleUpgradeTicks = 0;
+  const timer = setInterval(() => {
+    if (!isIdle()) {
+      consecutiveIdleUpgradeTicks = 0;
+      return;
+    }
+    try {
+      const currentMtimeMs = statSync(execPath).mtimeMs;
+      if (currentMtimeMs > initialMtimeMs + 500) {
+        consecutiveIdleUpgradeTicks += 1;
+        if (consecutiveIdleUpgradeTicks < 2) return;
+        logStderr(scope, `Detected updated binary at ${execPath}; exiting cleanly while idle`);
+        onUpgrade();
+      } else {
+        consecutiveIdleUpgradeTicks = 0;
+      }
+    } catch {
+      // Ignore transient ENOENT during atomic install rename.
+    }
+  }, 10_000);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 async function runAcp(): Promise<void> {
   process.on("unhandledRejection", (reason) => {
     logStderr("acp", `Unhandled rejection: ${String(reason)}`);
@@ -77,53 +116,25 @@ async function runAcp(): Promise<void> {
   });
 
   let cleanedUp = false;
-  let binaryWatchTimer: ReturnType<typeof setInterval> | null = null;
+  let stopBinaryWatcher: () => void = () => {};
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
-    if (binaryWatchTimer) {
-      clearInterval(binaryWatchTimer);
-      binaryWatchTimer = null;
-    }
+    stopBinaryWatcher();
     mcpServer.stop();
     pool.dispose();
     telemetry.close();
   };
 
-  // Detect on-disk binary upgrades and exit cleanly once completely idle.
-  const execPath = process.execPath;
-  if (basename(execPath).startsWith("gemini-web-acp")) {
-    let initialMtimeMs = 0;
-    try {
-      initialMtimeMs = statSync(execPath).mtimeMs;
-    } catch {
-      initialMtimeMs = 0;
-    }
-    if (initialMtimeMs > 0) {
-      let consecutiveIdleUpgradeTicks = 0;
-      binaryWatchTimer = setInterval(() => {
-        if (!acpServer || !acpServer.isIdle() || mcpServer.hasInFlightRequests()) {
-          consecutiveIdleUpgradeTicks = 0;
-          return;
-        }
-        try {
-          const currentMtimeMs = statSync(execPath).mtimeMs;
-          if (currentMtimeMs > initialMtimeMs + 500) {
-            consecutiveIdleUpgradeTicks += 1;
-            if (consecutiveIdleUpgradeTicks < 2) return;
-            logStderr("acp", `Detected updated binary at ${execPath}; exiting cleanly while idle`);
-            cleanup();
-            process.exit(0);
-          } else {
-            consecutiveIdleUpgradeTicks = 0;
-          }
-        } catch {
-          // Ignore transient ENOENT during atomic install rename.
-        }
-      }, 10_000);
-      binaryWatchTimer.unref?.();
-    }
-  }
+  // Detect on-disk binary upgrades and exit cleanly once completely idle (2 consecutive ticks).
+  stopBinaryWatcher = startBinaryUpgradeWatcher(
+    "acp",
+    () => Boolean(acpServer?.isIdle()) && !mcpServer.hasInFlightRequests(),
+    () => {
+      cleanup();
+      process.exit(0);
+    },
+  );
 
   process.once("SIGINT", () => {
     cleanup();
@@ -162,13 +173,32 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
   console.log(`Workspace cwd: ${cwd}`);
   console.log(`Tools exposed: ${session.getTools().map((t) => t.name).join(", ")}`);
 
+  let cleanedUp = false;
+  let stopBinaryWatcher: () => void = () => {};
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    stopBinaryWatcher();
+    mcpServer.stop();
+    session.dispose();
+    telemetry.close();
+  };
+
   await new Promise<void>((resolve) => {
-    process.once("SIGINT", resolve);
-    process.once("SIGTERM", resolve);
+    const onStop = () => {
+      process.off("SIGINT", onStop);
+      process.off("SIGTERM", onStop);
+      resolve();
+    };
+    stopBinaryWatcher = startBinaryUpgradeWatcher(
+      "mcp",
+      () => !mcpServer.hasInFlightRequests(),
+      onStop,
+    );
+    process.once("SIGINT", onStop);
+    process.once("SIGTERM", onStop);
   });
-  mcpServer.stop();
-  session.dispose();
-  telemetry.close();
+  cleanup();
 }
 
 async function runUsage(args: string[]): Promise<void> {

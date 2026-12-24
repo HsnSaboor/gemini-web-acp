@@ -47,7 +47,7 @@ export interface McpServerOptions {
   preferPeers?: boolean;
 }
 
-const SERVER_INFO = { name: "gemini-web-acp", version: "0.1.0" } as const;
+const SERVER_INFO = { name: "gemini-web-acp", version: "2.0.0" } as const;
 const MCP_MODERN_VERSION = "2026-07-28";
 const MCP_LEGACY_DEFAULT_VERSION = "2025-11-25";
 const SUPPORTED_MCP_VERSIONS = new Set([
@@ -400,8 +400,11 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         // Only allow implicit default routing when strictly a single active session exists;
         // when multiple concurrent T3 Code threads are active, require an explicit session_id
         // so tool calls and queued tool images (e.g. html_preview) never leak across threads.
+        // When `preferPeers` is set (standalone hub), registered ACP peers supersede the
+        // fallback local session so 1 active peer is counted as 1 session, not 2.
         const defaultLocal = getSession();
-        const localCount = Math.max(ownSessions.size, defaultLocal ? 1 : 0);
+        const preferPeerRouting = Boolean(preferPeers && isPrimary && peers.size > 0);
+        const localCount = preferPeerRouting ? 0 : Math.max(ownSessions.size, defaultLocal ? 1 : 0);
         const totalActiveSessions = localCount + peers.size;
         if (!requestedSessionId && totalActiveSessions > 1) {
           return rpcOk(
@@ -415,7 +418,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             isModern,
           );
         }
-        let session = getSession(requestedSessionId);
+        let session = preferPeerRouting ? null : getSession(requestedSessionId);
         if (!session && requestedSessionId && isPrimary && peers.size > 0) {
           const peerPort = peers.get(requestedSessionId);
           if (peerPort) {
@@ -425,7 +428,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         }
         if (!session && requestedSessionId) {
           if (totalActiveSessions <= 1) {
-            session = defaultLocal;
+            session = preferPeerRouting ? null : defaultLocal;
           } else {
             return rpcOk(
               id,
@@ -449,7 +452,11 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
               if (forwarded) return forwarded;
             }
           }
-          return rpcOk(id, { ...textResult("Error: no active ACP session available", true) }, isModern);
+          if (preferPeerRouting && !requestedSessionId && defaultLocal) {
+            session = defaultLocal;
+          } else {
+            return rpcOk(id, { ...textResult("Error: no active ACP session available", true) }, isModern);
+          }
         }
 
         const tool = session.getTools().find((t) => t.name === toolName);
@@ -497,7 +504,8 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             result = await tool.execute(rawArgs, ctx);
           }
         } catch (err) {
-          result = textResult(`Error executing '${tool.name}': ${redactSecrets(String(err))}`, true);
+          const msg = err instanceof Error ? err.message : String(err);
+          result = textResult(`Error executing '${tool.name}': ${redactSecrets(msg)}`, true);
         }
 
         const durationMs = Date.now() - started;
@@ -548,7 +556,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           logStderr("mcp-media", `Queued ${queuedImages} image(s) from ${tool.name} for visual relay`);
         }
 
-        // Once images are staged to disk for CDP visual relay, strip multi-MB base64 blocks
+        // Once images are staged to disk for browserless HTTP visual relay, strip multi-MB base64 blocks
         // from the wire response so they don't bloat cloudflared only to be discarded by DevMode.
         const wireContent =
           queuedImages > 0
@@ -571,7 +579,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     try {
       return await handleRequest(req);
     } finally {
-      if (isMcp) inFlightMcpRequests--;
+      if (isMcp) inFlightMcpRequests = Math.max(0, inFlightMcpRequests - 1);
     }
   };
 

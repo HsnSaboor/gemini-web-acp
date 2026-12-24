@@ -51,10 +51,10 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: {} }),
     });
     const body = (await res.json()) as {
-      result: { supportedVersions: string[]; _meta: Record<string, unknown> };
+      result: { supportedVersions: string[]; _meta: Record<string, { name?: string; version?: string }> };
     };
     expect(body.result.supportedVersions).toContain("2026-07-28");
-    expect(body.result._meta["io.modelcontextprotocol/serverInfo"]).toBeDefined();
+    expect(body.result._meta["io.modelcontextprotocol/serverInfo"]?.version).toBe("2.0.0");
   });
 
   test("supports initialize, tools/list annotations, and tools/call telemetry", async () => {
@@ -68,8 +68,11 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
         params: { protocolVersion: "2025-11-25" },
       }),
     });
-    const initJson = (await initRes.json()) as { result: { protocolVersion: string } };
+    const initJson = (await initRes.json()) as {
+      result: { protocolVersion: string; serverInfo: { name: string; version: string } };
+    };
     expect(initJson.result.protocolVersion).toBe("2025-11-25");
+    expect(initJson.result.serverInfo.version).toBe("2.0.0");
 
     const listRes = await fetch(server.url, {
       method: "POST",
@@ -137,7 +140,7 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       }).then((r) => r.json() as Promise<{ result: { content: Array<{ type: string; text?: string; mimeType?: string }> } }>);
 
     const first = await req();
-    // Base64 image block is stripped from the wire once staged to disk for CDP visual relay
+    // Base64 image block is stripped from the wire once staged to disk for browserless HTTP visual relay
     // (eliminating multi-MB cloudflared tunnel bloat), while the relay notice text is preserved.
     expect(first.result.content.some((b) => b.type === "image")).toBe(false);
     expect(first.result.content.some((b) => b.type === "text" && (b.text ?? "").includes("queued for visual attachment"))).toBe(true);
@@ -391,5 +394,126 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
     const parsed = parseSseJsonRpcResponse<{ ok: boolean }>(sseBody, 42);
     expect(parsed.id).toBe(42);
     expect(parsed.result?.ok).toBe(true);
+  });
+
+  test("standalone hub (preferPeers) routes 1 peer cleanly and enforces session_id across 2+ peers", async () => {
+    const hubDir = mkdtempSync(join(tmpdir(), "gemini-acp-hub-"));
+    const peer1Dir = mkdtempSync(join(tmpdir(), "gemini-acp-p1-"));
+    const peer2Dir = mkdtempSync(join(tmpdir(), "gemini-acp-p2-"));
+    writeFileSync(join(hubDir, "who.txt"), "from-standalone-hub\n");
+    writeFileSync(join(peer1Dir, "who.txt"), "from-peer-one\n");
+    writeFileSync(join(peer2Dir, "who.txt"), "from-peer-two\n");
+
+    const secret = "standalone-prefer-peers-secret";
+    const hubCfg = defaultConfig(secret);
+    hubCfg.mcp.port = 0;
+    hubCfg.mcp.load_pi_extensions = false;
+
+    const hubSess = await SessionContext.create({ cwd: hubDir, config: hubCfg });
+    const hub = startMcpServer({
+      config: hubCfg.mcp,
+      getSession: (sid) => (sid ? null : hubSess),
+      preferPeers: true,
+    });
+
+    const pCfg = defaultConfig(secret);
+    pCfg.mcp.port = hub.port;
+    pCfg.mcp.load_pi_extensions = false;
+    const s1 = await SessionContext.create({ cwd: peer1Dir, config: pCfg });
+    const s2 = await SessionContext.create({ cwd: peer2Dir, config: pCfg });
+    const p1 = startMcpServer({ config: pCfg.mcp, getSession: (id) => (!id || id === s1.sessionId ? s1 : null) });
+    const p2 = startMcpServer({ config: pCfg.mcp, getSession: (id) => (!id || id === s2.sessionId ? s2 : null) });
+
+    const callHub = async (sid?: string) => {
+      const args: Record<string, unknown> = { path: "who.txt" };
+      if (sid !== undefined) args.session_id = sid;
+      const res = await fetch(hub.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read", arguments: args } }),
+      });
+      return (await res.json()) as { result: { content: Array<{ text?: string }>; isError?: boolean } };
+    };
+
+    try {
+      // 0 peers: routes to standalone hub fallback session.
+      expect((await callHub()).result.content[0]?.text).toContain("from-standalone-hub");
+
+      // 1 peer registered: explicit, sessionless, and stale session_id all route to peer 1 (not hijacked by hub).
+      await p1.registerSession(s1.sessionId);
+      expect((await callHub(s1.sessionId)).result.content[0]?.text).toContain("from-peer-one");
+      expect((await callHub()).result.content[0]?.text).toContain("from-peer-one");
+      expect((await callHub("sess-stale-old")).result.content[0]?.text).toContain("from-peer-one");
+
+      // 2 peers registered: explicit session_id routes to matching peer; missing or unknown fails cleanly.
+      await p2.registerSession(s2.sessionId);
+      expect((await callHub(s1.sessionId)).result.content[0]?.text).toContain("from-peer-one");
+      expect((await callHub(s2.sessionId)).result.content[0]?.text).toContain("from-peer-two");
+
+      const missing = await callHub();
+      expect(missing.result.isError).toBe(true);
+      expect(missing.result.content[0]?.text).toContain("'session_id' is required");
+
+      const unknown = await callHub("sess-other-thread");
+      expect(unknown.result.isError).toBe(true);
+      expect(unknown.result.content[0]?.text).toContain("refusing cross-worktree fallback");
+    } finally {
+      p1.stop();
+      p2.stop();
+      hub.stop();
+      s1.dispose();
+      s2.dispose();
+      hubSess.dispose();
+      rmSync(hubDir, { recursive: true, force: true });
+      rmSync(peer1Dir, { recursive: true, force: true });
+      rmSync(peer2Dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tracks inFlightMcpRequests accurately during async tool calls and never goes negative", async () => {
+    const cfg = defaultConfig("inflight-secret-0123456789");
+    cfg.mcp.port = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const fakeSession = {
+      sessionId: "sess-inflight",
+      cwd,
+      delegationDepth: 0,
+      activeTurnUuid: null,
+      getTools: () => [
+        {
+          name: "slow_probe",
+          description: "Waits on gate",
+          inputSchema: { type: "object", properties: {} },
+          target: "pi_sdk" as const,
+          destructive: false,
+          async execute() {
+            await gate;
+            return { content: [{ type: "text" as const, text: "done" }] };
+          },
+        },
+      ],
+    };
+    const srv = startMcpServer({ config: cfg.mcp, getSession: () => fakeSession });
+    try {
+      expect(srv.hasInFlightRequests()).toBe(false);
+      const pending = fetch(srv.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "slow_probe", arguments: {} } }),
+      });
+      // Give the server a tick to enter the tool handler.
+      await Bun.sleep(25);
+      expect(srv.hasInFlightRequests()).toBe(true);
+      release();
+      const res = await pending;
+      expect(res.status).toBe(200);
+      await Bun.sleep(10);
+      expect(srv.hasInFlightRequests()).toBe(false);
+    } finally {
+      srv.stop();
+    }
   });
 });

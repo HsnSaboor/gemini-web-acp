@@ -256,6 +256,29 @@ describe("Pi-Bolt parity: codemode, user-mcp, skills, AGENTS.md context & stuck-
       expect(parsed2.prev).toBe("pi-bolt");
       expect(parsed2.foundNames).toContain("web_lookup");
       expect(parsed2.req).toEqual(["query"]);
+
+      // image() handles data: URIs & large (>1024 char) raw base64 without ENAMETOOLONG,
+      // and pending timers are cleared cleanly when exit() finishes early.
+      const largeB64 = "A".repeat(2048);
+      const res3 = await cm.execute(
+        {
+          code: `
+            const coreTools = await describeNamespace("core");
+            setTimeout(() => { store("leakedTimer", true); }, 50);
+            image("data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=");
+            image("${largeB64}", "image/png");
+            exit({ coreCount: coreTools.length });
+          `,
+        },
+        ctx,
+      );
+      expect(res3.isError).toBe(false);
+      expect(res3.content.filter((b) => b.type === "image").map((b) => b.mimeType)).toEqual([
+        "image/webp",
+        "image/png",
+      ]);
+      await Bun.sleep(80);
+      expect(sessionStore.get("leakedTimer")).toBeUndefined();
     } finally {
       userMcp.dispose();
       piBridge.dispose();

@@ -245,4 +245,79 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     db.close();
   });
 
+  test("Task mode thinking level persists via session/set_config_option to SQLite and reloads with locked title", async () => {
+    const dir = makeTempDir();
+    const db = new TelemetryDB(join(dir, "telemetry.sqlite"));
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    const emitted: Array<Record<string, unknown>> = [];
+    const executor: PromptExecutor = {
+      async runTurn(params): Promise<PromptTurnResult> {
+        params.onChunk("Done in task mode");
+        return {
+          text: "Done in task mode",
+          accountId: "acc-1",
+          accountTier: "pro",
+          status: "ok",
+          conversationUrl: "https://gemini.google.com/u/1/devmode/1122334455667788?pageId=none",
+          conversationTitle: "Should Not Overwrite Reloaded Title",
+        };
+      },
+    };
+    const server = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor,
+      writeLine: (line) => emitted.push(JSON.parse(line) as Record<string, unknown>),
+    });
+
+    await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir, model: "gemini-task-pro-pool" } });
+    const sid = (emitted.find((m) => m.id === 1)?.result as { sessionId: string }).sessionId;
+    expect(server.getSession(sid)?.interactionMode).toBe("task");
+
+    // Change thinking level to "low" in Task mode via session/set_config_option
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/set_config_option",
+      params: { sessionId: sid, configId: "thinking", value: "low" },
+    });
+    expect(server.getSession(sid)?.thinkingLevel).toBe("low");
+    expect(db.getSession(sid)?.thinking_level).toBe("low");
+    expect(db.getSession(sid)?.interaction_mode).toBe("task");
+
+    // Set explicit title, close, and reload in a fresh AcpServer
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "session/set_title",
+      params: { sessionId: sid, title: "Task Mode Locked Title" },
+    });
+    await server.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/close", params: { sessionId: sid } });
+
+    const emitted2: Array<Record<string, unknown>> = [];
+    const server2 = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor,
+      writeLine: (line) => emitted2.push(JSON.parse(line) as Record<string, unknown>),
+    });
+    await server2.handleMessage({ jsonrpc: "2.0", id: 5, method: "session/resume", params: { sessionId: sid, cwd: dir } });
+    const resumed = server2.getSession(sid)!;
+    expect(resumed.interactionMode).toBe("task");
+    expect(resumed.thinkingLevel).toBe("low");
+    expect(resumed.titleLockedByClient).toBe(true);
+
+    // Subsequent prompt must NOT overwrite the reloaded title with Gemini's conversationTitle
+    await server2.handleMessage({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "session/prompt",
+      params: { sessionId: sid, prompt: [{ type: "text", text: "follow up" }] },
+    });
+    expect(server2.getSession(sid)?.title).toBe("Task Mode Locked Title");
+    db.close();
+  });
+
 });

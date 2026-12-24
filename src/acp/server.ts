@@ -96,6 +96,10 @@ export class RpcError extends Error {
   }
 }
 
+function stripLeadingErrorPrefix(message: string): string {
+  return message.replace(/^(?:Error:\s*)+/i, "").trim();
+}
+
 /**
  * ACP v1 stdio JSON-RPC 2.0 server.
  * Diagnostic logs ALWAYS go to stderr so stdout remains pure newline-delimited JSON-RPC.
@@ -348,10 +352,11 @@ export class AcpServer {
 
       if (method === "session/new") {
         const p = params as unknown as AcpNewSessionParams;
-        if (typeof p.cwd === "string" && p.cwd && !isAbsolute(p.cwd)) {
-          throw new RpcError(-32602, `cwd must be an absolute path: ${p.cwd}`);
+        const rawCwd = typeof p.cwd === "string" ? p.cwd.trim() : "";
+        if (rawCwd && !isAbsolute(rawCwd)) {
+          throw new RpcError(-32602, `cwd must be an absolute path: ${rawCwd}`);
         }
-        const cwd = typeof p.cwd === "string" && p.cwd ? p.cwd : process.cwd();
+        const cwd = rawCwd || process.cwd();
         const session = await SessionContext.create({
           cwd,
           modelId: typeof p.model === "string" ? p.model : undefined,
@@ -402,8 +407,9 @@ export class AcpServer {
           throw new RpcError(-32602, "Missing sessionId");
         }
         const p = params as unknown as AcpNewSessionParams;
-        if (typeof p.cwd === "string" && p.cwd && !isAbsolute(p.cwd)) {
-          throw new RpcError(-32602, `cwd must be an absolute path: ${p.cwd}`);
+        const rawCwd = typeof p.cwd === "string" ? p.cwd.trim() : "";
+        if (rawCwd && !isAbsolute(rawCwd)) {
+          throw new RpcError(-32602, `cwd must be an absolute path: ${rawCwd}`);
         }
         let session = this.sessions.get(sid) ?? null;
         if (!session) {
@@ -411,13 +417,18 @@ export class AcpServer {
           if (!saved) {
             throw new RpcError(-32002, `Session not found: ${sid}`, { sessionId: sid });
           }
+          const savedHasCleanTitle = Boolean(
+            saved.title &&
+              !/<(?:user_request|user_message|t3_code_instructions)|^Context handoff\b/i.test(saved.title),
+          );
           session = await SessionContext.create({
             sessionId: saved.session_id,
-            cwd: typeof p.cwd === "string" && p.cwd ? p.cwd : saved.cwd,
+            cwd: rawCwd || saved.cwd,
             modelId: typeof p.model === "string" ? p.model : saved.model_id,
             interactionMode: saved.interaction_mode,
             thinkingLevel: saved.thinking_level as "low" | "medium" | "high",
             title: saved.title,
+            titleLockedByClient: savedHasCleanTitle,
             assignedAccountId: saved.account_id,
             conversationUrl: saved.conversation_url,
             hasSentFirstTurn: saved.has_sent_first_turn,
@@ -429,7 +440,10 @@ export class AcpServer {
             emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
             askPermission: (sId, toolName, args, tcId, sig) => this.requestPermission(sId, toolName, args, tcId, sig),
           });
-          session.cumulativeContextTokens = this.telemetry.getSessionContextTokens(session.sessionId);
+          session.cumulativeContextTokens = this.telemetry.getSessionContextTokens(
+            session.sessionId,
+            session.getContextWindowLimit(),
+          );
           const savedSlots = this.telemetry.getConversationSlots(session.sessionId);
           if (savedSlots.length > 0) {
             session.loadSlots(savedSlots);
@@ -482,7 +496,7 @@ export class AcpServer {
       }
 
       if (method === "session/list") {
-        const cwdFilter = typeof params.cwd === "string" && params.cwd ? params.cwd : undefined;
+        const cwdFilter = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
         if (cwdFilter && !isAbsolute(cwdFilter)) {
           throw new RpcError(-32602, `cwd must be an absolute path: ${cwdFilter}`);
         }
@@ -528,8 +542,9 @@ export class AcpServer {
           throw new RpcError(-32602, "Missing sessionId");
         }
         const p = params as unknown as AcpNewSessionParams;
-        if (typeof p.cwd === "string" && p.cwd && !isAbsolute(p.cwd)) {
-          throw new RpcError(-32602, `cwd must be an absolute path: ${p.cwd}`);
+        const rawCwd = typeof p.cwd === "string" ? p.cwd.trim() : "";
+        if (rawCwd && !isAbsolute(rawCwd)) {
+          throw new RpcError(-32602, `cwd must be an absolute path: ${rawCwd}`);
         }
         const source = this.sessions.get(sid) ?? null;
         const saved = source ? null : this.telemetry.getSession(sid);
@@ -538,7 +553,7 @@ export class AcpServer {
         }
         const sourceHistory = this.telemetry.getSessionMessages(sid, 100);
         const forked = await SessionContext.create({
-          cwd: typeof p.cwd === "string" && p.cwd ? p.cwd : (source?.cwd ?? saved?.cwd ?? process.cwd()),
+          cwd: rawCwd || (source?.cwd ?? saved?.cwd ?? process.cwd()),
           modelId: source?.model.id ?? saved?.model_id,
           interactionMode: source?.interactionMode ?? saved?.interaction_mode,
           thinkingLevel: source?.thinkingLevel ?? (saved?.thinking_level as "low" | "medium" | "high" | undefined),
@@ -746,7 +761,8 @@ export class AcpServer {
             },
           });
         } else {
-          this.send({ id, error: { code: -32603, message: String(err) } });
+          const cleanErr = stripLeadingErrorPrefix(err instanceof Error ? err.message : String(err)) || "Internal error";
+          this.send({ id, error: { code: -32603, message: cleanErr } });
         }
       }
     }
@@ -859,11 +875,12 @@ export class AcpServer {
         });
       } catch (err) {
         const aborted = session.abortController?.signal.aborted;
+        const cleanErr = stripLeadingErrorPrefix(err instanceof Error ? err.message : String(err)) || "Compaction failed";
         this.emitSessionUpdate(session.sessionId, {
           sessionUpdate: "compaction_update",
           compactionId,
           status: "failed",
-          error: String(err),
+          error: cleanErr,
         });
         if (aborted) {
           this.send({
@@ -878,7 +895,7 @@ export class AcpServer {
             id,
             error: {
               code: -32603,
-              message: err instanceof Error ? err.message : String(err),
+              message: cleanErr,
             },
           });
         }
@@ -1071,13 +1088,13 @@ export class AcpServer {
         });
       } catch (err) {
         const aborted = session.abortController?.signal.aborted;
-        const errMsg = err instanceof Error ? err.message : String(err);
+        const cleanErr = stripLeadingErrorPrefix(err instanceof Error ? err.message : String(err)) || "Unknown error";
         result = {
-          text: aborted ? "" : `Error: ${errMsg.replace(/^Error:\s*/i, "")}`,
+          text: aborted ? "" : `Error: ${cleanErr}`,
           accountId: session.assignedAccountId ?? session.model.pinnedAccountId ?? "unknown",
           accountTier: session.model.tier,
           status: aborted ? "cancelled" : "error",
-          errorMessage: aborted ? undefined : errMsg,
+          errorMessage: aborted ? undefined : cleanErr,
         };
       } finally {
         for (const f of extracted.tempFiles) {
@@ -1089,11 +1106,19 @@ export class AcpServer {
         }
       }
 
-      // If a turn failed outright (error / sandbox_full / rate_limited) before streaming any
-      // assistant text, record telemetry and return a JSON-RPC error instead of stopReason:
-      // "end_turn" or "refusal" (which T3 Code misinterprets as a completed turn or refusal).
+      // Normalize any repeated leading "Error: Error:" prefix in executor-returned result.text.
+      if (/^(?:Error:\s*){2,}/i.test(result.text.trim())) {
+        result = { ...result, text: `Error: ${stripLeadingErrorPrefix(result.text)}` };
+      }
+
+      // If a turn failed outright (error / sandbox_full / rate_limited / schema_drift) before
+      // streaming any assistant text, record telemetry and return a JSON-RPC error instead of
+      // stopReason: "end_turn" or "refusal" (which T3 Code misinterprets as a completed turn).
       const failedWithoutStream =
-        (result.status === "error" || result.status === "sandbox_full" || result.status === "rate_limited") &&
+        (result.status === "error" ||
+          result.status === "sandbox_full" ||
+          result.status === "rate_limited" ||
+          result.status === "schema_drift") &&
         turn.textOutputChunks.length === 0;
 
       if (!failedWithoutStream && turn.textOutputChunks.length === 0 && result.text.trim().length > 0) {
@@ -1257,17 +1282,19 @@ export class AcpServer {
       this.persistSession(session);
 
       session.cumulativeContextTokens = Math.min(
-        1_048_576,
+        session.getContextWindowLimit(),
         session.cumulativeContextTokens + totalInputTokens + totalOutputTokens,
       );
       this.emitUsageUpdate(session);
 
       if (failedWithoutStream) {
+        const rawErrMsg = result.errorMessage || result.text.trim() || `Turn failed (${result.status})`;
+        const cleanErrMsg = stripLeadingErrorPrefix(rawErrMsg) || `Turn failed (${result.status})`;
         this.send({
           id,
           error: {
             code: result.status === "rate_limited" ? -32003 : -32603,
-            message: result.errorMessage || result.text.trim() || `Turn failed (${result.status})`,
+            message: cleanErrMsg,
             data: { status: result.status, accountId: result.accountId },
           },
         });
@@ -1388,10 +1415,11 @@ export class AcpServer {
   }
 
   private emitUsageUpdate(session: SessionContext): void {
+    const contextLimit = session.getContextWindowLimit();
     this.emitSessionUpdate(session.sessionId, {
       sessionUpdate: "usage_update",
-      used: Math.floor(session.cumulativeContextTokens),
-      size: session.model.tier === "free" ? 32_768 : 1_048_576,
+      used: Math.min(contextLimit, Math.floor(session.cumulativeContextTokens)),
+      size: contextLimit,
       cost: { amount: 0, currency: "USD" },
     });
   }

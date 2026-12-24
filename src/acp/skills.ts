@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -99,14 +99,18 @@ export function readSkillBody(skill: DiscoveredSkill, maxChars = 16_000): string
   }
 }
 
+const MAX_SKILL_WALK_DEPTH = 64;
+
 /** Discovers SKILL.md files from cwd/ancestor project dirs and global user skill dirs (supports symlinks). */
 export function discoverSkills(cwd: string): DiscoveredSkill[] {
   const dirs: string[] = [];
   const home = resolve(homedir());
-  let cur = resolve(cwd);
+  const visitedAncestors = new Set<string>();
+  let cur = resolve(cwd && cwd.trim() ? cwd : process.cwd());
   // Walk from cwd up to home (or root) for project/ancestor .pi/skills and .agents/skills.
-  while (true) {
-    if (cur === home) break;
+  for (let depth = 0; depth < MAX_SKILL_WALK_DEPTH; depth += 1) {
+    if (cur === home || visitedAncestors.has(cur)) break;
+    visitedAncestors.add(cur);
     dirs.push(join(cur, ".pi", "skills"));
     dirs.push(join(cur, ".agents", "skills"));
     const parent = dirname(cur);
@@ -116,11 +120,24 @@ export function discoverSkills(cwd: string): DiscoveredSkill[] {
   dirs.push(join(home, ".pi", "agent", "skills"));
   dirs.push(join(home, ".agents", "skills"));
 
+  const seenDirs = new Set<string>();
   const seen = new Set<string>();
   const skills: DiscoveredSkill[] = [];
 
   for (const base of dirs) {
-    if (!existsSync(base)) continue;
+    try {
+      if (!existsSync(base)) continue;
+    } catch {
+      continue;
+    }
+    let canonicalBase = base;
+    try {
+      canonicalBase = realpathSync(base);
+    } catch {
+      // Keep raw base path.
+    }
+    if (seenDirs.has(canonicalBase)) continue;
+    seenDirs.add(canonicalBase);
     let entries: string[];
     try {
       entries = readdirSync(base);
@@ -135,7 +152,11 @@ export function discoverSkills(cwd: string): DiscoveredSkill[] {
         continue;
       }
       const skillFile = join(dir, "SKILL.md");
-      if (!existsSync(skillFile)) continue;
+      try {
+        if (!existsSync(skillFile) || !statSync(skillFile).isFile()) continue;
+      } catch {
+        continue;
+      }
       let raw = "";
       try {
         raw = readFileSync(skillFile, "utf8").slice(0, 4000);

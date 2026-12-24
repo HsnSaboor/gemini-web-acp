@@ -155,9 +155,11 @@ export interface HttpFetchLike {
 
 export class GeminiHttpClient {
   private readonly jars = new Map<string, StoredCookie[]>();
+  private readonly cookieSourcePaths = new Map<string, string>();
   private readonly cookiesDir: string;
   private readonly fetchImpl: HttpFetchLike;
-  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private keepaliveTimer: ReturnType<typeof setTimeout> | null = null;
+  private keepaliveGeneration = 0;
 
   constructor(opts?: { cookiesDir?: string; fetchImpl?: HttpFetchLike }) {
     this.cookiesDir = opts?.cookiesDir ?? COOKIES_DIR;
@@ -184,6 +186,7 @@ export class GeminiHttpClient {
       cookies: list,
     };
     writeFileSync(file, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+    this.cookieSourcePaths.set(profile, file);
     return file;
   }
 
@@ -198,6 +201,7 @@ export class GeminiHttpClient {
         const list = Array.isArray(raw) ? raw : Array.isArray(raw.cookies) ? raw.cookies : [];
         if (list.length > 0) {
           this.jars.set(profile, list);
+          this.cookieSourcePaths.set(profile, file);
           return list;
         }
       } catch (err) {
@@ -237,7 +241,7 @@ export class GeminiHttpClient {
     }
     if (updated > 0) {
       this.jars.set(profile, current);
-      if (persist && existsSync(this.cookieFilePath(profile))) {
+      if (persist && (existsSync(this.cookieFilePath(profile)) || this.cookieSourcePaths.has(profile))) {
         this.saveProfileCookies(profile, current);
       }
     }
@@ -335,21 +339,46 @@ export class GeminiHttpClient {
     this.stopKeepalive();
     const unique = [...new Set(profiles)].filter(Boolean);
     if (unique.length === 0) return;
-    const ms = Math.max(60, intervalSec) * 1000;
-    this.keepaliveTimer = setInterval(() => {
+    const maxIntervalSec = Math.max(60, intervalSec, 1800);
+    const clampSec = (sec: number) => Math.min(maxIntervalSec, Math.max(60, Math.trunc(sec)));
+    const defaultSec = clampSec(intervalSec);
+    const gen = this.keepaliveGeneration;
+
+    const scheduleNext = (delaySec: number) => {
+      if (this.keepaliveGeneration !== gen) return;
+      const ms = clampSec(delaySec) * 1000;
+      this.keepaliveTimer = setTimeout(() => {
+        void runTick();
+      }, ms);
+      this.keepaliveTimer.unref?.();
+    };
+
+    const runTick = async () => {
+      if (this.keepaliveGeneration !== gen) return;
+      this.keepaliveTimer = null;
+      let minNextSec: number | null = null;
       for (const profile of unique) {
+        if (this.keepaliveGeneration !== gen) return;
         if (!this.hasAuthCookies(profile)) continue;
-        void this.rotateCookies(profile).catch((err) => {
+        try {
+          const res = await this.rotateCookies(profile);
+          if (typeof res.nextIntervalSec === "number" && Number.isFinite(res.nextIntervalSec)) {
+            minNextSec = minNextSec === null ? res.nextIntervalSec : Math.min(minNextSec, res.nextIntervalSec);
+          }
+        } catch (err) {
           logStderr("gemini-http", `RotateCookies failed for ${profile}: ${String(err)}`);
-        });
+        }
       }
-    }, ms);
-    this.keepaliveTimer.unref?.();
+      scheduleNext(minNextSec ?? defaultSec);
+    };
+
+    scheduleNext(defaultSec);
   }
 
   stopKeepalive(): void {
+    this.keepaliveGeneration += 1;
     if (this.keepaliveTimer) {
-      clearInterval(this.keepaliveTimer);
+      clearTimeout(this.keepaliveTimer);
       this.keepaliveTimer = null;
     }
   }

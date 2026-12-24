@@ -61,6 +61,10 @@ export class GeminiHttpPool {
     return until;
   }
 
+  clearCooldown(accountId: string): boolean {
+    return this.cooldowns.delete(accountId);
+  }
+
   hydrateCooldowns(rows: Array<{ account_id: string; resets_at: string | null; captured_at: string }>): void {
     const now = Date.now();
     for (const r of rows) {
@@ -90,6 +94,8 @@ export class GeminiHttpPool {
     this.quotaCache.set(accountId, entry);
     if (entry.isLimited || (entry.fiveHourRemainingPct !== null && entry.fiveHourRemainingPct <= 1)) {
       this.markRateLimited(accountId, entry.fiveHourResetsAt);
+    } else if (!entry.isLimited && entry.fiveHourRemainingPct !== null && entry.fiveHourRemainingPct > 5) {
+      this.clearCooldown(accountId);
     }
     return entry;
   }

@@ -430,7 +430,8 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
               const text = extractText(normalized);
               return { p, text, media };
             } catch (err) {
-              return { p, text: `ERROR: ${redactSecrets(String(err))}`, media: [] as McpContentBlock[] };
+              const msg = err instanceof Error ? err.message : String(err);
+              return { p, text: `ERROR: ${redactSecrets(msg)}`, media: [] as McpContentBlock[] };
             }
           }),
         );
