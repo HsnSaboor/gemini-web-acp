@@ -239,6 +239,18 @@ export function describeToolCall(
   return { kind: "other", title: toolName };
 }
 
+/** Picks the model that matches `mode` while keeping the same backend family/tier when possible. */
+function findCompatibleModel(current: ModelSpec | undefined, mode: InteractionMode): ModelSpec {
+  const candidates = MODEL_SPECS.filter((m) => m.interactionMode === mode);
+  if (current) {
+    const exact = candidates.find((m) => m.accountModel === current.accountModel && m.tier === current.tier);
+    if (exact) return exact;
+    const sameFamily = candidates.find((m) => m.accountModel === current.accountModel);
+    if (sameFamily) return sameFamily;
+  }
+  return candidates[0] ?? resolveModelSpec();
+}
+
 /** Per-thread ACP session holding worktree-scoped pi tools, T3 proxy, and turn telemetry. */
 export class SessionContext implements McpSessionLike {
   readonly sessionId: string;
@@ -312,10 +324,16 @@ export class SessionContext implements McpSessionLike {
       process.env.GEMINI_ACP_PERMISSION_MODE ??
       (this.explicitMcpServers ? "client-boundary" : "full-access");
     this.model = resolveModelSpec(opts.modelId);
-    this.interactionMode = opts.interactionMode ?? this.model.interactionMode;
-    this.thinkingLevel = opts.thinkingLevel
-      ? resolveThinkingLevel(opts.thinkingLevel, opts.config.gemini_http.default_thinking)
-      : opts.config.gemini_http.default_thinking;
+    const requestedMode = opts.interactionMode ?? this.model.interactionMode;
+    if (this.model.interactionMode !== requestedMode) {
+      this.model = findCompatibleModel(this.model, requestedMode);
+    }
+    this.interactionMode = this.model.interactionMode;
+    this.thinkingLevel = this.interactionMode === "task"
+      ? "high"
+      : opts.thinkingLevel
+        ? resolveThinkingLevel(opts.thinkingLevel, opts.config.gemini_http.default_thinking)
+        : opts.config.gemini_http.default_thinking;
     this.title = opts.title ?? null;
     this.titleLockedByClient = Boolean(opts.titleLockedByClient);
     this.assignedAccountId = opts.assignedAccountId ?? null;
@@ -505,8 +523,9 @@ export class SessionContext implements McpSessionLike {
     const prevMode = this.interactionMode;
     const prevModel = this.model;
     this.model = resolveModelSpec(modelId);
-    if (this.model.interactionMode === "task") {
-      this.interactionMode = "task";
+    this.interactionMode = this.model.interactionMode;
+    if (this.interactionMode === "task") {
+      this.thinkingLevel = "high";
     }
     const tierChanged = this.model.tier !== prevModel.tier;
     const pinnedConflict = Boolean(
@@ -537,8 +556,15 @@ export class SessionContext implements McpSessionLike {
   setMode(mode: string): InteractionMode {
     const prevMode = this.interactionMode;
     const nextMode: InteractionMode = mode === "task" ? "task" : "chat";
-    this.interactionMode = nextMode;
-    this.transitionInteractionMode(prevMode, nextMode);
+    if (nextMode === prevMode) return this.interactionMode;
+    const target = findCompatibleModel(this.model, nextMode);
+    if (target.id !== this.model.id) {
+      this.setModel(target.id);
+    } else {
+      this.interactionMode = nextMode;
+      if (nextMode === "task") this.thinkingLevel = "high";
+      this.transitionInteractionMode(prevMode, nextMode);
+    }
     return this.interactionMode;
   }
 
@@ -596,7 +622,9 @@ export class SessionContext implements McpSessionLike {
   }
 
   toConfigOptions() {
-    return [this.toModeConfigOption(), this.toModelConfigOption(), this.toThinkingConfigOption()];
+    const options: any[] = [this.toModeConfigOption(), this.toModelConfigOption()];
+    if (this.interactionMode === "chat") options.push(this.toThinkingConfigOption());
+    return options;
   }
 
   getUserMcpConfigs(): UserMcpServerConfig[] {
@@ -942,21 +970,26 @@ export class SessionContext implements McpSessionLike {
   }
 
   toModelsState() {
-    const efforts = THINKING_LEVELS.map((v) => ({
-      value: v,
-      label: v[0]!.toUpperCase() + v.slice(1),
-    }));
+    const chatMode = this.interactionMode === "chat";
+    const efforts = chatMode
+      ? THINKING_LEVELS.map((v) => ({
+          value: v,
+          label: v[0]!.toUpperCase() + v.slice(1),
+        }))
+      : [];
     return {
       currentModelId: this.model.id,
-      availableModels: MODEL_SPECS.map((m) => ({
+      availableModels: MODEL_SPECS.filter((m) => m.interactionMode === this.interactionMode).map((m) => ({
         modelId: m.id,
         name: m.name,
         description: m.description,
-        _meta: {
-          supportsReasoningEffort: true,
-          reasoningEffort: this.thinkingLevel,
-          reasoningEfforts: efforts,
-        },
+        _meta: chatMode
+          ? {
+              supportsReasoningEffort: true,
+              reasoningEffort: this.thinkingLevel,
+              reasoningEfforts: efforts,
+            }
+          : { supportsReasoningEffort: false },
       })),
     };
   }
@@ -968,7 +1001,7 @@ export class SessionContext implements McpSessionLike {
       category: "model",
       type: "select" as const,
       currentValue: this.model.id,
-      options: MODEL_SPECS.map((m) => ({
+      options: MODEL_SPECS.filter((m) => m.interactionMode === this.interactionMode).map((m) => ({
         value: m.id,
         name: m.name,
         description: m.description,

@@ -27,7 +27,9 @@ Pure-browserless ACP v1 bridge for Gemini Web built in TypeScript and compiled w
 | `gemini-task-pro-pool` | Task | High | Opt-in Task mode with Turn-1 split-brain guardrail |
 | `gemini-helium-high-pool` | Chat | High | Rotates Free pool (`Helium`) |
 | `gemini-helium-high-pro-pool` | Chat | High | Rotates Pro pool (`Helium`) |
-| `gemini-helium-task-pro-pool` | Task | High | Pro pool Task mode (`Helium`) |
+| `gemini-helium-task-pro-pool` | Task | Fixed High | Pro pool Task mode (`Helium`); no thinking config |
+
+Chat mode supports configurable thinking levels; Task mode uses fixed High thinking and exposes only Task models.
 
 ## Build & Setup
 

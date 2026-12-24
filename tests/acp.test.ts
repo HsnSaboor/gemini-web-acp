@@ -96,7 +96,7 @@ describe("ACP v1 server & T3 proxy", () => {
     rmSync(cwd, { recursive: true, force: true });
   });
 
-  test("initialize advertises http:true, acp:false and all 4 logical models", async () => {
+  test("initialize advertises http:true, acp:false and all 6 logical models", async () => {
     const out: Array<Record<string, unknown>> = [];
     const cfg = defaultConfig();
     cfg.mcp.load_pi_extensions = false;
@@ -172,7 +172,7 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(newRes.modes.currentModeId).toBe("chat");
     expect(newRes.models.currentModelId).toBe("gemini-neon-high-pool");
     expect(newRes.models.availableModels[0]?._meta?.reasoningEfforts?.length).toBe(3);
-    // Both Chat and Task modes expose mode + model + thinking config options.
+    // Chat exposes mode + model + thinking config options; Task must not expose thinking.
     expect(newRes.configOptions.map((c) => c.id)).toEqual(["mode", "model", "thinking"]);
 
     await acp.handleMessage({
@@ -181,8 +181,9 @@ describe("ACP v1 server & T3 proxy", () => {
       method: "session/set_mode",
       params: { sessionId: newRes.sessionId, modeId: "task" },
     });
-    expect(acp.getSession(newRes.sessionId)!.model.id).toBe("gemini-neon-high-pool");
+    expect(acp.getSession(newRes.sessionId)!.model.id).toBe("gemini-task-pro-pool");
     expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
+    expect(acp.getSession(newRes.sessionId)!.toConfigOptions().map((c) => c.id)).toEqual(["mode", "model"]);
     expect(
       out.some(
         (m) =>
@@ -192,14 +193,15 @@ describe("ACP v1 server & T3 proxy", () => {
       ),
     ).toBe(true);
 
-    // Switching models in Task mode preserves Task mode.
+    // Selecting a chat model switches back to Chat mode; thinking becomes configurable again.
     await acp.handleMessage({
       jsonrpc: "2.0",
       id: 22,
       method: "session/set_model",
       params: { sessionId: newRes.sessionId, modelId: "gemini-neon-high-jio" },
     });
-    expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
+    expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("chat");
+    expect(acp.getSession(newRes.sessionId)!.toConfigOptions().map((c) => c.id)).toEqual(["mode", "model", "thinking"]);
 
     await acp.handleMessage({
       jsonrpc: "2.0",
@@ -226,7 +228,7 @@ describe("ACP v1 server & T3 proxy", () => {
 
     const daily = db.getDailyStats("jio-ai-pro");
     expect(daily.length).toBe(1);
-    expect(daily[0]!.interaction_mode).toBe("task");
+    expect(daily[0]!.interaction_mode).toBe("chat");
 
     // Persist title and verify full reload in a brand-new AcpServer (simulating T3 Code restart).
     await acp.handleMessage({
@@ -252,7 +254,7 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(resumed).not.toBeNull();
     expect(resumed.conversationUrl).toBe("https://gemini.google.com/u/1/devmode/deadbeef12345678?pageId=none");
     expect(resumed.thinkingLevel).toBe("high");
-    expect(resumed.interactionMode).toBe("task");
+    expect(resumed.interactionMode).toBe("chat");
     expect(resumed.title).toBe("Persisted Test");
     expect(resumed.hasSentFirstTurn).toBe(true);
     expect(resumed.cumulativeContextTokens).toBeGreaterThan(0);
@@ -290,7 +292,7 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(forked.hasSentFirstTurn).toBe(true);
     expect(db.getSessionMessages(forkRes.sessionId, 10).length).toBeGreaterThanOrEqual(2);
     expect(forked.model.id).toBe("gemini-neon-high-jio");
-    expect(forked.interactionMode).toBe("task");
+    expect(forked.interactionMode).toBe("chat");
     expect(forked.thinkingLevel).toBe("high");
     expect(forked.title).toBe("Persisted Test");
     expect(forked.getTools().map((t) => t.name)).toContain("html_render");
@@ -882,16 +884,16 @@ describe("ACP v1 server & T3 proxy", () => {
     ]);
   });
 
-  test("Task mode exposes thinking config option and clearToolImages drops superseded html_preview images", async () => {
+  test("Task mode hides thinking config option and clearToolImages drops superseded html_preview images", async () => {
     const cfg = defaultConfig();
     cfg.mcp.load_pi_extensions = false;
     cfg.mcp.load_user_mcp = false;
     const sess = await SessionContext.create({ cwd, modelId: "gemini-neon-high-pool", interactionMode: "task", thinkingLevel: "high", config: cfg });
     try {
       const opts = sess.toConfigOptions();
-      const thinkingOpt = opts.find((o) => o.id === "thinking");
-      expect(thinkingOpt).toBeDefined();
-      expect(thinkingOpt?.currentValue).toBe("high");
+      expect(opts.some((o) => o.id === "thinking")).toBe(false);
+      expect(sess.toModelsState().availableModels.every((m) => m._meta?.supportsReasoningEffort === false)).toBe(true);
+      expect(sess.toModelConfigOption().options.map((o) => o.value).every((v) => v.includes("task"))).toBe(true);
 
       // Queue an html_preview image and a read image; clearing html_preview leaves read intact.
       const imgPath1 = join(cwd, "preview-test.png");

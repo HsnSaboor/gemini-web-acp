@@ -232,7 +232,7 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     db.close();
   });
 
-  test("Task mode thinking level persists via session/set_config_option to SQLite and reloads with locked title", async () => {
+  test("Task mode rejects thinking changes, hides thinking, and reloads with locked title", async () => {
     const dir = makeTempDir();
     const db = new TelemetryDB(join(dir, "telemetry.sqlite"));
     const cfg = defaultConfig();
@@ -263,15 +263,18 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     const sid = (emitted.find((m) => m.id === 1)?.result as { sessionId: string }).sessionId;
     expect(server.getSession(sid)?.interactionMode).toBe("task");
 
-    // Change thinking level to "low" in Task mode via session/set_config_option
+    // Task mode must not accept thinking changes and must not expose a thinking option.
+    expect(server.getSession(sid)?.toConfigOptions().some((o) => o.id === "thinking")).toBe(false);
     await server.handleMessage({
       jsonrpc: "2.0",
       id: 2,
       method: "session/set_config_option",
       params: { sessionId: sid, configId: "thinking", value: "low" },
     });
-    expect(server.getSession(sid)?.thinkingLevel).toBe("low");
-    expect(db.getSession(sid)?.thinking_level).toBe("low");
+    const errorResp = emitted.find((m) => m.id === 2) as { error?: { code?: number; message?: string } } | undefined;
+    expect(errorResp?.error?.code).toBe(-32602);
+    expect(server.getSession(sid)?.thinkingLevel).toBe("high");
+    expect(db.getSession(sid)?.thinking_level).toBe("high");
     expect(db.getSession(sid)?.interaction_mode).toBe("task");
 
     // Set explicit title, close, and reload in a fresh AcpServer
@@ -293,7 +296,7 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     await server2.handleMessage({ jsonrpc: "2.0", id: 5, method: "session/resume", params: { sessionId: sid, cwd: dir } });
     const resumed = server2.getSession(sid)!;
     expect(resumed.interactionMode).toBe("task");
-    expect(resumed.thinkingLevel).toBe("low");
+    expect(resumed.thinkingLevel).toBe("high");
     expect(resumed.titleLockedByClient).toBe(true);
 
     // Subsequent prompt must NOT overwrite the reloaded title with Gemini's conversationTitle

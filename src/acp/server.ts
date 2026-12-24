@@ -733,6 +733,9 @@ export class AcpServer {
           }
           session.setMode(value);
         } else if (configId === "thinking" || configId === "reasoning" || configId === "thought_level") {
+          if (session.interactionMode === "task") {
+            throw new RpcError(-32602, "Thinking level is not configurable in Task mode.");
+          }
           const norm = value.trim().toLowerCase();
           if (!(THINKING_LEVELS as readonly string[]).includes(norm)) {
             throw new RpcError(-32602, `Invalid thinking level: ${value}`);
@@ -1065,15 +1068,19 @@ export class AcpServer {
           reply = `Switched mode to \`${mode}\`.`;
         }
       } else if (cmd === "thinking" && arg) {
-        const normLevel = arg.toLowerCase();
-        if (!(THINKING_LEVELS as readonly string[]).includes(normLevel)) {
-          reply = `Invalid thinking level \`${arg}\`. Valid levels: ${THINKING_LEVELS.map((l) => `\`${l}\``).join(", ")}.`;
+        if (session.interactionMode === "task") {
+          reply = "Thinking level is not configurable in Task mode.";
         } else {
-          const prevMode = session.interactionMode;
-          const level = session.setThinkingLevel(normLevel);
-          this.persistSession(session);
-          this.emitSessionStateUpdates(session, prevMode);
-          reply = `Set thinking level to \`${level}\`.`;
+          const normLevel = arg.toLowerCase();
+          if (!(THINKING_LEVELS as readonly string[]).includes(normLevel)) {
+            reply = `Invalid thinking level \`${arg}\`. Valid levels: ${THINKING_LEVELS.map((l) => `\`${l}\``).join(", ")}.`;
+          } else {
+            const prevMode = session.interactionMode;
+            const level = session.setThinkingLevel(normLevel);
+            this.persistSession(session);
+            this.emitSessionStateUpdates(session, prevMode);
+            reply = `Set thinking level to \`${level}\`.`;
+          }
         }
       } else if (cmd === "stats") {
         reply = "```text\n" + formatDailyStats(this.telemetry.getDailyStats(arg || undefined)) + "\n```";
