@@ -210,11 +210,8 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     const proCandidates = pool.selectCandidates(resolveModelSpec("gemini-neon-high-pool"));
     expect(proCandidates.map((a) => a.id)).toEqual(["mughalistian-pro", "alsaboor1-pro", "mualim-pro"]);
 
-    const pinnedCandidates = pool.selectCandidates(resolveModelSpec("gemini-neon-high-jio"));
-    expect(pinnedCandidates.map((a) => a.id)).toEqual(["mualim-pro"]);
-
-    const freeCandidates = pool.selectCandidates(resolveModelSpec("gemini-helium-high-pool"));
-    expect(freeCandidates.map((a) => a.id)).toEqual(["saboor-free"]);
+    const heliumCandidates = pool.selectCandidates(resolveModelSpec("gemini-helium-high-pro-pool"));
+    expect(heliumCandidates.map((a) => a.id)).toEqual(["mughalistian-pro", "alsaboor1-pro", "mualim-pro"]);
     pool.dispose();
   });
 
@@ -884,7 +881,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       windows: [{ windowType: "5h", windowCode: 1, usedPercent: 20, remainingPercent: 80, remainingUnits: 1920, totalUnits: 2400, resetsAt: null }],
     });
     expect(pool.isCooledDown("mualim-pro")).toBe(false);
-    expect(pool.selectCandidates(resolveModelSpec("gemini-neon-high-jio")).map((a) => a.id)).toEqual(["mualim-pro"]);
+    expect(pool.selectCandidates(resolveModelSpec("gemini-neon-high-pool")).map((a) => a.id)).toContain("mualim-pro");
     pool.dispose();
   });
 
@@ -1584,7 +1581,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       const session = await SessionContext.create({
         sessionId: "sess-persist-1",
         cwd: dir,
-        modelId: "gemini-neon-high-pool",
+        modelId: "gemini-task-pro-pool",
         interactionMode: "task",
         config: cfg,
       });

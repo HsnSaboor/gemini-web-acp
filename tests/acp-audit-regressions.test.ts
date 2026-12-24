@@ -160,7 +160,7 @@ describe("Track 2 S-tier audit regressions", () => {
       expect(s2.getSlot("alsaboor1-pro", "chat")?.cursorRid).toBe("r_100");
       await acp2.handleMessage({ jsonrpc: "2.0", id: 11, method: "session/close", params: { sessionId: sid2 } });
 
-      // Simulate restart into pinned model (mualim-pro) on same thread -> does NOT keep alsaboor1-pro
+      // Simulate restart into a Chat model on the same thread -> returns to Chat mode with the saved chat slot.
       const out3: Array<Record<string, unknown>> = [];
       const acp3 = new AcpServer({
         config: cfg,
@@ -172,12 +172,12 @@ describe("Track 2 S-tier audit regressions", () => {
         jsonrpc: "2.0",
         id: 20,
         method: "session/new",
-        params: { cwd: dir, threadId: "thr-inherit-1", model: "gemini-neon-high-jio" },
+        params: { cwd: dir, threadId: "thr-inherit-1", model: "gemini-neon-high-pool" },
       });
       const sid3 = (out3.find((m) => m.id === 20)!.result as { sessionId: string }).sessionId;
       const s3 = acp3.getSession(sid3)!;
-      expect(s3.assignedAccountId).toBe("mualim-pro");
-      expect(s3.pendingModeHandoff).toEqual({ fromMode: "task", toMode: "chat" });
+      expect(s3.assignedAccountId).toBe("alsaboor1-pro");
+      expect(s3.interactionMode).toBe("chat");
       await acp3.handleMessage({ jsonrpc: "2.0", id: 21, method: "session/close", params: { sessionId: sid3 } });
 
       // Same-mode resume without a matching slot (chat -> chat on mualim-pro with no mualim-pro slot) -> session_resume
@@ -192,12 +192,12 @@ describe("Track 2 S-tier audit regressions", () => {
         jsonrpc: "2.0",
         id: 30,
         method: "session/new",
-        params: { cwd: dir, threadId: "thr-inherit-1", model: "gemini-neon-high-jio" },
+        params: { cwd: dir, threadId: "thr-inherit-1", model: "gemini-neon-high-pool" },
       });
       const sid4 = (out4.find((m) => m.id === 30)!.result as { sessionId: string }).sessionId;
       const s4 = acp4.getSession(sid4)!;
-      expect(s4.assignedAccountId).toBe("mualim-pro");
-      expect(s4.pendingHandoffReason).toBe("session_resume");
+      expect(s4.assignedAccountId).toBe("alsaboor1-pro");
+      expect(s4.pendingHandoffReason).toBeNull();
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
@@ -772,20 +772,15 @@ describe("Track 2 S-tier audit regressions", () => {
       writeFileSync(imgFile, "png");
       expect(s.queueToolImage(imgFile, "html_preview", "hash-1")).toBe(true);
 
-      // Cross-tier & pinnedAccountId mismatch in setModel
+      // Chat/Task model switching keeps the same account and toggles interaction mode.
       s.hasSentFirstTurn = true;
       s.assignedAccountId = "alsaboor1-pro";
       s.conversationUrl = "https://gemini.google.com/u/2/devmode/pro-chat?pageId=none";
-      s.setModel("gemini-neon-high-jio"); // pinnedAccountId: mualim-pro
-      expect(s.assignedAccountId).toBe("mualim-pro");
-      expect(s.conversationUrl).toBeNull();
-      expect(s.consumePendingHandoffReason()).toBe("account_failover");
-
-      s.conversationUrl = "https://gemini.google.com/u/1/devmode/pro-chat2?pageId=none";
-      s.setModel("gemini-helium-high-pool"); // tier: free
-      expect(s.assignedAccountId).toBeNull();
-      expect(s.conversationUrl).toBeNull();
-      expect(s.consumePendingHandoffReason()).toBe("account_failover");
+      s.setModel("gemini-task-pro-pool");
+      expect(s.assignedAccountId).toBe("alsaboor1-pro");
+      expect(s.interactionMode).toBe("task");
+      s.setModel("gemini-neon-high-pool");
+      expect(s.interactionMode).toBe("chat");
       s.dispose();
 
       // extractTrailingAttachedPaths post-</user_request> + extForMime non-string guard

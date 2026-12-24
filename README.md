@@ -20,16 +20,14 @@ Pure-browserless ACP v1 bridge for Gemini Web built in TypeScript and compiled w
 
 ## Logical ACP Models
 
-| Model ID | Mode | Default Thinking | Routing |
-| --- | --- | --- | --- |
-| `gemini-neon-high-pool` | Chat | High | Rotates Pro pool by lowest `jSf9Qc` 5h used % |
-| `gemini-neon-high-jio` | Chat | High | Pinned to primary Pro account (`mualim-pro`) |
-| `gemini-task-pro-pool` | Task | High | Opt-in Task mode with Turn-1 split-brain guardrail |
-| `gemini-helium-high-pool` | Chat | High | Rotates Free pool (`Helium`) |
-| `gemini-helium-high-pro-pool` | Chat | High | Rotates Pro pool (`Helium`) |
-| `gemini-helium-task-pro-pool` | Task | Fixed High | Pro pool Task mode (`Helium`); no thinking config |
+| Model ID | Name | Thinking config |
+| --- | --- | --- |
+| `gemini-neon-high-pool` | Gemini Neon Chat | Configurable (Low / Medium / High) |
+| `gemini-helium-high-pro-pool` | Gemini Helium Chat | Configurable (Low / Medium / High) |
+| `gemini-task-pro-pool` | Gemini Neon Task | Fixed High (not configurable) |
+| `gemini-helium-task-pro-pool` | Gemini Helium Task | Fixed High (not configurable) |
 
-Chat mode supports configurable thinking levels; Task mode uses fixed High thinking and exposes only Task models.
+All four models use the shared AI Pro account pool by lowest 5h usage. Task models always use fixed High thinking and do not expose a thinking-level config option.
 
 ## Build & Setup
 

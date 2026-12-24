@@ -141,9 +141,9 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(init.agentCapabilities.mcpCapabilities).toEqual({ http: true, sse: false, acp: false });
     expect(init.availableModels.map((m) => m.modelId)).toEqual([
       "gemini-neon-high-pool",
-      "gemini-neon-high-jio",
-      "gemini-helium-high-pool",
       "gemini-helium-high-pro-pool",
+      "gemini-task-pro-pool",
+      "gemini-helium-task-pro-pool",
     ]);
 
     await acp.handleMessage({
@@ -170,8 +170,8 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(newRes.modes.currentModeId).toBe("chat");
     expect(newRes.models.currentModelId).toBe("gemini-neon-high-pool");
     expect(newRes.models.availableModels[0]?._meta?.reasoningEfforts?.length).toBe(3);
-    // Chat exposes mode + model + thinking config options; Task must not expose thinking.
-    expect(newRes.configOptions.map((c) => c.id)).toEqual(["mode", "model", "thinking"]);
+    // Chat models expose model + thinking config options; Task models must not expose thinking.
+    expect(newRes.configOptions.map((c) => c.id)).toEqual(["model", "thinking"]);
 
     await acp.handleMessage({
       jsonrpc: "2.0",
@@ -179,9 +179,9 @@ describe("ACP v1 server & T3 proxy", () => {
       method: "session/set_mode",
       params: { sessionId: newRes.sessionId, modeId: "task" },
     });
-    expect(acp.getSession(newRes.sessionId)!.model.id).toBe("gemini-neon-high-pool");
+    expect(acp.getSession(newRes.sessionId)!.model.id).toBe("gemini-task-pro-pool");
     expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
-    expect(acp.getSession(newRes.sessionId)!.toConfigOptions().map((c) => c.id)).toEqual(["mode", "model"]);
+    expect(acp.getSession(newRes.sessionId)!.toConfigOptions().map((c) => c.id)).toEqual(["model"]);
     expect(
       out.some(
         (m) =>
@@ -191,17 +191,7 @@ describe("ACP v1 server & T3 proxy", () => {
       ),
     ).toBe(true);
 
-    // Selecting a model inside Task mode leaves Task mode active and still hides thinking.
-    await acp.handleMessage({
-      jsonrpc: "2.0",
-      id: 22,
-      method: "session/set_model",
-      params: { sessionId: newRes.sessionId, modelId: "gemini-neon-high-jio" },
-    });
-    expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
-    expect(acp.getSession(newRes.sessionId)!.toConfigOptions().map((c) => c.id)).toEqual(["mode", "model"]);
-
-    // Thinking changes are rejected while Task mode is active.
+    // Thinking changes are rejected while a Task model is active.
     await acp.handleMessage({
       jsonrpc: "2.0",
       id: 21,
@@ -211,16 +201,16 @@ describe("ACP v1 server & T3 proxy", () => {
     const taskThinkingResp = out.find((m) => m.id === 21) as { error?: { code?: number } } | undefined;
     expect(taskThinkingResp?.error?.code).toBe(-32602);
 
-    // Returning to Chat restores the thinking config option.
+    // Selecting a Chat model switches back to Chat mode and restores thinking.
     await acp.handleMessage({
       jsonrpc: "2.0",
-      id: 23,
-      method: "session/set_config_option",
-      params: { sessionId: newRes.sessionId, configId: "mode", value: "chat" },
+      id: 22,
+      method: "session/set_model",
+      params: { sessionId: newRes.sessionId, modelId: "gemini-helium-high-pro-pool" },
     });
     const session = acp.getSession(newRes.sessionId)!;
     expect(session.interactionMode).toBe("chat");
-    expect(session.toConfigOptions().map((c) => c.id)).toEqual(["mode", "model", "thinking"]);
+    expect(session.toConfigOptions().map((c) => c.id)).toEqual(["model", "thinking"]);
     expect(session.thinkingLevel).toBe("high");
     const toolNames = session.getTools().map((t) => t.name);
     expect(toolNames).toContain("delegate_task");
@@ -302,7 +292,7 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(forked.conversationUrl).toBeNull();
     expect(forked.hasSentFirstTurn).toBe(true);
     expect(db.getSessionMessages(forkRes.sessionId, 10).length).toBeGreaterThanOrEqual(2);
-    expect(forked.model.id).toBe("gemini-neon-high-jio");
+    expect(forked.model.id).toBe("gemini-helium-high-pro-pool");
     expect(forked.interactionMode).toBe("chat");
     expect(forked.thinkingLevel).toBe("high");
     expect(forked.title).toBe("Persisted Test");
@@ -899,12 +889,19 @@ describe("ACP v1 server & T3 proxy", () => {
     const cfg = defaultConfig();
     cfg.mcp.load_pi_extensions = false;
     cfg.mcp.load_user_mcp = false;
-    const sess = await SessionContext.create({ cwd, modelId: "gemini-neon-high-pool", interactionMode: "task", thinkingLevel: "high", config: cfg });
+    const sess = await SessionContext.create({ cwd, modelId: "gemini-task-pro-pool", interactionMode: "task", thinkingLevel: "high", config: cfg });
     try {
       const opts = sess.toConfigOptions();
       expect(opts.some((o) => o.id === "thinking")).toBe(false);
-      expect(sess.toModelsState().availableModels.every((m) => m._meta?.supportsReasoningEffort === false)).toBe(true);
-      expect(sess.toModelConfigOption().options.map((o) => o.value)).toContain("gemini-neon-high-pool");
+      const states = sess.toModelsState().availableModels;
+      expect(states.find((m) => m.modelId === "gemini-task-pro-pool")?._meta?.supportsReasoningEffort).toBe(false);
+      expect(states.find((m) => m.modelId === "gemini-neon-high-pool")?._meta?.supportsReasoningEffort).toBe(true);
+      expect(sess.toModelConfigOption().options.map((o) => o.value)).toEqual([
+        "gemini-neon-high-pool",
+        "gemini-helium-high-pro-pool",
+        "gemini-task-pro-pool",
+        "gemini-helium-task-pro-pool",
+      ]);
 
       // Queue an html_preview image and a read image; clearing html_preview leaves read intact.
       const imgPath1 = join(cwd, "preview-test.png");
@@ -979,7 +976,7 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(thrownReply.error?.message).toBe("upstream socket reset");
   });
 
-  test("free-tier Helium reports 32_768 context window in live onToolEvent and end-of-turn usage_update", async () => {
+  test("Helium Chat reports 1M context window in live onToolEvent and end-of-turn usage_update", async () => {
     const out: Array<Record<string, unknown>> = [];
     const cfg = defaultConfig();
     cfg.mcp.load_pi_extensions = false;
@@ -1005,8 +1002,8 @@ describe("ACP v1 server & T3 proxy", () => {
           onChunk("Helium reply");
           return {
             text: "Helium reply",
-            accountId: "free-helium-1",
-            accountTier: "free",
+            accountId: "mughalistian-pro",
+            accountTier: "pro",
             status: "ok",
           };
         },
@@ -1018,7 +1015,7 @@ describe("ACP v1 server & T3 proxy", () => {
       jsonrpc: "2.0",
       id: 1,
       method: "session/new",
-      params: { cwd, model: "gemini-helium-high-pool" },
+      params: { cwd, model: "gemini-helium-high-pro-pool" },
     });
     const sid = (out.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
 
@@ -1039,10 +1036,10 @@ describe("ACP v1 server & T3 proxy", () => {
     // At least one live usage_update (at 3rd tool call) and one end-of-turn usage_update.
     expect(usageUpdates.length).toBeGreaterThanOrEqual(2);
     for (const u of usageUpdates) {
-      expect(u.size).toBe(32_768);
-      expect(u.used).toBeLessThanOrEqual(32_768);
+      expect(u.size).toBe(1_048_576);
+      expect(u.used).toBeLessThanOrEqual(1_048_576);
     }
-    expect(acp.getSession(sid)!.cumulativeContextTokens).toBe(32_768);
+    expect(acp.getSession(sid)!.cumulativeContextTokens).toBeGreaterThan(0);
   });
 
   test("Scratch, non-existent, and omitted cwd work cleanly across session/new, context, skills, and file:// resource_link", async () => {
