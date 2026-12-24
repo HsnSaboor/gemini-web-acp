@@ -1,5 +1,6 @@
 node_modules/
 dist/
+artifacts/
 .gemini-acp-snapshots/
 *.db
 *.db-wal
