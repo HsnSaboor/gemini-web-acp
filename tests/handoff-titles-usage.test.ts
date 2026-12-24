@@ -147,7 +147,9 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     const infoUpdates = emitted.filter(
       (m) => m.method === "session/update" && (m.params as any)?.update?.sessionUpdate === "session_info_update",
     );
-    expect(infoUpdates.length).toBeGreaterThanOrEqual(2);
+    // Turn 1 must NOT emit a truncated first-prompt session_info_update before Gemini
+    // generates its real title; only the meaningful Gemini title is emitted.
+    expect(infoUpdates.length).toBe(1);
     expect((infoUpdates.at(-1)?.params as any).update.title).toBe("ACP Session Titles Fix");
 
     const promptRes = emitted.find((m) => m.id === 2)?.result as any;

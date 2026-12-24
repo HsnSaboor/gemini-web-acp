@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { hashFileContent, logStderr } from "../config.ts";
@@ -11,6 +11,75 @@ export const DEFAULT_ARDIA_SOCKET = join(
   "ardia-gpui",
   "ArdiaControl.sock",
 );
+export const DEFAULT_ARDIA_CONTROL_JSON = join(
+  process.env.XDG_CONFIG_HOME || join(homedir(), ".config"),
+  "ardia",
+  "ArdiaControl.json",
+);
+
+/**
+ * Tab-scoped performance CSS injected ONLY into `gemini-web-acp` controlled tabs.
+ * Disables continuous spinner/sparkle animations & smooth-scroll overhead across huge
+ * Angular DOMs (50k+ nodes) without hiding any elements or breaking layout/visibility checks.
+ */
+export const PERF_STYLE_SHIM = `(() => {
+  if (document.getElementById('gwa-perf-css')) return true;
+  const s = document.createElement('style');
+  s.id = 'gwa-perf-css';
+  s.textContent = '*, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }';
+  (document.head || document.documentElement)?.appendChild(s);
+  return true;
+})()`;
+
+/** Non-essential telemetry/font/favicon URLs blocked strictly on `gemini-web-acp` controlled tabs. */
+export const BLOCKED_AUTOMATION_URLS: string[] = [
+  "*://play.google.com/log*",
+  "*://*.google-analytics.com/*",
+  "*://*.doubleclick.net/*",
+  "*://fonts.gstatic.com/*",
+  "*://fonts.googleapis.com/*",
+  "*://gemini.google.com/_/BardChatUi/cspreport*",
+  "*://www.google.com/s2/favicons*",
+];
+export const BACKGROUND_RAF_SHIM = `(() => {
+  if (window.__gwaRafShimInstalled) return true;
+  window.__gwaRafShimInstalled = true;
+  const nativeRaf = window.requestAnimationFrame.bind(window);
+  const nativeCaf = window.cancelAnimationFrame.bind(window);
+  let nextId = 1;
+  let lastNativeTick = performance.now();
+  const pending = new Map();
+  window.requestAnimationFrame = function(cb) {
+    const id = nextId++;
+    const entry = { cb, done: false, natId: 0, timerId: 0 };
+    pending.set(id, entry);
+    const run = (fromNative, ts) => {
+      if (entry.done) return;
+      entry.done = true;
+      pending.delete(id);
+      if (fromNative) {
+        lastNativeTick = performance.now();
+        if (entry.timerId) clearTimeout(entry.timerId);
+      } else if (entry.natId) {
+        nativeCaf(entry.natId);
+      }
+      try { cb(typeof ts === 'number' ? ts : performance.now()); } catch {}
+    };
+    entry.natId = nativeRaf((ts) => run(true, ts));
+    const occluded = document.visibilityState === 'hidden' || (performance.now() - lastNativeTick) > 80;
+    entry.timerId = setTimeout(() => run(false, performance.now()), occluded ? 16 : 48);
+    return id;
+  };
+  window.cancelAnimationFrame = function(id) {
+    const entry = pending.get(id);
+    if (!entry) return nativeCaf(id);
+    entry.done = true;
+    pending.delete(id);
+    if (entry.natId) nativeCaf(entry.natId);
+    if (entry.timerId) clearTimeout(entry.timerId);
+  };
+  return true;
+})()`;
 
 export interface ArdiaTab {
   id: string;
@@ -108,14 +177,292 @@ function hashFiles(filePaths: string[]): string[] {
   return out;
 }
 
+interface PendingCdpCall {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface ArdiaControlFile {
+  port?: number;
+  browser?: string;
+  token?: string;
+  generation?: number;
+}
+
+/**
+ * Persistent browser-level CDP WebSocket connection to Ardia's local DevTools server
+ * (`~/.config/ardia/ArdiaControl.json`). Eliminates per-poll `ardia browse cdp` OS
+ * subprocess spawns (~5-10ms vs 250ms-20s) and keeps collapsed background tabs
+ * unthrottled via `Emulation.setFocusEmulationEnabled` + `Page.setWebLifecycleState`
+ * + `BACKGROUND_RAF_SHIM`.
+ */
+class DirectCdpConnection {
+  private ws: WebSocket | null = null;
+  private connectPromise: Promise<WebSocket> | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingCdpCall>();
+  private readonly tabToTarget = new Map<string, string>();
+  private readonly targetToSession = new Map<string, string>();
+  private readonly unthrottledSessions = new Set<string>();
+  private readonly controlJsonPath: string;
+
+  constructor(controlJsonPath = process.env.ARDIA_CONTROL_JSON ?? DEFAULT_ARDIA_CONTROL_JSON) {
+    this.controlJsonPath = controlJsonPath;
+  }
+
+  private readEndpointUrl(): string | null {
+    try {
+      if (!existsSync(this.controlJsonPath)) return null;
+      const raw = JSON.parse(readFileSync(this.controlJsonPath, "utf8")) as ArdiaControlFile;
+      if (
+        typeof raw.port !== "number" ||
+        raw.port <= 0 ||
+        typeof raw.browser !== "string" ||
+        !raw.browser.startsWith("/devtools/browser/") ||
+        typeof raw.token !== "string" ||
+        raw.token.length < 16
+      ) {
+        return null;
+      }
+      return `ws://127.0.0.1:${raw.port}${raw.browser}?token=${encodeURIComponent(raw.token)}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private resetSocket(reason: string): void {
+    const sock = this.ws;
+    this.ws = null;
+    this.connectPromise = null;
+    this.targetToSession.clear();
+    this.unthrottledSessions.clear();
+    if (sock) {
+      try {
+        sock.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    const err = new Error(reason);
+    for (const [id, p] of this.pending) {
+      clearTimeout(p.timer);
+      this.pending.delete(id);
+      p.reject(err);
+    }
+  }
+
+  private async ensureSocket(): Promise<WebSocket> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return this.ws;
+    if (this.connectPromise) return this.connectPromise;
+    const url = this.readEndpointUrl();
+    if (!url) throw new Error("ArdiaControl.json endpoint unavailable");
+    this.connectPromise = new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(url);
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {}
+        this.connectPromise = null;
+        reject(new Error("Direct Ardia CDP WebSocket connect timed out"));
+      }, 4_000);
+      ws.addEventListener(
+        "open",
+        () => {
+          clearTimeout(timer);
+          this.ws = ws;
+          this.connectPromise = null;
+          resolve(ws);
+        },
+        { once: true },
+      );
+      ws.addEventListener("message", (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            id?: number;
+            method?: string;
+            params?: Record<string, unknown>;
+            result?: unknown;
+            error?: { message?: string; code?: number };
+          };
+          if (typeof msg.id === "number") {
+            const call = this.pending.get(msg.id);
+            if (!call) return;
+            clearTimeout(call.timer);
+            this.pending.delete(msg.id);
+            if (msg.error) {
+              call.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
+            } else {
+              call.resolve(msg.result);
+            }
+            return;
+          }
+          if (msg.method === "Target.detachedFromTarget" && typeof msg.params?.sessionId === "string") {
+            const sid = msg.params.sessionId;
+            this.unthrottledSessions.delete(sid);
+            for (const [tid, s] of this.targetToSession) {
+              if (s === sid) this.targetToSession.delete(tid);
+            }
+          } else if (msg.method === "Target.targetDestroyed" && typeof msg.params?.targetId === "string") {
+            const tid = msg.params.targetId;
+            const sid = this.targetToSession.get(tid);
+            if (sid) this.unthrottledSessions.delete(sid);
+            this.targetToSession.delete(tid);
+            for (const [tabId, t] of this.tabToTarget) {
+              if (t === tid) this.tabToTarget.delete(tabId);
+            }
+          }
+        } catch {
+          // Ignore malformed frames.
+        }
+      });
+      ws.addEventListener("close", () => {
+        clearTimeout(timer);
+        if (this.ws === ws) {
+          this.resetSocket("Direct Ardia CDP WebSocket closed");
+        }
+      });
+      ws.addEventListener("error", () => {
+        clearTimeout(timer);
+        if (this.ws === ws) {
+          this.resetSocket("Direct Ardia CDP WebSocket error");
+        } else {
+          this.connectPromise = null;
+          reject(new Error("Direct Ardia CDP WebSocket failed to connect"));
+        }
+      });
+    });
+    return this.connectPromise;
+  }
+
+  async send<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    const ws = await this.ensureSocket();
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Direct CDP ${method} timed out after ${Math.round(timeoutMs / 1000)}s`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+      try {
+        ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async unthrottleSession(sessionId: string): Promise<void> {
+    if (this.unthrottledSessions.has(sessionId)) return;
+    this.unthrottledSessions.add(sessionId);
+    const combinedInit = `${BACKGROUND_RAF_SHIM};\n${PERF_STYLE_SHIM};`;
+    await Promise.allSettled([
+      this.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId, 4_000),
+      this.send("Page.setWebLifecycleState", { state: "active" }, sessionId, 4_000),
+      this.send("Network.enable", {}, sessionId, 4_000).then(() =>
+        this.send("Network.setBlockedURLs", { urls: BLOCKED_AUTOMATION_URLS }, sessionId, 4_000),
+      ),
+      this.send("Page.addScriptToEvaluateOnNewDocument", { source: combinedInit }, sessionId, 4_000),
+      this.send(
+        "Runtime.evaluate",
+        { expression: combinedInit, returnByValue: true },
+        sessionId,
+        4_000,
+      ),
+    ]);
+  }
+
+  async ensureSession(
+    tabId: string,
+    resolveTargetId: (tabId: string) => Promise<string | null>,
+  ): Promise<string> {
+    let targetId = this.tabToTarget.get(tabId) ?? null;
+    if (targetId) {
+      const existingSession = this.targetToSession.get(targetId);
+      if (existingSession) {
+        await this.unthrottleSession(existingSession);
+        return existingSession;
+      }
+    }
+    if (!targetId) {
+      targetId = await resolveTargetId(tabId);
+      if (!targetId) throw new Error(`No CDP targetId found for Ardia tab ${tabId}`);
+      this.tabToTarget.set(tabId, targetId);
+    }
+    try {
+      const attached = await this.send<{ sessionId?: string }>(
+        "Target.attachToTarget",
+        { targetId, flatten: true },
+        undefined,
+        6_000,
+      );
+      if (!attached?.sessionId) throw new Error(`Target.attachToTarget returned no sessionId for ${tabId}`);
+      this.targetToSession.set(targetId, attached.sessionId);
+      await this.unthrottleSession(attached.sessionId);
+      return attached.sessionId;
+    } catch (err) {
+      // Cached targetId may be stale after navigation/reopen — refresh once.
+      this.tabToTarget.delete(tabId);
+      this.targetToSession.delete(targetId);
+      const freshTargetId = await resolveTargetId(tabId);
+      if (!freshTargetId || freshTargetId === targetId) throw err;
+      this.tabToTarget.set(tabId, freshTargetId);
+      const attached = await this.send<{ sessionId?: string }>(
+        "Target.attachToTarget",
+        { targetId: freshTargetId, flatten: true },
+        undefined,
+        6_000,
+      );
+      if (!attached?.sessionId) throw new Error(`Target.attachToTarget returned no sessionId for ${tabId}`);
+      this.targetToSession.set(freshTargetId, attached.sessionId);
+      await this.unthrottleSession(attached.sessionId);
+      return attached.sessionId;
+    }
+  }
+
+  invalidateTab(tabId: string): void {
+    const tid = this.tabToTarget.get(tabId);
+    if (tid) {
+      const sid = this.targetToSession.get(tid);
+      if (sid) this.unthrottledSessions.delete(sid);
+      this.targetToSession.delete(tid);
+    }
+    this.tabToTarget.delete(tabId);
+  }
+
+  rearmUnthrottle(tabId: string): void {
+    const tid = this.tabToTarget.get(tabId);
+    if (!tid) return;
+    const sid = this.targetToSession.get(tid);
+    if (sid) this.unthrottledSessions.delete(sid);
+  }
+
+  dispose(): void {
+    this.tabToTarget.clear();
+    this.resetSocket("Direct Ardia CDP disposed");
+  }
+}
+
 /**
  * Ardia Browser controller via the sanctioned, permanently approved `ardia` CLI
- * (`ardia call` + `ardia browse cdp`). Routing through `ardia` instead of opening a
- * raw Unix socket per binary hash avoids re-prompting Ardia's approval dialog every
- * time `gemini-web-acp` is rebuilt, and drives tabs 100% in the background.
+ * (`ardia call` for tab lifecycle + direct persistent CDP WebSocket with CLI fallback).
+ * Drives tabs 100% in the background without ever stealing window focus or stalling on
+ * occluded Chromium rAF throttling.
  */
 export class ArdiaClient implements BrowserClient {
   readonly socketPath: string;
+  private readonly directCdp = new DirectCdpConnection();
 
   constructor(socketPath = process.env.ARDIA_SOCKET ?? DEFAULT_ARDIA_SOCKET) {
     this.socketPath = socketPath;
@@ -216,6 +563,7 @@ export class ArdiaClient implements BrowserClient {
 
   async navigate(tabId: string, url: string): Promise<void> {
     await this.call("tabs.navigate", { tab: tabId, url });
+    this.directCdp.rearmUnthrottle(tabId);
   }
 
   async holdTabs(sessionKey: string, tabIds: string[]): Promise<void> {
@@ -235,7 +583,41 @@ export class ArdiaClient implements BrowserClient {
   }
 
   async closeTab(tabId: string): Promise<void> {
+    this.directCdp.invalidateTab(tabId);
     await this.call("close_tab", { tab: tabId }).catch(() => {});
+  }
+
+  /** Resolves an Ardia tab ID (`tab-...`) to its live Chromium CDP targetId, waking it if asleep. */
+  private async resolveTargetId(tabId: string): Promise<string | null> {
+    const lookup = async (): Promise<{ targetId: string | null; found: boolean }> => {
+      const windows = await this.call<Array<{ tabs?: Array<{ id?: string; targetId?: string | null }> }>>(
+        "windows",
+        {},
+      );
+      for (const w of Array.isArray(windows) ? windows : []) {
+        for (const t of Array.isArray(w?.tabs) ? w.tabs : []) {
+          if (t?.id === tabId) {
+            return {
+              targetId: typeof t.targetId === "string" && t.targetId.length > 0 ? t.targetId : null,
+              found: true,
+            };
+          }
+        }
+      }
+      return { targetId: null, found: false };
+    };
+
+    const first = await lookup();
+    if (first.targetId) return first.targetId;
+    if (first.found) {
+      await this.call("apply", { ops: [{ op: "tab.wake", tabs: [tabId] }] }).catch(() => {});
+    }
+    for (let i = 0; i < 12; i++) {
+      await Bun.sleep(200);
+      const next = await lookup();
+      if (next.targetId) return next.targetId;
+    }
+    return null;
   }
 
   private async cdp<T = unknown>(
@@ -245,6 +627,25 @@ export class ArdiaClient implements BrowserClient {
     timeoutMs = 40_000,
     retryOnTimeout = true,
   ): Promise<T> {
+    // Fast path: persistent direct CDP WebSocket (~5-10ms per call, zero OS process spawns).
+    try {
+      const sessionId = await this.directCdp.ensureSession(tabId, (id) => this.resolveTargetId(id));
+      return await this.directCdp.send<T>(method, params, sessionId, timeoutMs);
+    } catch (directErr) {
+      const msg = directErr instanceof Error ? directErr.message : String(directErr);
+      // If session was invalidated mid-call, retry direct CDP once before falling back to CLI.
+      if (/Session with given id not found|Target closed|WebSocket closed|No target/i.test(msg)) {
+        this.directCdp.invalidateTab(tabId);
+        try {
+          const sessionId = await this.directCdp.ensureSession(tabId, (id) => this.resolveTargetId(id));
+          return await this.directCdp.send<T>(method, params, sessionId, timeoutMs);
+        } catch {
+          // Fall through to CLI fallback below.
+        }
+      }
+      logStderr("ardia", `Direct CDP ${method} fell back to CLI: ${msg.slice(0, 140)}`);
+    }
+
     const body = JSON.stringify(params);
     let lastErr: Error | null = null;
     let socketRetries = 0;
@@ -361,6 +762,6 @@ export class ArdiaClient implements BrowserClient {
   }
 
   dispose(): void {
-    // Stateless CLI wrapper — no lingering socket handles to leak.
+    this.directCdp.dispose();
   }
 }

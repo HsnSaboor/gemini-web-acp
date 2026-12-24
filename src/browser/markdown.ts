@@ -247,3 +247,78 @@ export function stableMarkdownPrefix(md: string, generating: boolean): string {
   }
   return candidate;
 }
+
+/**
+ * Computes the safe remaining text delta to emit when flushing a Gemini Web
+ * response whose DOM may have been slightly reformatted after an earlier
+ * streamed prefix (`emittedText`) was already sent to ACP.
+ *
+ * Never slices blindly by `emittedText.length` (which chops mid-word when an
+ * earlier paragraph shrinks or reflows, e.g. `"Antigravity"` -> `"tigravity"`).
+ */
+export function computeStreamDelta(emittedText: string, latestText: string): string {
+  if (!latestText) return "";
+  if (!emittedText) return latestText;
+  if (latestText === emittedText) return "";
+
+  // 1. Exact prefix fast-path.
+  if (latestText.startsWith(emittedText)) {
+    return latestText.slice(emittedText.length);
+  }
+
+  // 2. Exact tail-anchor match: locate the end of `emittedText` inside `latestText`
+  //    so any earlier whitespace/markdown reflow doesn't shift the cut index.
+  const trimmedEmitted = emittedText.trimEnd();
+  if (trimmedEmitted.length >= 12) {
+    const anchorLengths = [80, 48, 28, 16, 12];
+    for (const len of anchorLengths) {
+      if (trimmedEmitted.length < len) continue;
+      const anchor = trimmedEmitted.slice(-len);
+      if (!anchor.trim()) continue;
+      const idx = latestText.lastIndexOf(anchor);
+      if (idx !== -1) {
+        const after = idx + anchor.length;
+        return latestText.slice(after);
+      }
+    }
+  }
+
+  // 3. Normalized last-line match: handles minor markdown/whitespace edits on the
+  //    last emitted line.
+  const emittedLines = trimmedEmitted
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter((l) => l.length >= 8);
+  const lastEmittedLine = emittedLines.at(-1);
+  if (lastEmittedLine) {
+    const latestLines = latestText.split(/\r?\n/);
+    for (let i = latestLines.length - 1; i >= 0; i--) {
+      const norm = latestLines[i]!.replace(/\s+/g, " ").trim();
+      if (norm === lastEmittedLine || norm.endsWith(lastEmittedLine)) {
+        const remainderLines = latestLines.slice(i + 1);
+        const rem = remainderLines.join("\n");
+        return rem ? `\n${rem}` : "";
+      }
+    }
+  }
+
+  // 4. Safe boundary fallback: compute longest common prefix and snap back to a
+  //    paragraph/line/word boundary so we NEVER slice mid-word.
+  let common = 0;
+  const minLen = Math.min(emittedText.length, latestText.length);
+  while (common < minLen && emittedText.charCodeAt(common) === latestText.charCodeAt(common)) {
+    common += 1;
+  }
+  if (common === 0) {
+    // Completely rewritten response — emit the full latest text on a fresh paragraph
+    // so the user never receives a half-chopped tail.
+    return emittedText.endsWith("\n\n") ? latestText : `\n\n${latestText}`;
+  }
+  let cut = common;
+  // If `cut` landed inside an alphanumeric word, walk back to the start of that word/line.
+  if (cut < latestText.length && /[A-Za-z0-9_]/.test(latestText[cut]!) && /[A-Za-z0-9_]/.test(latestText[cut - 1]!)) {
+    const prevBreak = Math.max(latestText.lastIndexOf("\n", cut - 1), latestText.lastIndexOf(" ", cut - 1));
+    cut = prevBreak >= 0 ? prevBreak + 1 : 0;
+  }
+  return latestText.slice(cut);
+}

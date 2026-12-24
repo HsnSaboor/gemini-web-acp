@@ -166,6 +166,8 @@ export function isMeaningfulGeminiTitle(title: string | null | undefined): title
   if (t.length < 3 || t.length > 140) return false;
   if (/^(?:google\s+)?gemini(?:\s+web|\s+advanced|\s+devmode)?$/i.test(t)) return false;
   if (/^(?:new\s+chat|untitled(?:\s+chat)?|developer\s+mode|loading\.{0,3}|chat)$/i.test(t)) return false;
+  if (/(?:@Gemini|\[acp_session_id=|<t3_code_instructions|<user_request|^Context handoff\b)/i.test(t)) return false;
+  if (/\.{3}$|…$/.test(t)) return false;
   return true;
 }
 

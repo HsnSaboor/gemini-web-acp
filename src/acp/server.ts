@@ -950,29 +950,29 @@ export class AcpServer {
       return;
     }
 
-    // If this session inherited conversation slots from an earlier session on the same
-    // T3 thread, check whether the first prompt is a rollback/rewind (must open a fresh
-    // Gemini chat so rolled-back future turns are not leaked) or a forward return from
-    // another harness (`pi -> gemini -> pi -> gemini`, reuse cached Gemini chat + delta).
+    // Check for rollback/rewind handoffs unconditionally (both on inherited thread
+    // sessions and active sessions) so rolled-back future turns are never leaked from
+    // an older Gemini Web chat. On forward harness returns (`pi -> gemini -> pi -> gemini`),
+    // reuse the cached Gemini chat and wrap only the missed delta.
     let effectiveRawPrompt = rawPrompt;
-    if (session.inheritedFromThread) {
+    const inboundHandoff = parseInboundHandoff(rawPrompt);
+    if (isRollbackOrRewindHandoff(rawPrompt)) {
       session.inheritedFromThread = false;
-      if (isRollbackOrRewindHandoff(rawPrompt)) {
-        logStderr("acp", `Detected rollback/rewind handoff on ${session.sessionId}; clearing inherited thread slots for fresh chat`);
-        session.clearSlots();
-        this.telemetry.deleteConversationSlots(session.sessionId);
-        session.conversationUrl = null;
-        session.hasSentFirstTurn = false;
-      } else {
-        const parsed = parseInboundHandoff(rawPrompt);
-        const reusableSlot = session.getSlot(session.assignedAccountId, session.interactionMode);
-        if (parsed.hasHandoff && reusableSlot) {
-          effectiveRawPrompt = formatHarnessReturnPrompt(parsed);
-          logStderr(
-            "acp",
-            `Reusing cached Gemini chat for thread ${session.threadId} on harness return (${reusableSlot.conversationUrl})`,
-          );
-        }
+      logStderr("acp", `Detected rollback/rewind handoff on ${session.sessionId}; clearing slots for fresh chat`);
+      session.clearSlots();
+      this.telemetry.deleteConversationSlots(session.sessionId);
+      session.conversationUrl = null;
+      session.hasSentFirstTurn = false;
+      session.appliedTabState = null;
+    } else if (session.inheritedFromThread) {
+      session.inheritedFromThread = false;
+      const reusableSlot = session.getSlot(session.assignedAccountId, session.interactionMode);
+      if (inboundHandoff.hasHandoff && reusableSlot) {
+        effectiveRawPrompt = formatHarnessReturnPrompt(inboundHandoff);
+        logStderr(
+          "acp",
+          `Reusing cached Gemini chat for thread ${session.threadId} on harness return (${reusableSlot.conversationUrl})`,
+        );
       }
     }
 
@@ -1010,8 +1010,10 @@ export class AcpServer {
       session.titleLockedByClient = true;
     }
 
-    // Immediately derive and broadcast a clean ACP session title on the first turn
-    // (stripping T3/handoff/attachment wrappers) so clients never stay stuck with raw truncated prompts.
+    // Derive a clean fallback title locally for ACP session/list and telemetry,
+    // but DO NOT call `session.renameT3Thread(derived)` with a truncated first prompt:
+    // calling `t3_thread_update(rename)` sets `titleRenamed: true` in T3 Code and blocks
+    // T3 Code's ThreadTitleRegenerationService from generating a proper AI title.
     const dirtyTitle = Boolean(
       session.title && /<(?:user_request|user_message|t3_code_instructions)|^Context handoff\b/i.test(session.title),
     );
@@ -1020,13 +1022,6 @@ export class AcpServer {
       if (derived && !/^Context handoff\b/i.test(derived)) {
         session.title = derived;
         this.persistSession(session);
-        this.emitSessionUpdate(session.sessionId, {
-          sessionUpdate: "session_info_update",
-          title: session.title,
-          updatedAt: new Date().toISOString(),
-        });
-        // Also apply the clean title to the T3 Code thread sidebar via its MCP tool.
-        void session.renameT3Thread(session.title);
       }
     }
 
@@ -1163,12 +1158,16 @@ export class AcpServer {
         let lastMsgId = 0;
         try {
           const cleanUser = extractCleanUserText(rawPrompt) || rawPrompt.trim();
-          if (cleanUser) {
+          const recordedUserContent =
+            inboundHandoff.hasHandoff && inboundHandoff.handoffBody
+              ? `[Prior harness context (${inboundHandoff.handoffKind ?? "handoff"}): ${inboundHandoff.handoffBody.slice(0, 2500)}]\n\n${cleanUser}`
+              : cleanUser;
+          if (recordedUserContent) {
             lastMsgId = this.telemetry.recordSessionMessage({
               session_id: session.sessionId,
               turn_uuid: turn.turnUuid,
               role: "user",
-              content: cleanUser,
+              content: recordedUserContent,
               model_id: session.model.id,
               account_id: result.accountId,
               interaction_mode: session.interactionMode,
@@ -1276,18 +1275,18 @@ export class AcpServer {
 
       const response: AcpPromptResponseWithUsage = {
         stopReason,
-        usage: {
-          ...standardUsage,
-          promptTokens: turn.promptTokens,
-          mcpResultTokens: turn.mcpResultTokens,
-          mcpCallTokens: turn.mcpCallTokens,
-          textOutputTokens,
-        },
+        usage: standardUsage,
         _meta: {
           modelId: session.model.id,
           accountId: result.accountId,
           interactionMode: session.interactionMode,
           usage: standardUsage,
+          usageBreakdown: {
+            promptTokens: turn.promptTokens,
+            mcpResultTokens: turn.mcpResultTokens,
+            mcpCallTokens: turn.mcpCallTokens,
+            textOutputTokens,
+          },
         },
       };
       this.send({ id, result: response });

@@ -12,7 +12,7 @@ import type { SessionContext } from "../acp/session.ts";
 import type { TelemetryDB } from "../telemetry/db.ts";
 import type { BrowserClient } from "./ardia-client.ts";
 import { captureArtifacts } from "./artifacts.ts";
-import { HTML_TO_MARKDOWN_JS, stableMarkdownPrefix } from "./markdown.ts";
+import { HTML_TO_MARKDOWN_JS, computeStreamDelta, stableMarkdownPrefix } from "./markdown.ts";
 import { normalizeDevmodeConversationUrl, type AccountPool } from "./pool.ts";
 import { captureUsageSnapshot } from "./usage-scraper.ts";
 
@@ -657,30 +657,16 @@ export class DevmodeDriver implements PromptExecutor {
         continue;
       }
 
-      if (st.stopDisabled) {
+      if (st.stopDisabled || (!st.stopEnabled && st.busyIndicator)) {
         if (disabledStopSince === 0) disabledStopSince = Date.now();
-        if (!reloaded && Date.now() - disabledStopSince >= 6_000) {
+        const stuckThresholdMs = st.stopDisabled ? 3_500 : 4_500;
+        if (!reloaded && Date.now() - disabledStopSince >= stuckThresholdMs) {
           reloaded = true;
-          logStderr("driver", "Greyed-out Stop button stuck >=6s; reloading tab to recover composer");
-          await this.client
-            .evalInTab(tabId, `(() => { window.location.reload(); return true; })()`, {
-              timeoutMs: 6000,
-              retryOnTimeout: false,
-            })
-            .catch(() => {});
-          await sleepAbortable(1200, signal);
-          const remountDeadline = Date.now() + 10_000;
-          while (Date.now() < remountDeadline && !signal?.aborted) {
-            const hasEditor = await this.client
-              .evalInTab<boolean>(
-                tabId,
-                `Boolean(document.querySelector('rich-textarea .ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], textarea'))`,
-                { timeoutMs: 5000, retryOnTimeout: false },
-              )
-              .catch(() => false);
-            if (hasEditor) break;
-            await sleepAbortable(200, signal);
-          }
+          logStderr(
+            "driver",
+            `Stuck ${st.stopDisabled ? "greyed-out Stop button" : "busy indicator"} >=${stuckThresholdMs}ms; reloading tab to recover composer`,
+          );
+          await this.reloadAndAwaitEditor(tabId, signal);
           disabledStopSince = 0;
         }
       } else {
@@ -929,11 +915,17 @@ export class DevmodeDriver implements PromptExecutor {
     }
 
     // Verify submission landed (new/mutated user-query, fresh model-response, cleared composer,
-    // or visible Stop/thinking indicator — handles virtualized long chats & image uploads).
-    const verifyExpr = (retryClick: boolean) => `(() => {
-      const prevUqs = ${meta.prevUserQueryCount};
-      const prevMrs = ${meta.prevCount};
-      const prevLastUqSig = ${jsString(meta.prevLastUserQuerySig ?? "")};
+    // or visible Stop button with cleared composer — handles virtualized long chats & image uploads).
+    // CRITICAL: If a "Cancel response generation?" modal appears, NEVER treat `rem === 0` or
+    // `stopVisible` (from the old turn) as submitted; return 'MODAL_SEEN' so we wait for idle,
+    // re-inject the prompt, and click Send cleanly.
+    const verifyExpr = (
+      retryClick: boolean,
+      curMeta: { prevUserQueryCount: number; prevCount: number; prevLastUserQuerySig?: string },
+    ) => `(() => {
+      const prevUqs = ${curMeta.prevUserQueryCount};
+      const prevMrs = ${curMeta.prevCount};
+      const prevLastUqSig = ${jsString(curMeta.prevLastUserQuerySig ?? "")};
       const promptNonEmpty = ${promptNonEmpty ? "true" : "false"};
       const isVisible = (el) => {
         const r = el.getBoundingClientRect();
@@ -945,30 +937,32 @@ export class DevmodeDriver implements PromptExecutor {
         const txt = (d.innerText || '').trim();
         if (!/cancel response generation|wait until the response is cancelled/i.test(txt)) continue;
         const yesBtn = [...d.querySelectorAll('button')].find((b) =>
-          /^yes,?\\s*cancel$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()),
+          /^yes,?\\s*cancel$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()) ||
+          /^yes$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()),
         );
         if (yesBtn && !yesBtn.disabled) yesBtn.click();
+        return 'MODAL_SEEN';
       }
       const uqNodes = [...document.querySelectorAll('user-query, [data-message-author-role="user"]')];
       const mrNodes = [...document.querySelectorAll('model-response, [data-message-author-role="model"]')];
       const uqNow = uqNodes.length;
       const mrNow = mrNodes.length;
       const freshMrs = mrNodes.filter((n) => !n.hasAttribute('data-gwa-stale')).length;
-      if (uqNow > prevUqs || mrNow > prevMrs || freshMrs > 0) return true;
+      if (uqNow > prevUqs || mrNow > prevMrs || freshMrs > 0) return 'SUBMITTED';
       const lastUq = uqNodes.length ? uqNodes[uqNodes.length - 1] : null;
       const lastUqText = lastUq ? (lastUq.innerText || '').trim() : '';
       const lastUqSig = lastUqText.length > 0
         ? lastUqText.length + ':' + lastUqText.slice(0, 48) + ':' + lastUqText.slice(-48)
         : '';
-      if (lastUqSig && lastUqSig !== prevLastUqSig) return true;
+      if (lastUqSig && lastUqSig !== prevLastUqSig) return 'SUBMITTED';
       const ed =
         document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
         document.querySelector('rich-textarea [contenteditable="true"][aria-label*="prompt" i]') ||
         document.querySelector('textarea[aria-label*="prompt" i], textarea');
       const rem = ((ed?.value ?? ed?.innerText ?? '') + '').trim().length;
-      // If we injected non-empty text and clicked Send, and the composer is now empty,
-      // Gemini Web accepted the prompt (even if Stop/DOM nodes are still mounting).
-      if (promptNonEmpty && rem === 0) return true;
+      // If we injected non-empty text and clicked Send, and the composer is now empty
+      // (with no cancel modal open), Gemini Web accepted the prompt.
+      if (promptNonEmpty && rem === 0) return 'SUBMITTED';
       const stopVisible = [...document.querySelectorAll('button')].some((b) => {
         const aria = (b.getAttribute('aria-label') || '').trim();
         const tip = (b.getAttribute('mattooltip') || b.getAttribute('title') || b.getAttribute('data-test-id') || '').trim();
@@ -985,7 +979,8 @@ export class DevmodeDriver implements PromptExecutor {
           /^stop$/i.test(iconText);
         return matches && isVisible(b);
       });
-      if (stopVisible) return true;
+      // Only treat Stop as submitted when composer is cleared (not when unsubmitted text sits in composer).
+      if (stopVisible && (!promptNonEmpty || rem === 0)) return 'SUBMITTED';
       if (${retryClick ? "true" : "false"} && rem > 0) {
         const curSend = [...document.querySelectorAll('button')].find((b) => {
           const a = (b.getAttribute('aria-label') || '').toLowerCase();
@@ -1000,24 +995,49 @@ export class DevmodeDriver implements PromptExecutor {
           ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
         }
       }
-      return false;
+      return 'PENDING';
     })()`;
 
+    let activeMeta = meta;
     let submitted = false;
-    const verifyDeadline = Date.now() + 10_000;
+    let verifyDeadline = Date.now() + 18_000;
     let retried = false;
+    let postSendModalRecoveries = 0;
     while (Date.now() < verifyDeadline) {
       if (opts?.signal?.aborted) throw new Error("Turn cancelled");
       await sleepAbortable(150, opts?.signal);
-      const shouldRetry = !retried && Date.now() > verifyDeadline - 3_500;
+      const shouldRetry = !retried && Date.now() > verifyDeadline - 5_000;
       if (shouldRetry) retried = true;
-      submitted = await this.client
-        .evalInTab<boolean>(tabId, verifyExpr(shouldRetry), {
+      const vRes = await this.client
+        .evalInTab<string | boolean>(tabId, verifyExpr(shouldRetry, activeMeta), {
           timeoutMs: 6000,
           retryOnTimeout: false,
         })
-        .catch(() => false);
-      if (submitted) break;
+        .catch(() => "PENDING");
+      if (vRes === true || vRes === "SUBMITTED") {
+        submitted = true;
+        break;
+      }
+      if (vRes === "MODAL_SEEN" && postSendModalRecoveries < 4) {
+        postSendModalRecoveries += 1;
+        logStderr(
+          "driver",
+          `Post-submit verification saw 'Cancel response generation?' modal (attempt ${postSendModalRecoveries}); waiting for idle and re-submitting`,
+        );
+        await this.ensureIdleBeforeSubmit(tabId, opts?.signal);
+        activeMeta = await this.client.evalInTab<typeof meta>(tabId, prepExpr, {
+          timeoutMs: 12_000,
+          retryOnTimeout: false,
+        });
+        if (promptNonEmpty && activeMeta?.editorLen === 0) {
+          await this.injectEditorText(tabId, prompt).catch(() => false);
+        }
+        await this.client
+          .evalInTab(tabId, sendStepExpr(false), { timeoutMs: 8000, retryOnTimeout: false })
+          .catch(() => ({ state: "ERR" }));
+        retried = false;
+        verifyDeadline = Date.now() + 18_000;
+      }
     }
     if (!submitted) {
       // One-shot recovery ONLY when composer still actually holds unsubmitted text;
@@ -1038,15 +1058,21 @@ export class DevmodeDriver implements PromptExecutor {
           { timeoutMs: 6000, retryOnTimeout: false },
         )
         .catch(() => {});
-      await sleepAbortable(1500, opts?.signal);
-      submitted = await this.client
-        .evalInTab<boolean>(tabId, verifyExpr(false), { timeoutMs: 6000, retryOnTimeout: false })
-        .catch(() => false);
+      for (let i = 0; i < 10 && !submitted; i++) {
+        await sleepAbortable(300, opts?.signal);
+        const vRes = await this.client
+          .evalInTab<string | boolean>(tabId, verifyExpr(false, activeMeta), {
+            timeoutMs: 6000,
+            retryOnTimeout: false,
+          })
+          .catch(() => "PENDING");
+        if (vRes === true || vRes === "SUBMITTED") submitted = true;
+      }
       if (!submitted) {
         throw new Error("Gemini Web did not accept the prompt (composer still contains the text).");
       }
     }
-    return meta;
+    return activeMeta;
   }
 
   private async readDevmodeToolCount(tabId: string): Promise<number> {
@@ -1100,10 +1126,35 @@ export class DevmodeDriver implements PromptExecutor {
     }
   }
 
-  private async clickStop(tabId: string, opts?: { untilIdleMs?: number }): Promise<boolean> {
+  private async reloadAndAwaitEditor(tabId: string, signal?: AbortSignal): Promise<void> {
+    await this.client
+      .evalInTab(tabId, `(() => { window.location.reload(); return true; })()`, {
+        timeoutMs: 6000,
+        retryOnTimeout: false,
+      })
+      .catch(() => {});
+    await sleepAbortable(1000, signal);
+    const remountDeadline = Date.now() + 12_000;
+    while (Date.now() < remountDeadline && !signal?.aborted) {
+      const hasEditor = await this.client
+        .evalInTab<boolean>(
+          tabId,
+          `Boolean(document.querySelector('rich-textarea .ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], textarea'))`,
+          { timeoutMs: 5000, retryOnTimeout: false },
+        )
+        .catch(() => false);
+      if (hasEditor) return;
+      await sleepAbortable(200, signal);
+    }
+  }
+
+  private async clickStop(tabId: string, opts?: { untilIdleMs?: number; allowReload?: boolean }): Promise<boolean> {
     const deadline = Date.now() + Math.max(500, opts?.untilIdleMs ?? 10_000);
+    const allowReload = opts?.allowReload ?? true;
     let clicked = false;
     let sawBusy = false;
+    let stopFirstAttemptAt = 0;
+    let reloaded = false;
     const stepExpr = `(() => {
       const dialogs = [...document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-overlay-pane')];
       for (const d of dialogs) {
@@ -1148,7 +1199,16 @@ export class DevmodeDriver implements PromptExecutor {
         }
         return 'STOP_DISABLED';
       }
-      const busy = Boolean(document.querySelector('.response-container-content .loading-indicator, mat-progress-bar[mode="indeterminate"], mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-busy="true"], bard-avatar.thinking, .thinking-indicator'));
+      const lastModelResp = [...document.querySelectorAll('model-response, [data-message-author-role="model"]')].at(-1) || null;
+      const lastHasActions = Boolean(
+        lastModelResp && lastModelResp.querySelector('message-actions, [data-test-id="message-actions"], button[aria-label*="Good response" i], button[aria-label*="Copy" i]'),
+      );
+      const busySel = '.loading-indicator, mat-progress-bar[mode="indeterminate"], mat-progress-spinner, mat-spinner, [role="progressbar"], [aria-busy="true"], bard-avatar.thinking, .thinking-indicator';
+      const busy = Boolean(
+        !lastHasActions &&
+        lastModelResp &&
+        [...lastModelResp.querySelectorAll(busySel)].some((el) => isVisible(el)),
+      );
       return busy ? 'BUSY' : 'IDLE';
     })()`;
     while (Date.now() < deadline) {
@@ -1156,24 +1216,31 @@ export class DevmodeDriver implements PromptExecutor {
         .evalInTab<string>(tabId, stepExpr, { timeoutMs: 5000, retryOnTimeout: false })
         .catch(() => "IDLE");
       if (!res || res === "IDLE" || res === "ERR") return true;
+      if (stopFirstAttemptAt === 0) stopFirstAttemptAt = Date.now();
       if (res === "MODAL_CONFIRMED") {
         if (!clicked) logStderr("driver", "Auto-confirmed Gemini 'Cancel response generation?' modal");
         clicked = true;
-        await Bun.sleep(220);
-        continue;
-      }
-      if (res === "MODAL_OPEN") {
-        await Bun.sleep(180);
-        continue;
-      }
-      if (res === "STOP_CLICKED") {
+        sawBusy = true;
+      } else if (res === "STOP_CLICKED") {
         clicked = true;
         sawBusy = true;
-        await Bun.sleep(260);
+      } else {
+        sawBusy = true;
+      }
+      // Gemini Web's client-side cancel state machine can deadlock on "Thinking it through..."
+      // / "Cancel response generation?" even after the server has already cancelled.
+      // Reloading the tab immediately clears the stuck UI and restores an idle composer.
+      if (allowReload && !reloaded && Date.now() - stopFirstAttemptAt >= 3_500) {
+        reloaded = true;
+        logStderr(
+          "driver",
+          `Gemini Stop/cancel UI stuck (${res}) for >=3.5s; reloading tab to clear deadlocked state`,
+        );
+        await this.reloadAndAwaitEditor(tabId);
+        stopFirstAttemptAt = Date.now();
         continue;
       }
-      sawBusy = true;
-      await Bun.sleep(240);
+      await Bun.sleep(220);
     }
     return clicked || !sawBusy;
   }
@@ -1575,18 +1642,9 @@ export class DevmodeDriver implements PromptExecutor {
           stableTicks += 1;
           const readyToClose = snap.hasCompletedActions ? stableTicks >= 2 : stableTicks >= 3;
           if (readyToClose) {
-            if (snap.text.length > emittedText.length) {
-              if (snap.text.startsWith(emittedText)) {
-                params.onChunk(snap.text.slice(emittedText.length));
-              } else if (emittedText.length > 0) {
-                let common = 0;
-                const lim = Math.min(snap.text.length, emittedText.length);
-                while (common < lim && snap.text[common] === emittedText[common]) common += 1;
-                const tailStart = Math.max(common, emittedText.length);
-                if (tailStart < snap.text.length) {
-                  params.onChunk(snap.text.slice(tailStart));
-                }
-              }
+            const remainder = computeStreamDelta(emittedText, snap.text);
+            if (remainder.length > 0) {
+              params.onChunk(remainder);
             }
             return { text: snap.text, check: alertCheck, cancelled: false, hasArtifacts };
           }

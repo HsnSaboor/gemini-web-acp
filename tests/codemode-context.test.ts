@@ -319,6 +319,7 @@ describe("Pi-Bolt parity: codemode, user MCP, context & virtualized DOM", () => 
               badge: "Neon",
             } as T;
           }
+          if (expr.includes("MODAL_SEEN") && expr.includes("SUBMITTED")) return "SUBMITTED" as T;
           if (expr.includes("verifyDeadline")) return true as T;
           if (expr.includes("conversations-list")) return convUrl as T;
           if (expr.includes("model-response") && expr.includes(".length")) return 9 as T;
