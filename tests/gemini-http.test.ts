@@ -9,7 +9,6 @@ import { loadCalibration, parseCurlCommand, saveCalibration } from "../src/gemin
 import {
   buildCookieHeader,
   computeMultiSapisidAuth,
-  computeSapisidHash,
   GeminiHttpClient,
   parseRotateCookiesInit,
   parseRotateCookiesInterval,
@@ -22,7 +21,6 @@ import {
   parseAccountPrefsPayload,
   parseBatchexecuteResponse,
   parseModelCatalogFull,
-  parseModelCatalogPayload,
   parseResetTimestampMs,
   parseUsageRpcPayload,
   parseWarningsPayload,
@@ -35,16 +33,22 @@ import {
   isGeminiCannedErrorResponse,
   offloadOversizedPrompt,
   parseProcessSessionPayload,
-  parseStreamGenerateLine,
   shouldFailoverFromPinnedAccount,
   TASK_MODE_GUARDRAIL,
 } from "../src/gemini-http/stream.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
-import { encodeJSPBBase64 } from "../src/gemini-http/jspb.ts";
-import { drainChannelFrames, parseChannelFrameItems, ProcessSessionChannel } from "../src/gemini-http/channel.ts";
-import { isActionCardContentUrl, sanitizeGeminiMarkdown } from "../src/gemini-http/markdown.ts";
-import { attachmentTypeFor, mimeForFile } from "../src/gemini-http/upload.ts";
-import { computeStreamDelta, stableMarkdownPrefix } from "../src/gemini-http/markdown.ts";
+import { encodeJSPB, encodeJSPBBase64 } from "../src/gemini-http/jspb.ts";
+import { drainChannelFrames, jspbField, parseChannelFrameItems, ProcessSessionChannel } from "../src/gemini-http/channel.ts";
+import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "../src/gemini-http/markdown.ts";
+import {
+  attachmentTypeFor,
+  extractProcessFileAttachmentId,
+  isUploadAuthError,
+  isUploadPathBody,
+  isUploadTransientError,
+  mimeForFile,
+  uploadPath,
+} from "../src/gemini-http/upload.ts";
 import {
   buildCustomMcpPermissionPayload,
   customMcpPromptPrefix,
@@ -52,7 +56,7 @@ import {
   parseCustomMcpPermissions,
   selectCustomMcpApp,
 } from "../src/gemini-http/custom-mcp.ts";
-import { ArdiaFallbackDriver } from "../src/browser/ardia-fallback.ts";
+import { ArdiaFallbackDriver, exportArdiaCookies } from "../src/browser/ardia-fallback.ts";
 
 describe("gemini-http v2.0 browserless protocol & driver", () => {
   test("parses WIZ_global_data tokens and detects auth redirects", () => {
@@ -104,7 +108,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       ["56fdd199312815e2", "Helium", "Everyday help", null, "Helium4p0"],
       ["e6fa609c3fa255c0", "Neon", "Deeper analysis", null, "Neon4p0"],
     ];
-    const models = parseModelCatalogPayload(JSON.stringify(catalogArr));
+    const models = parseModelCatalogFull(JSON.stringify(catalogArr)).models;
     expect(models.map((m) => m.name)).toEqual(["Auto", "Helium", "Neon"]);
     expect(models[1]!.id).toBe("56fdd199312815e2");
 
@@ -132,7 +136,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     expect(parsedCookie?.name).toBe("__Secure-1PSIDTS");
     expect(parsedCookie?.value).toBe("rotated");
 
-    const hash = computeSapisidHash("sapi123", "https://gemini.google.com", 1700000000);
+    const hash = computeMultiSapisidAuth(cookies, "https://gemini.google.com", 1700000000);
     expect(hash).toMatch(/^SAPISIDHASH 1700000000_[0-9a-f]{40}$/);
 
     const curl = `curl 'https://gemini.google.com/u/1/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=boq_1&rt=c' \\
@@ -157,7 +161,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
   });
 
   test("parses StreamGenerate frames and rotates Pro pool by lowest jSf9Qc 5h usage", async () => {
-    const inner = JSON.stringify([
+    const innerPayload = [
       null,
       ["c_abcdef123456", "r_111111"],
       null,
@@ -169,9 +173,8 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       null,
       null,
       ["Browserless Test Chat"],
-    ]);
-    const frameLine = JSON.stringify([["wrb.fr", null, inner]]);
-    const parsed = parseStreamGenerateLine(frameLine);
+    ];
+    const parsed = parseProcessSessionPayload(innerPayload);
     expect(parsed?.cid).toBe("c_abcdef123456");
     expect(parsed?.rid).toBe("r_111111");
     expect(parsed?.rcid).toBe("rc_222222");
@@ -471,9 +474,6 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     expect(delta.startsWith("ter")).toBe(false);
     // A completely unrelated replaced response is emitted on a new paragraph.
     expect(computeStreamDelta("first answer text", "second answer text")).toContain("second answer text");
-    expect(stableMarkdownPrefix("paragraph one\n\n| a | b |", true)).not.toContain("| a | b |");
-    expect(stableMarkdownPrefix("paragraph one\n\n| a | b |\n| --- | --- |", true)).toContain("paragraph one");
-    expect(stableMarkdownPrefix("```ts\nconst x = 1;", true)).toBe("");
   });
 
   test("parses live otAQ7b catalog v2 fields (mode at index 17, description at 11)", () => {
@@ -488,7 +488,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         null, null, true, "Helium4p0", 1, [], "Helium",
       ],
     ];
-    const models = parseModelCatalogPayload(JSON.stringify(catalog));
+    const models = parseModelCatalogFull(JSON.stringify(catalog)).models;
     expect(models[0]!.name).toBe("Neon");
     expect(models[0]!.mode).toBe(3);
     expect(models[0]!.description).toBe("Deeper analysis");
@@ -1067,6 +1067,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(chunks.join("")).toBe("Part 1 [Link](t3-thread://v2/e/t1) Part 2.");
       expect(notices.filter((n) => n.startsWith("MCP tool:"))).toEqual([]);
       session.dispose();
+      pool.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1239,6 +1240,8 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(chunksDeny).toEqual([]);
       expect(denyRound).toBe(1);
       sessionDeny.dispose();
+      poolAllow.dispose();
+      poolDeny.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1406,6 +1409,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(decodeURIComponent(seenRpcs[0]!.body)).toContain("c_cancel_123");
       expect(decodeURIComponent(seenRpcs[0]!.body)).toContain("ctrl-tok-xyz");
       session.dispose();
+      pool.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1476,6 +1480,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(res.accountId).toBe("mualim-pro");
       expect(triedAccounts.some((x) => x === "u2")).toBe(false);
       session.dispose();
+      pool.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1566,6 +1571,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(res.cursorRcid).toBe("rc_next_101");
       expect(sentPayloads.some((p) => p.includes("c_deadbeef1234") && p.includes("r_saved_99") && p.includes("rc_saved_88"))).toBe(true);
       session.dispose();
+      pool.dispose();
       db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1748,6 +1754,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(rotateCalls).toBeGreaterThanOrEqual(1);
       expect(openCalls).toBe(2);
       session.dispose();
+      pool.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1836,6 +1843,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(sentPayloads.length).toBe(2);
       expect(sentPayloads[1]).toContain("ALPHA-99");
       session.dispose();
+      pool.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1933,6 +1941,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(r2.cursorRid).toBe("r_stall_7");
       expect(r2.cursorRcid).toBe("rc_stall_9");
       session.dispose();
+      pool.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -2009,6 +2018,780 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       });
       expect(fbRes.status).toBe("cancelled");
       session.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Bard error 1061 retries once on same account and fails over cleanly on repeated 1061 without corrupting cursor", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-1061-"));
+    const wizHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"tok1061","cfb2h":"boq_1","FdrFJe":"111","TuX5cc":"en","d2zJAe":"AIzaSyTestKey123456789012345678901234","PI9WOb":"CAMS_test_server_token_1234567890"};</script></html>`;
+    const makeFrame = (content: unknown) => {
+      const f = JSON.stringify([[1, content]]);
+      return `${f.length}\n${f}`;
+    };
+    const err1061Frame = () =>
+      makeFrame({ __sm__: { status: [[[13, "rejected", [[null, [1061]]]]]] } });
+    const okFrame = (cid: string, rid: string, rcid: string, text: string) => {
+      const payload: unknown[] = new Array(26).fill(null);
+      payload[1] = [cid, rid];
+      payload[4] = [[rcid, [text], null, null, null, null, null, null, [2]]];
+      payload[25] = "response_committed";
+      const f = JSON.stringify([
+        [1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]]],
+        [2, ["close"]],
+      ]);
+      return `${f.length}\n${f}`;
+    };
+
+    const cfg = defaultConfig("sec");
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    cfg.telemetry.capture_usage_on_session_start = false;
+    cfg.telemetry.capture_usage_on_session_end = false;
+    const accounts = defaultAccounts().accounts.slice(0, 2);
+
+    // Case 1: First attempt hits 1061, retry on same account succeeds.
+    let attemptCount = 0;
+    const client1 = new GeminiHttpClient({
+      cookiesDir: dir,
+      fetchImpl: async (url: string) => {
+        if (url.includes("/app")) return new Response(wizHtml, { status: 200 });
+        if (url.includes("batchexecute")) return new Response(`)]}'\n\n[["wrb.fr","SFvMZb","[[]]"]]`, { status: 200 });
+        if (url.includes("CVER=22")) return new Response(`[["c","sid-1"]]`, { status: 200, headers: { "x-http-session-id": "gsid-1" } });
+        if (url.includes("TYPE=xmlhttp")) {
+          attemptCount += 1;
+          if (attemptCount === 1) return new Response(err1061Frame(), { status: 200 });
+          return new Response(okFrame("c_retry_ok", "r_ok_1", "rc_ok_1", "Recovered after 1061"), { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      },
+    });
+    client1.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+    const pool1 = new GeminiHttpPool(accounts, client1, new BootstrapCache(client1), cfg.gemini_http);
+    const driver1 = new GeminiHttpDriver(client1, new BootstrapCache(client1), pool1, cfg, undefined, { retry1061DelayMs: 5 });
+    const session1 = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+    try {
+      const res1 = await driver1.runTurn({
+        session: session1,
+        promptText: "hello",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+      expect(res1.status).toBe("ok");
+      expect(res1.text).toBe("Recovered after 1061");
+      expect(res1.accountId).toBe("mualim-pro");
+      expect(attemptCount).toBe(2);
+      expect(shouldFailoverFromPinnedAccount({ text: "", accountId: "mualim-pro", accountTier: "pro", status: "error", driver: "http_utls", errorMessage: "Bard error 1061" })).toBe(true);
+    } finally {
+      session1.dispose();
+      pool1.dispose();
+    }
+
+    // Case 2: Both attempts on account 1 hit 1061 -> rotates cleanly to account 2.
+    let a1Polls = 0;
+    let a2Polls = 0;
+    const client2 = new GeminiHttpClient({
+      cookiesDir: dir,
+      fetchImpl: async (url: string) => {
+        if (url.includes("/app")) return new Response(wizHtml, { status: 200 });
+        if (url.includes("batchexecute")) return new Response(`)]}'\n\n[["wrb.fr","SFvMZb","[[]]"]]`, { status: 200 });
+        if (url.includes("CVER=22")) {
+          const isAcc2 = decodeURIComponent(url).includes("X-Goog-AuthUser:2");
+          return new Response(`[["c","${isAcc2 ? "sid-a2" : "sid-a1"}"]]`, {
+            status: 200,
+            headers: { "x-http-session-id": isAcc2 ? "gsid-a2" : "gsid-a1" },
+          });
+        }
+        if (url.includes("TYPE=xmlhttp")) {
+          if (url.includes("gsid-a2")) {
+            a2Polls += 1;
+            return new Response(okFrame("c_a2_ok", "r_a2", "rc_a2", "Rotated to account 2"), { status: 200 });
+          }
+          a1Polls += 1;
+          return new Response(err1061Frame(), { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      },
+    });
+    client2.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+    const pool2 = new GeminiHttpPool(accounts, client2, new BootstrapCache(client2), cfg.gemini_http);
+    const driver2 = new GeminiHttpDriver(client2, new BootstrapCache(client2), pool2, cfg, undefined, { retry1061DelayMs: 5 });
+    const session2 = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+    session2.assignedAccountId = "mualim-pro";
+    session2.setSlot({
+      accountId: "mualim-pro",
+      interactionMode: "chat",
+      conversationUrl: "https://gemini.google.com/u/1/app/keepcursor",
+      lastSyncedMessageId: 1,
+      cursorRid: "r_keep",
+      cursorRcid: "rc_keep",
+    });
+    try {
+      const res2 = await driver2.runTurn({
+        session: session2,
+        promptText: "hello",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+      expect(res2.status).toBe("ok");
+      expect(res2.accountId).toBe("alsaboor1-pro");
+      expect(res2.text).toBe("Rotated to account 2");
+      expect(a1Polls).toBe(2);
+      expect(a2Polls).toBe(1);
+      // Account 1 cursor was NOT corrupted by 1061.
+      expect(session2.getSlot("mualim-pro", "chat")?.cursorRid).toBe("r_keep");
+    } finally {
+      session2.dispose();
+      pool2.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ProcessFile extracts alternate attachment IDs, includes HTTP+snippet diagnostics, and retries once after cookie+WIZ refresh", async () => {
+    // Alternate nesting extraction
+    const altFrames = parseBatchexecuteResponse(
+      `)]}'\n\n[["wrb.fr","ProcessFile","[[\\"alt_attach_999\\"]]",null,null,null,"generic"]]`,
+    );
+    expect(extractProcessFileAttachmentId(altFrames, "", ["file.txt"]).fileId).toBe("alt_attach_999");
+    expect(extractProcessFileAttachmentId([], `)]}'\n{"attachmentId":"direct_id_42"}`, []).fileId).toBe("direct_id_42");
+    expect(attachmentTypeFor("application/json", "data.json")).toBe(5);
+
+    const dir = mkdtempSync(join(tmpdir(), "gwa-upload-retry-"));
+    const sampleFile = join(dir, "note.txt");
+    writeFileSync(sampleFile, "hello upload", "utf8");
+    const wizHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"fresh_tok","cfb2h":"boq_2","FdrFJe":"222","TuX5cc":"en","h1eoVe":"https://push.clients6.google.com/upload/?foo=1"};</script></html>`;
+    let processCalls = 0;
+    let rotateCalls = 0;
+    let startUrlSeen = "";
+
+    const client = new GeminiHttpClient({
+      cookiesDir: dir,
+      fetchImpl: async (url: string, init?: RequestInit) => {
+        if (url.includes("RotateCookies")) {
+          rotateCalls += 1;
+          return new Response("[]", { status: 200 });
+        }
+        if (url.includes("/u/2/app")) return new Response(wizHtml, { status: 200 });
+        if (url.includes("push.clients6.google.com/upload/")) {
+          const hdrs = new Headers(init?.headers);
+          if (hdrs.get("x-goog-upload-command") === "start") {
+            startUrlSeen = url;
+            return new Response("", {
+              status: 200,
+              headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/session-1" },
+            });
+          }
+          return new Response("/contrib_service/ttl_1d/uploaded_path", { status: 200 });
+        }
+        if (url.includes("ProcessFile")) {
+          processCalls += 1;
+          if (processCalls === 1) {
+            // Missing attachment ID on stale token
+            return new Response(`)]}'\n\n[["wrb.fr","ProcessFile","[null,null,null,[]]",null,null,[7],"generic"]]`, { status: 200 });
+          }
+          return new Response(
+            `)]}'\n\n[["wrb.fr","ProcessFile","[null,null,null,[\\"file_id_after_refresh\\"]]",null,null,null,"generic"]]`,
+            { status: 200 },
+          );
+        }
+        return new Response("", { status: 200 });
+      },
+    });
+    client.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+    const bootstrap = new BootstrapCache(client);
+    const account = { id: "alsaboor1-pro", profile: "pro", user_index: 2 };
+    let refreshedWizSeen = false;
+    try {
+      const uploaded = await uploadPath({
+        client,
+        bootstrap,
+        wiz: {
+          snlm0e: "stale_tok",
+          cfb2h: "boq_1",
+          fdrfje: "111",
+          hl: "en",
+          uploadUrl: "https://push.clients6.google.com/upload/?foo=1",
+          userIndex: 2,
+          fetchedAtMs: Date.now(),
+        },
+        account,
+        modelHeaderJson: "[]",
+        filePath: sampleFile,
+        onWizRefreshed: (w) => {
+          if (w.snlm0e === "fresh_tok") refreshedWizSeen = true;
+        },
+      });
+      expect(uploaded.fileId).toBe("file_id_after_refresh");
+      expect(processCalls).toBe(2);
+      expect(rotateCalls).toBeGreaterThanOrEqual(1);
+      expect(refreshedWizSeen).toBe(true);
+      // URL query param construction preserves existing query params properly.
+      expect(startUrlSeen).toContain("foo=1");
+      expect(startUrlSeen).toContain("authuser=2");
+      expect(startUrlSeen).not.toContain("??");
+
+      // Persistent missing attachment ID surfaces HTTP status + sanitized snippet + errorCode
+      const failClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url: string, init?: RequestInit) => {
+          if (url.includes("RotateCookies")) return new Response("[]", { status: 200 });
+          if (url.includes("/u/2/app")) return new Response(wizHtml, { status: 200 });
+          if (url.includes("push.clients6.google.com/upload/")) {
+            const hdrs = new Headers(init?.headers);
+            if (hdrs.get("x-goog-upload-command") === "start") {
+              return new Response("", { status: 200, headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/s2" } });
+            }
+            return new Response("/contrib_service/path", { status: 200 });
+          }
+          if (url.includes("ProcessFile")) {
+            return new Response(`)]}'\n\n[["wrb.fr","ProcessFile",null,null,null,[16],"generic"]]`, { status: 200 });
+          }
+          return new Response("", { status: 200 });
+        },
+      });
+      failClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      let errMsg = "";
+      try {
+        await uploadPath({
+          client: failClient,
+          bootstrap: new BootstrapCache(failClient),
+          wiz: { snlm0e: "t", cfb2h: "b", fdrfje: "1", hl: "en", userIndex: 2, fetchedAtMs: Date.now() },
+          account,
+          modelHeaderJson: "[]",
+          filePath: sampleFile,
+        });
+      } catch (e) {
+        errMsg = e instanceof Error ? e.message : String(e);
+      }
+      expect(errMsg).toContain("HTTP 200");
+      expect(errMsg).toContain("errorCode=16");
+      expect(errMsg).toContain("wrb.fr");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 1 hardening: BootstrapCache gen/forceRefresh, Pool weekly+reasons+hydrateCooldowns, Client RFC6265+atomic, JSPB, Markdown, Calibrate, CustomMCP, Channel, Ardia", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-wave1-"));
+    try {
+      // 1. BootstrapCache: escaped WIZ key, generation counter invalidation, forceRefresh bypassing inFlight
+      const escapedHtml = `{"SNlM0e":"tok\\"escaped","cfb2h":"boq_1","FdrFJe":"123","TuX5cc":"en"}`;
+      expect(parseWizGlobalData(escapedHtml, 0)?.snlm0e).toBe('tok"escaped');
+
+      let fetchSeq = 0;
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+      const bClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async () => {
+          fetchSeq += 1;
+          const seq = fetchSeq;
+          if (seq === 1) await firstGate;
+          return new Response(`{"SNlM0e":"tok_${seq}","cfb2h":"boq_${seq}","FdrFJe":"1","TuX5cc":"en"}`, { status: 200 });
+        },
+      });
+      bClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      const bCache = new BootstrapCache(bClient);
+      const acc = { id: "mualim-pro", profile: "pro", user_index: 1 };
+      const p1 = bCache.get(acc);
+      bCache.invalidate(acc);
+      const p2 = bCache.get(acc, true);
+      const w2 = await p2;
+      expect(w2.snlm0e).toBe("tok_2");
+      releaseFirst();
+      await p1;
+      // Stale p1 must NOT overwrite newer w2 in cache.
+      expect((await bCache.get(acc)).snlm0e).toBe("tok_2");
+
+      // 2. Pool: weekly limit, cooldown reason preservation, hydrateCooldowns ignoring past resets, stale 5h cache
+      const cfg = defaultConfig("sec");
+      const accounts = defaultAccounts().accounts;
+      const pool = new GeminiHttpPool(accounts, bClient, bCache, cfg.gemini_http);
+      try {
+        const pastReset = new Date(Date.now() - 60_000).toISOString();
+        const futureReset = new Date(Date.now() + 600_000).toISOString();
+        pool.hydrateCooldowns([
+          { account_id: "mualim-pro", resets_at: pastReset, captured_at: new Date().toISOString() },
+          { account_id: "alsaboor1-pro", resets_at: null, captured_at: new Date().toISOString() },
+          { account_id: "mughalistian-pro", resets_at: futureReset, captured_at: new Date().toISOString() },
+        ]);
+        expect(pool.isCooledDown("mualim-pro")).toBe(false);
+        expect(pool.isCooledDown("alsaboor1-pro")).toBe(true);
+        expect(pool.isCooledDown("mughalistian-pro")).toBe(true);
+        pool.clearCooldown("alsaboor1-pro");
+        pool.clearCooldown("mughalistian-pro");
+
+        // Auth cooldown must NOT be auto-cleared by a healthy usage poll.
+        pool.markAuthFailed("mualim-pro");
+        pool.updateQuotaCache("mualim-pro", {
+          tierCode: 2,
+          isLimited: false,
+          rawJson: "[]",
+          windows: [{ windowType: "5h", windowCode: 1, usedPercent: 10, remainingPercent: 90, remainingUnits: 900, totalUnits: 1000, resetsAt: futureReset }],
+        });
+        expect(pool.isCooledDown("mualim-pro")).toBe(true);
+
+        // Weekly exhaustion triggers rate-limit cooldown with weekly reset timestamp.
+        const weeklyReset = new Date(Date.now() + 86_400_000).toISOString();
+        pool.updateQuotaCache("alsaboor1-pro", {
+          tierCode: 2,
+          isLimited: false,
+          rawJson: "[]",
+          windows: [
+            { windowType: "5h", windowCode: 1, usedPercent: 10, remainingPercent: 90, remainingUnits: 900, totalUnits: 1000, resetsAt: futureReset },
+            { windowType: "weekly", windowCode: 2, usedPercent: 100, remainingPercent: 0, remainingUnits: 0, totalUnits: 1000, resetsAt: weeklyReset },
+          ],
+        });
+        expect(pool.isCooledDown("alsaboor1-pro")).toBe(true);
+        expect(pool.getCooldownUntil("alsaboor1-pro")).toBe(Date.parse(weeklyReset));
+
+        // Past 5h resetsAt is treated as 0% used in selectCandidates.
+        pool.clearCooldown("mualim-pro");
+        pool.clearCooldown("alsaboor1-pro");
+        pool.updateQuotaCache("mualim-pro", {
+          tierCode: 2,
+          isLimited: false,
+          rawJson: "[]",
+          windows: [{ windowType: "5h", windowCode: 1, usedPercent: 80, remainingPercent: 20, remainingUnits: 200, totalUnits: 1000, resetsAt: pastReset }],
+        });
+        pool.updateQuotaCache("alsaboor1-pro", {
+          tierCode: 2,
+          isLimited: false,
+          rawJson: "[]",
+          windows: [{ windowType: "5h", windowCode: 1, usedPercent: 30, remainingPercent: 70, remainingUnits: 700, totalUnits: 1000, resetsAt: futureReset }],
+        });
+        pool.updateQuotaCache("mughalistian-pro", {
+          tierCode: 2,
+          isLimited: false,
+          rawJson: "[]",
+          windows: [{ windowType: "5h", windowCode: 1, usedPercent: 40, remainingPercent: 60, remainingUnits: 600, totalUnits: 1000, resetsAt: futureReset }],
+        });
+        const ranked = pool.selectCandidates(resolveModelSpec("gemini-neon-high-pool"));
+        expect(ranked[0]!.id).toBe("mualim-pro");
+      } finally {
+        pool.dispose();
+      }
+
+      // 3. Client: RFC 6265 Max-Age precedence, cookie eviction, domain+path precedence, atomic save + mtime reload
+      const parsedMA = parseSetCookieHeader("SID=val; Expires=Wed, 01 Jan 2020 00:00:00 GMT; Max-Age=3600; Domain=.google.com", "gemini.google.com");
+      expect(parsedMA!.expires!).toBeGreaterThan(Math.floor(Date.now() / 1000) + 3000);
+      const cClient = new GeminiHttpClient({ cookiesDir: dir });
+      cClient.setProfileCookies("p1", [
+        { name: "A", value: "broad", domain: ".google.com", path: "/" },
+        { name: "A", value: "narrow", domain: "gemini.google.com", path: "/u/1" },
+        { name: "SAPISID", value: "expired_sapi", domain: ".google.com", expires: 1000 },
+        { name: "SAPISID", value: "valid_sapi", domain: ".google.com", expires: Math.floor(Date.now() / 1000) + 3600 },
+      ], true);
+      expect(buildCookieHeader(cClient.loadProfileCookies("p1"), "gemini.google.com", "/u/1/app")).toContain("A=narrow");
+      expect(computeMultiSapisidAuth(cClient.loadProfileCookies("p1"), "https://gemini.google.com", 1700000000)).toContain("SAPISIDHASH");
+      // Evict cookie with empty value or Max-Age=0
+      cClient.mergeSetCookies("p1", ["A=; Domain=gemini.google.com; Path=/u/1"], "gemini.google.com", true);
+      expect(buildCookieHeader(cClient.loadProfileCookies("p1"), "gemini.google.com", "/u/1/app")).toContain("A=broad");
+      // External disk write with newer mtime reloads automatically
+      const cookiePath = cClient.cookieFilePath("p1");
+      await new Promise((r) => setTimeout(r, 15));
+      writeFileSync(cookiePath, JSON.stringify({ profile: "p1", updatedAt: new Date().toISOString(), cookies: [{ name: "RELOADED", value: "yes", domain: ".google.com" }] }));
+      expect(cClient.loadProfileCookies("p1").some((c) => c.name === "RELOADED")).toBe(true);
+
+      // 4. JSPB: non-finite rejection + large string without stack overflow
+      expect(() => encodeJSPB([Number.NaN])).toThrow();
+      expect(() => encodeJSPB([Number.POSITIVE_INFINITY])).toThrow();
+      const bigStr = "x".repeat(150_000);
+      expect(encodeJSPB([bigStr]).byteLength).toBeGreaterThan(150_000);
+
+      // 5. Markdown: preserves spaces around inline code, tilde/unclosed fences, trailing newline dedup
+      const mdWithCard = "Before `code` http://googleusercontent.com/action_card_content/abc123 `after`";
+      expect(sanitizeGeminiMarkdown(mdWithCard)).toBe("Before `code` `after`");
+      const unclosedFence = "```ts\nhttps://www.google.com/search?q=t3-thread://keep-me\n";
+      expect(sanitizeGeminiMarkdown(unclosedFence)).toBe(unclosedFence);
+      const tildeFence = "~~~\nhttps://www.google.com/search?q=t3-thread://keep-tilde\n~~~";
+      expect(sanitizeGeminiMarkdown(tildeFence)).toBe(tildeFence);
+      expect(sanitizeGeminiMarkdown("[x](https://www.google.com/search?q=t3-thread://abc&foo=bar&baz=1)")).toBe("[x](t3-thread://abc)");
+      expect(computeStreamDelta("Intro paragraph here\n\n", "Intro paragraph here\n\nNext paragraph")).toBe("Next paragraph");
+
+      // 6. Calibrate: secret headers, single-quoted backslashes, value-taking flags, --url, shape validation
+      const cal = parseCurlCommand(
+        `curl -X POST -e 'https://ignored.example.com' -A 'UA' --url 'https://gemini.google.com/u/1/StreamGenerate?a=1' -H 'x-server-token: sec1' -H 'x-goog-api-key: sec2' -H 'proxy-authorization: sec3' -H 'x-custom: keep\\nraw'`,
+      );
+      expect(cal.endpoint).toBe("https://gemini.google.com/u/1/StreamGenerate");
+      expect(cal.headers["x-server-token"]).toBeUndefined();
+      expect(cal.headers["x-goog-api-key"]).toBeUndefined();
+      expect(cal.headers["proxy-authorization"]).toBeUndefined();
+      expect(cal.headers["x-custom"]).toBe("keep\\nraw");
+      const badCalPath = join(dir, "bad-cal.json");
+      writeFileSync(badCalPath, JSON.stringify({ broken: true }));
+      expect(loadCalibration(badCalPath)).toBeNull();
+
+      // 7. Custom MCP: never silently binds unrelated connector when wantedName is non-empty
+      const apps = [{ id: "other", url: "https://other.example/mcp", name: "OtherApp", state: 1, subState: 0, oauth: false }];
+      expect(selectCustomMcpApp(apps, "@GeminiACP")).toBeNull();
+      expect(selectCustomMcpApp(apps, "@GeminiACP", undefined, undefined, "https://other.example/mcp")?.id).toBe("other");
+
+      // 8. Channel: jspbField overflow guard + drainChannelFrames skips non-JSON after digits
+      expect(jspbField([null, { "2": "from-bundle" }], 1)).toBe("from-bundle");
+      const drained = drainChannelFrames(`123 not-json-here\n15\n[[1,["noop"]]]`);
+      expect(drained.items.length).toBe(1);
+
+      // 9. Ardia: exportArdiaCookies rejects cleanly when control file is invalid/missing
+      await expect(exportArdiaCookies(join(dir, "missing.json"))).rejects.toThrow(/Ardia control file not found/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 1 driver: model mismatch suppresses onChunk, schema_drift does not rotate, onStateChange fires on cursor, downloadArtifacts checks PNG/GIF", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-wave1-drv-"));
+    const wizHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"tok","cfb2h":"boq_1","FdrFJe":"111","TuX5cc":"en","d2zJAe":"AIzaSyTestKey123456789012345678901234","PI9WOb":"CAMS_test_server_token_1234567890"};</script></html>`;
+    const cfg = defaultConfig("sec");
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    cfg.telemetry.capture_usage_on_session_start = false;
+    cfg.telemetry.capture_usage_on_session_end = false;
+    const accounts = defaultAccounts().accounts.slice(0, 2);
+
+    // 1. Model mismatch suppresses onChunk and aborts immediately.
+    const mismatchClient = new GeminiHttpClient({
+      cookiesDir: dir,
+      fetchImpl: async (url: string) => {
+        if (url.includes("/app")) return new Response(wizHtml, { status: 200 });
+        if (url.includes("batchexecute")) return new Response(`)]}'\n\n[["wrb.fr","SFvMZb","[[]]"]]`, { status: 200 });
+        if (url.includes("CVER=22")) return new Response(`[["c","sid-mm"]]`, { status: 200, headers: { "x-http-session-id": "gsid-mm" } });
+        if (url.includes("TYPE=xmlhttp")) {
+          const payload: unknown[] = new Array(45).fill(null);
+          payload[1] = ["c_mm", "r_mm"];
+          payload[4] = [["rc_mm", ["Downgraded answer that must NOT stream"], null, null, null, null, null, null, [2]]];
+          payload[39] = "56fdd199312815e2"; // Helium instead of Neon!
+          payload[42] = "Helium";
+          const f = JSON.stringify([[1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]]]]);
+          return new Response(`${f.length}\n${f}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      },
+    });
+    mismatchClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+    const mmPool = new GeminiHttpPool(accounts, mismatchClient, new BootstrapCache(mismatchClient), cfg.gemini_http);
+    const mmDriver = new GeminiHttpDriver(mismatchClient, new BootstrapCache(mismatchClient), mmPool, cfg);
+    const mmSession = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfg });
+    const mmChunks: string[] = [];
+    let stateChangeCalls = 0;
+    try {
+      const res = await mmDriver.runTurn({
+        session: mmSession,
+        promptText: "hi",
+        onChunk: (d) => mmChunks.push(d),
+        onNotice: () => {},
+        onStateChange: () => { stateChangeCalls += 1; },
+        signal: new AbortController().signal,
+      });
+      expect(res.status).toBe("error");
+      expect(res.errorMessage).toContain("Model mismatch");
+      expect(mmChunks).toEqual([]);
+      expect(stateChangeCalls).toBeGreaterThanOrEqual(1);
+    } finally {
+      mmSession.dispose();
+      mmPool.dispose();
+    }
+
+    // 2. schema_drift returns immediately without rotating to account 2.
+    let accountsTried = 0;
+    const driftClient = new GeminiHttpClient({
+      cookiesDir: dir,
+      fetchImpl: async (url: string) => {
+        if (url.includes("/app")) return new Response(wizHtml, { status: 200 });
+        if (url.includes("batchexecute")) return new Response(`)]}'\n\n[["wrb.fr","SFvMZb","[[]]"]]`, { status: 200 });
+        if (url.includes("CVER=22")) {
+          accountsTried += 1;
+          return new Response(`[["c","sid-sd"]]`, { status: 200, headers: { "x-http-session-id": "gsid-sd" } });
+        }
+        if (url.includes("TYPE=xmlhttp")) {
+          const f = JSON.stringify([[1, ["close"]]]);
+          return new Response(`${f.length}\n${f}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      },
+    });
+    driftClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+    const driftPool = new GeminiHttpPool(accounts, driftClient, new BootstrapCache(driftClient), cfg.gemini_http);
+    const driftDriver = new GeminiHttpDriver(driftClient, new BootstrapCache(driftClient), driftPool, cfg);
+    const driftSession = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+    try {
+      const res = await driftDriver.runTurn({
+        session: driftSession,
+        promptText: "hi",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+      expect(res.status).toBe("schema_drift");
+      expect(accountsTried).toBe(1);
+    } finally {
+      driftSession.dispose();
+      driftPool.dispose();
+    }
+
+    // 3. downloadArtifacts uses PNG/GIF content-type before URL extname.
+    const artClient = new GeminiHttpClient({
+      cookiesDir: dir,
+      fetchImpl: async (url: string) => {
+        if (url.includes("/app")) return new Response(wizHtml, { status: 200 });
+        if (url.includes("batchexecute")) return new Response(`)]}'\n\n[["wrb.fr","SFvMZb","[[]]"]]`, { status: 200 });
+        if (url.includes("CVER=22")) return new Response(`[["c","sid-art"]]`, { status: 200, headers: { "x-http-session-id": "gsid-art" } });
+        if (url.includes("TYPE=xmlhttp")) {
+          const cand: unknown[] = new Array(13).fill(null);
+          cand[0] = "rc_art";
+          cand[1] = ["Here is your image"];
+          cand[8] = [2];
+          cand[12] = ["https://lh3.googleusercontent.com/gg/img1.exe", "https://lh3.googleusercontent.com/gg/img2.bin"];
+          const payload: unknown[] = new Array(26).fill(null);
+          payload[1] = ["c_art", "r_art"];
+          payload[4] = [cand];
+          payload[25] = "response_committed";
+          const f = JSON.stringify([
+            [1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]]],
+            [2, ["close"]],
+          ]);
+          return new Response(`${f.length}\n${f}`, { status: 200 });
+        }
+        if (url.includes("img1.exe")) {
+          return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { "content-type": "image/png" } });
+        }
+        if (url.includes("img2.bin")) {
+          return new Response(new Uint8Array([71, 73, 70, 56]), { status: 200, headers: { "content-type": "image/gif" } });
+        }
+        return new Response("", { status: 200 });
+      },
+    });
+    artClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+    const artPool = new GeminiHttpPool(accounts, artClient, new BootstrapCache(artClient), cfg.gemini_http);
+    const artDriver = new GeminiHttpDriver(artClient, new BootstrapCache(artClient), artPool, cfg);
+    const artSession = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfg });
+    try {
+      const res = await artDriver.runTurn({
+        session: artSession,
+        promptText: "draw",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+      expect(res.status).toBe("ok");
+      expect(res.artifacts?.length).toBe(2);
+      expect(res.artifacts![0]!.endsWith(".png")).toBe(true);
+      expect(res.artifacts![1]!.endsWith(".gif")).toBe(true);
+    } finally {
+      artSession.dispose();
+      artPool.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Upload finalize: HTML content-type with a valid upload path is NOT an auth failure, and transient errors retry without cooling the account", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-upload-html-"));
+    try {
+      const wizHtml = `{"SNlM0e":"fresh_tok","cfb2h":"boq_1","FdrFJe":"1","TuX5cc":"en"}`;
+      const sampleFile = join(dir, "note.txt");
+      writeFileSync(sampleFile, "hello\n");
+      const account = { id: "alsaboor1-pro", profile: "pro", user_index: 2 };
+      const wizBase = {
+        snlm0e: "tok",
+        cfb2h: "boq_1",
+        fdrfje: "1",
+        hl: "en",
+        uploadUrl: "https://push.clients6.google.com/upload/",
+        userIndex: 2,
+        fetchedAtMs: Date.now(),
+      };
+
+      // 1. Real Google behaviour: finalize returns HTTP 200 + `content-type: text/html`
+      //    with a bare /contrib_service/... path. This must succeed, not throw.
+      let finalizeCalls = 0;
+      const okClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url: string, init?: RequestInit) => {
+          if (url.includes("push.clients6.google.com/upload/")) {
+            const hdrs = new Headers(init?.headers);
+            if (hdrs.get("x-goog-upload-command") === "start") {
+              return new Response("", {
+                status: 200,
+                headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/sess-html" },
+              });
+            }
+            finalizeCalls += 1;
+            return new Response("/contrib_service/ttl_1d/hs3vuxcx3nbm3nte55x7prfaoetbtf1798", {
+              status: 200,
+              headers: { "content-type": "text/html; charset=UTF-8" },
+            });
+          }
+          if (url.includes("ProcessFile")) {
+            return new Response(
+              `)]}'\n\n[["wrb.fr","ProcessFile","[null,null,null,[\\"file_id_html_ok\\"]]",null,null,null,"generic"]]`,
+              { status: 200 },
+            );
+          }
+          return new Response("", { status: 200 });
+        },
+      });
+      okClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      const okUpload = await uploadPath({
+        client: okClient,
+        bootstrap: new BootstrapCache(okClient),
+        wiz: wizBase,
+        account,
+        modelHeaderJson: "[]",
+        filePath: sampleFile,
+      });
+      expect(okUpload.fileId).toBe("file_id_html_ok");
+      expect(okUpload.url.startsWith("/contrib_service/")).toBe(true);
+      expect(finalizeCalls).toBe(1);
+      // No cookie rotation / WIZ refresh collapse on a healthy upload.
+      expect(isUploadAuthError(new Error("HTTP 200"))).toBe(false);
+
+      // 2. Genuine auth/HTML response still raises an auth error.
+      const authClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url: string, init?: RequestInit) => {
+          if (url.includes("RotateCookies")) return new Response("[]", { status: 200 });
+          if (url.includes("/u/2/app")) return new Response(wizHtml, { status: 200 });
+          if (url.includes("push.clients6.google.com/upload/")) {
+            const hdrs = new Headers(init?.headers);
+            if (hdrs.get("x-goog-upload-command") === "start") {
+              return new Response("", {
+                status: 200,
+                headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/sess-auth" },
+              });
+            }
+            return new Response("<html><body>Sign in</body></html>", {
+              status: 200,
+              headers: { "content-type": "text/html" },
+            });
+          }
+          return new Response("", { status: 200 });
+        },
+      });
+      authClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      let authErr: unknown;
+      try {
+        await uploadPath({
+          client: authClient,
+          bootstrap: new BootstrapCache(authClient),
+          wiz: wizBase,
+          account,
+          modelHeaderJson: "[]",
+          filePath: sampleFile,
+        });
+      } catch (e) {
+        authErr = e;
+      }
+      expect(authErr).toBeDefined();
+      expect(isUploadAuthError(authErr)).toBe(true);
+
+      // 3. Transient 503 retries on the same account and succeeds without flagging auth.
+      let transientCalls = 0;
+      const transientClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url: string, init?: RequestInit) => {
+          if (url.includes("push.clients6.google.com/upload/")) {
+            const hdrs = new Headers(init?.headers);
+            if (hdrs.get("x-goog-upload-command") === "start") {
+              transientCalls += 1;
+              if (transientCalls === 1) return new Response("busy", { status: 503 });
+              return new Response("", {
+                status: 200,
+                headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/sess-t" },
+              });
+            }
+            return new Response("/contrib_service/ttl_1d/retried_path", {
+              status: 200,
+              headers: { "content-type": "text/html" },
+            });
+          }
+          if (url.includes("ProcessFile")) {
+            return new Response(
+              `)]}'\n\n[["wrb.fr","ProcessFile","[null,null,null,[\\"file_id_retried\\"]]",null,null,null,"generic"]]`,
+              { status: 200 },
+            );
+          }
+          return new Response("", { status: 200 });
+        },
+      });
+      transientClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      const retried = await uploadPath({
+        client: transientClient,
+        bootstrap: new BootstrapCache(transientClient),
+        wiz: wizBase,
+        account,
+        modelHeaderJson: "[]",
+        filePath: sampleFile,
+      });
+      expect(retried.fileId).toBe("file_id_retried");
+      expect(transientCalls).toBe(2);
+      expect(isUploadTransientError(new Error("attachment upload start HTTP 503: busy"))).toBe(true);
+      expect(isUploadTransientError(new Error("HTTP 502"))).toBe(true);
+      expect(isUploadTransientError(new Error("HTTP 429"))).toBe(true);
+      // Auth and timeout are never classed as transient (no pointless retries).
+      expect(isUploadTransientError(new Error("HTTP 403"))).toBe(false);
+      expect(isUploadTransientError(new Error("attachment upload timed out after 120000ms"))).toBe(false);
+
+      // 4. isUploadPathBody rejects HTML/whitespace and accepts real paths.
+      expect(isUploadPathBody("/contrib_service/ttl_1d/abc_AaNgV3i2YnZ7beKj80n-N76eZtBJT5rQBNXvhanCQ-_ph8vu_TS1FfniR3Hg")).toBe(true);
+      expect(isUploadPathBody("  /contrib_service/x  ")).toBe(true);
+      expect(isUploadPathBody("<!doctype html><html></html>")).toBe(false);
+      expect(isUploadPathBody("<html><body>Sign in</body></html>")).toBe(false);
+      expect(isUploadPathBody("/contrib_service/a b")).toBe(false);
+      expect(isUploadPathBody("")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Pool diagnostics: explainNoCandidates distinguishes cooled-down vs unsupported model vs unconfigured tier", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-pool-diag-"));
+    try {
+      const cfg = defaultConfig();
+      const httpClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async () => new Response("", { status: 200 }),
+      });
+      const bootstrap = new BootstrapCache(httpClient);
+      const accounts = defaultAccounts().accounts;
+      const neonSpec = resolveModelSpec("gemini-neon-high-pool");
+
+      // 1. No accounts configured at all for the tier.
+      const emptyPool = new GeminiHttpPool([], httpClient, bootstrap, cfg.gemini_http);
+      expect(emptyPool.selectCandidates(neonSpec)).toHaveLength(0);
+      expect(emptyPool.explainNoCandidates(neonSpec)).toContain("accounts are configured");
+      expect(emptyPool.explainNoCandidates(neonSpec)).toContain("0 account(s) loaded");
+
+      // 2. Tier exists but no account lists the requested account model.
+      const wrongModelPool = new GeminiHttpPool(
+        [{ id: "only-free", profile: "free", user_index: 0, tier: "free", models: ["gemini-helium"], priority: 1 } as any],
+        httpClient,
+        bootstrap,
+        cfg.gemini_http,
+      );
+      expect(wrongModelPool.explainNoCandidates(neonSpec)).toContain("No \"pro\" accounts are configured");
+
+      // 3. Tier exists, model supported, but every account is cooling down.
+      const cooledPool = new GeminiHttpPool(accounts, httpClient, bootstrap, cfg.gemini_http);
+      for (const a of accounts.filter((x) => x.tier === "pro")) {
+        cooledPool.markRateLimited(a.id, new Date(Date.now() + 20 * 60 * 1000).toISOString());
+      }
+      expect(cooledPool.selectCandidates(neonSpec)).toHaveLength(0);
+      const cooledMsg = cooledPool.explainNoCandidates(neonSpec);
+      expect(cooledMsg).toContain("All 3 \"pro\" account(s) are cooling down");
+      expect(cooledMsg).toContain("rate_limit");
+      expect(cooledMsg).toMatch(/in \d+m/);
+
+      // 4. Unknown pinned account is named explicitly.
+      const pinnedMsg = cooledPool.explainNoCandidates({ ...neonSpec, pinnedAccountId: "ghost" } as any);
+      expect(pinnedMsg).toContain("ghost");
+      expect(pinnedMsg).toContain("not configured");
+
+      // 5. Healthy pool still explains the generic fallback (defensive branch).
+      const healthyPool = new GeminiHttpPool(accounts, httpClient, bootstrap, cfg.gemini_http);
+      expect(healthyPool.selectCandidates(neonSpec).length).toBeGreaterThan(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -16,12 +16,20 @@ import type { TelemetryDB } from "../telemetry/db.ts";
 import { ArdiaFallbackDriver } from "../browser/ardia-fallback.ts";
 import { AuthExpiredError, type BootstrapCache, type WizGlobalData } from "./bootstrap.ts";
 import { loadCalibration, type DevmodeCalibration } from "./calibrate.ts";
-import { ProcessSessionChannel, type ChannelRecord } from "./channel.ts";
+import {
+  CHANNEL_COMMITTED,
+  deepGet,
+  jspbField,
+  jspbString,
+  ProcessSessionChannel,
+  type ChannelRecord,
+} from "./channel.ts";
 import type { GeminiHttpClient } from "./client.ts";
 import {
   acceptTaskTerms,
   allowCustomMcpTools,
   cancelGeneration,
+  CUSTOM_MCP_EXTENSION_PREFIX,
   customMcpPromptPrefix,
   listCustomMcpApps,
   onboardTaskMode,
@@ -29,9 +37,9 @@ import {
   type CustomMcpApp,
 } from "./custom-mcp.ts";
 import type { GeminiHttpPool } from "./pool.ts";
-import { buildModelExtensionHeader, nextReqId } from "./rpc.ts";
+import { buildModelExtensionHeader, patchCalibratedModelHeader } from "./rpc.ts";
 import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "./markdown.ts";
-import { attachmentPayload, uploadPath, type UploadedAttachment } from "./upload.ts";
+import { attachmentPayload, isUploadAuthError, uploadPath, type UploadedAttachment } from "./upload.ts";
 
 /**
  * Gemini Web's `processSession` inline form body rejects oversized prompts (~30-40K+ chars)
@@ -100,6 +108,26 @@ const HELIUM_MODEL_ID = "56fdd199312815e2";
 const MAX_VISUAL_RELAYS = 2;
 const MAX_AUTO_CONFIRMS = 4;
 const NULL_APP_CACHE_TTL_MS = 30_000;
+const DEFAULT_RETRY_1061_DELAY_MS = 1_500;
+const DEFAULT_ARTIFACT_DOWNLOAD_TIMEOUT_MS = 60_000;
+const ALLOWED_ARTIFACT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".mp4", ".webm", ".pdf"]);
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export interface ConversationCursor {
   cid: string;
@@ -125,34 +153,6 @@ export interface ParsedStreamFrame {
   mcpTool?: string | null;
   confirmCardError?: string | null;
   complete?: boolean;
-}
-
-function jspbField(container: unknown, index: number): unknown {
-  if (!Array.isArray(container) || container.length === 0) return undefined;
-  const direct = container[index];
-  if (direct !== null && direct !== undefined && !(Array.isArray(direct) && direct.length === 0)) {
-    if (!(typeof direct === "object" && !Array.isArray(direct))) return direct;
-  }
-  const bundle = container[container.length - 1];
-  if (bundle && typeof bundle === "object" && !Array.isArray(bundle)) {
-    const value = (bundle as Record<string, unknown>)[String(index + 1)];
-    if (value !== null && value !== undefined && !(Array.isArray(value) && value.length === 0)) return value;
-  }
-  return undefined;
-}
-
-function jspbString(container: unknown, index: number): string | null {
-  const value = jspbField(container, index);
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function deepGet(value: unknown, path: number[]): unknown {
-  let cur: unknown = value;
-  for (const index of path) {
-    if (!Array.isArray(cur) || index < 0 || index >= cur.length) return undefined;
-    cur = cur[index];
-  }
-  return cur;
 }
 
 function confirmCardError(candidate: unknown[]): string | null {
@@ -225,7 +225,7 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
   if (Array.isArray(metaTool) && Array.isArray(metaTool[0])) {
     const extId = metaTool[0][0];
     const toolName = metaTool[0][1];
-    if (typeof extId === "string" && extId.startsWith("custom_mcp__") && typeof toolName === "string") {
+    if (typeof extId === "string" && extId.startsWith(CUSTOM_MCP_EXTENSION_PREFIX) && typeof toolName === "string") {
       mcpTool = toolName;
     }
   }
@@ -237,6 +237,7 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
 
   const candidates = Array.isArray(payload[4]) ? (payload[4] as unknown[]) : [];
   let rcid: string | null = null;
+  let fallbackRcid: string | null = null;
   let text: string | null = null;
   let thoughtText: string | null = null;
   let complete = false;
@@ -248,12 +249,13 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
     const candidateRcid = typeof rawCandidate[0] === "string" ? rawCandidate[0] : "";
     const phase = deepGet(rawCandidate, [8, 0]);
     if (!candidateRcid.startsWith("rc_")) continue;
-    if (!rcid) rcid = candidateRcid;
+    if (!fallbackRcid) fallbackRcid = candidateRcid;
     const card = confirmCardError(rawCandidate);
     if (card && !cardError) cardError = card;
     const candidateText = deepGet(rawCandidate, [1, 0]);
     if (typeof candidateText === "string" && (text === null || candidateText.length > text.length)) {
       text = candidateText;
+      rcid = candidateRcid;
     }
     const candidateThought = deepGet(rawCandidate, [37, 0, 0]);
     if (typeof candidateThought === "string" && (thoughtText === null || candidateThought.length > thoughtText.length)) {
@@ -271,6 +273,7 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
     };
     if (rawCandidate[12]) collectMedia(rawCandidate[12]);
   }
+  if (!rcid) rcid = fallbackRcid;
 
   return {
     cid,
@@ -290,50 +293,6 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
     confirmCardError: cardError,
     complete,
   };
-}
-
-export function parseStreamGenerateLine(line: string): ParsedStreamFrame | null {
-  const trimmed = line.trim();
-  if (!trimmed || !trimmed.startsWith("[")) return null;
-  let outer: unknown;
-  try {
-    outer = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(outer)) return null;
-
-  for (const item of outer) {
-    if (!Array.isArray(item) || item[0] !== "wrb.fr") continue;
-    const rawInner = typeof item[2] === "string" ? item[2] : null;
-    if (!rawInner) {
-      const errBlock = item[5];
-      if (Array.isArray(errBlock) && typeof errBlock[0] === "number") {
-        return {
-          cid: null,
-          rid: null,
-          rcid: null,
-          text: null,
-          thoughtText: null,
-          title: null,
-          mediaUrls: [],
-          errorCode: errBlock[0],
-        };
-      }
-      continue;
-    }
-    let payload: unknown[];
-    try {
-      payload = JSON.parse(rawInner) as unknown[];
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(payload)) continue;
-    const parsed = parseProcessSessionPayload(payload);
-    if (!parsed.cid && !parsed.text && !parsed.title && !parsed.rcid) continue;
-    return parsed;
-  }
-  return null;
 }
 
 export function extractCidFromConversationUrl(url: string | null | undefined): string | null {
@@ -382,7 +341,7 @@ export function buildProcessSessionInner(params: {
   inner[6] = [0];
   inner[7] = 1;
   if (params.customApp) {
-    inner[9] = [[`custom_mcp__${params.customApp.id}`, params.customApp.name]];
+    inner[9] = [[`${CUSTOM_MCP_EXTENSION_PREFIX}${params.customApp.id}`, params.customApp.name]];
   }
   inner[10] = 1;
   inner[11] = 0;
@@ -407,7 +366,7 @@ export function buildProcessSessionInner(params: {
 export function shouldFailoverFromPinnedAccount(result: PromptTurnResult): boolean {
   if (result.status === "rate_limited") return true;
   const msg = `${result.errorMessage ?? ""} ${result.text ?? ""}`;
-  return /HTTP (?:401|403)|Authentication rejected|AuthExpired|Google session expired|Missing auth cookies|Could not parse WIZ_global_data|signed out|trust verification(?:\s+failed)?\s*\(1033\)|Model mismatch:/i.test(
+  return /HTTP (?:401|403)|Authentication rejected|AuthExpired|Google session expired|Missing auth cookies|Could not parse WIZ_global_data|signed out|trust verification(?:\s+failed)?\s*\(1033\)|Model mismatch:|Bard error 1061/i.test(
     msg,
   );
 }
@@ -416,6 +375,7 @@ export interface ChannelTimeoutOptions {
   idleTimeoutMs?: number;
   maxConsecutiveIdleTimeouts?: number;
   requestTimeoutMs?: number;
+  retry1061DelayMs?: number;
 }
 
 interface ActiveRoundHandle {
@@ -427,8 +387,9 @@ interface ActiveRoundHandle {
 
 export class GeminiHttpDriver implements PromptExecutor {
   private readonly cursors = new Map<string, ConversationCursor>();
-  private readonly appCache = new Map<string, { app: CustomMcpApp | null; allowed: boolean; cachedAt: number }>();
+  private readonly appCache = new Map<string, { app: CustomMcpApp | null; cachedAt: number }>();
   private readonly taskOnboarded = new Map<string, boolean>();
+  private readonly taskTermsAccepted = new Set<string>();
   private readonly activeRounds = new Map<string, ActiveRoundHandle>();
   private readonly fallbackDriver: ArdiaFallbackDriver | null;
   private readonly channelOptions: ChannelTimeoutOptions;
@@ -468,10 +429,18 @@ export class GeminiHttpDriver implements PromptExecutor {
         }),
       );
     }
-    await Promise.race([
-      Promise.allSettled(tasks),
-      new Promise((resolve) => setTimeout(resolve, 2_500)),
-    ]);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.allSettled(tasks),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 2_500);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   async cancelTurn(session: SessionContext): Promise<void> {
@@ -511,7 +480,12 @@ export class GeminiHttpDriver implements PromptExecutor {
 
   private modelHeaderJson(account: AccountEntry, session: SessionContext, wiz: WizGlobalData): string {
     if (this.calibration?.modelHeaderName === "x-goog-ext-525001261-jspb" && this.calibration.modelHeaderValue) {
-      return this.calibration.modelHeaderValue;
+      const patched = patchCalibratedModelHeader(this.calibration.modelHeaderValue, {
+        modelHash: this.modelHashFor(session),
+        modelMode: this.modelModeFor(session),
+        thinkingLevel: session.thinkingLevel,
+      });
+      if (patched) return JSON.stringify(patched);
     }
     return buildModelExtensionHeader({
       modelHash: this.modelHashFor(session),
@@ -531,21 +505,19 @@ export class GeminiHttpDriver implements PromptExecutor {
     const mention = this.config.mcp.devmode_app_mention;
     try {
       const apps = await listCustomMcpApps(this.client, this.bootstrap, account);
-      const app = selectCustomMcpApp(apps, mention);
-      let allowed = false;
+      const app = selectCustomMcpApp(apps, mention, undefined, undefined, this.config.mcp.public_url);
       if (app && this.config.gemini_http.auto_allow_devmode_tools) {
         try {
           await allowCustomMcpTools(this.client, this.bootstrap, account, app.id);
-          allowed = true;
         } catch (err) {
           logStderr("gemini-http", `Custom MCP permission sync failed for ${account.id}: ${String(err)}`);
         }
       }
-      this.appCache.set(account.id, { app, allowed, cachedAt: Date.now() });
+      this.appCache.set(account.id, { app, cachedAt: Date.now() });
       return app;
     } catch (err) {
       logStderr("gemini-http", `Custom MCP discovery failed for ${account.id}: ${String(err)}`);
-      this.appCache.set(account.id, { app: null, allowed: false, cachedAt: Date.now() });
+      this.appCache.set(account.id, { app: null, cachedAt: Date.now() });
       return null;
     }
   }
@@ -554,6 +526,7 @@ export class GeminiHttpDriver implements PromptExecutor {
     session: SessionContext;
     promptText: string;
     systemContext?: string;
+    getSystemContext?: () => string;
     imagePaths?: string[];
     docPaths?: string[];
     getHandoffContext?: () => SessionHistoryMessage[];
@@ -567,9 +540,7 @@ export class GeminiHttpDriver implements PromptExecutor {
     const candidates = this.pool.selectCandidates(session.model, session.assignedAccountId);
 
     if (candidates.length === 0) {
-      const msg = session.model.pinnedAccountId
-        ? `Pinned account "${session.model.pinnedAccountId}" is unavailable or cooled down.`
-        : `No healthy "${session.model.tier}" accounts available for ${session.model.id}.`;
+      const msg = this.pool.explainNoCandidates(session.model);
       return {
         text: msg,
         accountId: session.model.pinnedAccountId ?? "none",
@@ -579,6 +550,14 @@ export class GeminiHttpDriver implements PromptExecutor {
         errorMessage: msg,
       };
     }
+
+    const finalizeTurnResult = (res: PromptTurnResult): PromptTurnResult => {
+      if (res.status === "ok" || res.submittedToGemini) {
+        session.consumePendingModeHandoff();
+        session.consumePendingHandoffReason();
+      }
+      return res;
+    };
 
     let lastError = "";
     for (let idx = 0; idx < candidates.length; idx += 1) {
@@ -591,38 +570,43 @@ export class GeminiHttpDriver implements PromptExecutor {
           severity: "warning",
           title: `Account ${account.id} hit quota limit — rotating to ${nextAcc.id}`,
         });
+        params.onStateChange?.();
         continue;
       }
 
-      if (result.status === "schema_drift" && this.fallbackDriver) {
-        params.onNotice({
-          severity: "warning",
-          title: "HTTP protocol schema drift detected — using Ardia fallback",
-        });
-        return this.fallbackDriver.runTurn(params);
+      if (result.status === "schema_drift") {
+        if (this.fallbackDriver) {
+          params.onNotice({
+            severity: "warning",
+            title: "HTTP protocol schema drift detected — using Ardia fallback",
+          });
+          return finalizeTurnResult(await this.fallbackDriver.runTurn(params));
+        }
+        return finalizeTurnResult(result);
       }
 
       if (result.status === "ok" || result.status === "cancelled" || result.status === "rate_limited") {
-        return result;
+        return finalizeTurnResult(result);
       }
 
       lastError = result.errorMessage ?? result.text;
       if (session.model.pinnedAccountId || idx + 1 >= candidates.length) {
-        return result;
+        return finalizeTurnResult(result);
       }
 
       // Preserve sticky session pinning and prompt cache hits: when this session is already
       // pinned to a healthy account, only rotate away on true account-level failures (rate limit,
-      // auth/trust rejection, or model downgrade). Transient stream/backend errors stay pinned.
+      // auth/trust rejection, 1061 rejection, or model downgrade). Transient stream/backend errors stay pinned.
       const isStickyAccount = session.assignedAccountId === account.id;
       if (isStickyAccount && !shouldFailoverFromPinnedAccount(result)) {
-        return result;
+        return finalizeTurnResult(result);
       }
       const nextAcc = candidates[idx + 1]!;
       params.onNotice({
         severity: "warning",
         title: `Account ${account.id} failed (${lastError.slice(0, 100)}) — rotating to ${nextAcc.id}`,
       });
+      params.onStateChange?.();
     }
 
     return {
@@ -648,11 +632,13 @@ export class GeminiHttpDriver implements PromptExecutor {
       onChunk: (delta: string) => void;
       onThought?: (delta: string) => void;
       onNotice: (notice: string | NoticePayload) => void;
+      onStateChange?: () => void;
       signal: AbortSignal;
     },
   ): Promise<PromptTurnResult> {
     const { session, signal } = params;
     let start5hUsed: number | null = this.pool.getCachedQuota(account.id)?.fiveHourUsedPct ?? null;
+    let startWeeklyUsed: number | null = this.pool.getCachedQuota(account.id)?.weeklyUsedPct ?? null;
     const usageProbe = this.config.telemetry.capture_usage_on_session_start && !session.hasSentFirstTurn
       ? this.pool.captureAccountUsage(account, "session_start")
       : Promise.resolve(null);
@@ -663,6 +649,9 @@ export class GeminiHttpDriver implements PromptExecutor {
       wiz = wizResult;
       if (startSnap?.fiveHourUsedPct !== null && startSnap?.fiveHourUsedPct !== undefined) {
         start5hUsed = startSnap.fiveHourUsedPct;
+      }
+      if (startSnap?.weeklyUsedPct !== null && startSnap?.weeklyUsedPct !== undefined) {
+        startWeeklyUsed = startSnap.weeklyUsedPct;
       }
     } catch (err) {
       if (err instanceof AuthExpiredError) {
@@ -737,9 +726,11 @@ export class GeminiHttpDriver implements PromptExecutor {
     });
 
     let attachments: UploadedAttachment[] = [];
-    const attachmentPaths = [...(params.imagePaths ?? []), ...(params.docPaths ?? [])];
+    const userAttachmentPaths = [...(params.imagePaths ?? []), ...(params.docPaths ?? [])];
+    const willOffload = composedPrompt.length > MAX_INLINE_PROMPT_CHARS;
+    const attachmentPaths = userAttachmentPaths.slice(0, willOffload ? 9 : 10);
     let offloadedPromptFile: string | null = null;
-    if (composedPrompt.length > MAX_INLINE_PROMPT_CHARS && attachmentPaths.length < 10) {
+    if (willOffload) {
       const offloaded = offloadOversizedPrompt(composedPrompt, params.promptText);
       if (offloaded) {
         logStderr(
@@ -752,35 +743,47 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
     }
     const modelHeaderJson = this.modelHeaderJson(account, session, wiz);
-    const uploadTask = attachmentPaths.length > 0
-      ? Promise.all(
-          attachmentPaths.slice(0, 10).map((filePath) =>
-            uploadPath({
-              client: this.client,
-              bootstrap: this.bootstrap,
-              wiz,
-              account,
-              modelHeaderJson,
-              filePath,
-            }),
-          ),
-        )
-      : Promise.resolve<UploadedAttachment[]>([]);
-    const [customApp, uploadedAttachments] = await Promise.all([
-      this.resolveCustomApp(account),
-      uploadTask.then(
-        (list) => ({ ok: true as const, list }),
-        (err) => ({ ok: false as const, err }),
-      ),
-    ]);
-    if (offloadedPromptFile) {
-      try {
-        unlinkSync(offloadedPromptFile);
-      } catch {
-        // Best-effort temp cleanup.
+    let customApp: CustomMcpApp | null = null;
+    let uploadedAttachments: { ok: true; list: UploadedAttachment[] } | { ok: false; err: unknown };
+    try {
+      const uploadTask = attachmentPaths.length > 0
+        ? Promise.all(
+            attachmentPaths.map((filePath) =>
+              uploadPath({
+                client: this.client,
+                bootstrap: this.bootstrap,
+                wiz,
+                account,
+                modelHeaderJson,
+                filePath,
+                signal,
+                onWizRefreshed: (nextWiz) => {
+                  wiz = nextWiz;
+                },
+              }),
+            ),
+          )
+        : Promise.resolve<UploadedAttachment[]>([]);
+      [customApp, uploadedAttachments] = await Promise.all([
+        this.resolveCustomApp(account),
+        uploadTask.then(
+          (list) => ({ ok: true as const, list }),
+          (err) => ({ ok: false as const, err }),
+        ),
+      ]);
+    } finally {
+      if (offloadedPromptFile) {
+        try {
+          unlinkSync(offloadedPromptFile);
+        } catch {
+          // Best-effort temp cleanup.
+        }
       }
     }
     if (!uploadedAttachments.ok) {
+      if (isUploadAuthError(uploadedAttachments.err)) {
+        this.pool.markAuthFailed(account.id);
+      }
       const msg = `Attachment upload failed on ${account.id}: ${String(uploadedAttachments.err)}`;
       return {
         text: msg,
@@ -890,7 +893,6 @@ export class GeminiHttpDriver implements PromptExecutor {
         getCursor: () => roundCursor,
         cancelSent: false,
       };
-      this.activeRounds.set(session.sessionId, activeHandle);
       let roundModelHash: string | null = null;
       let roundModelName: string | null = null;
       let limitNotice: string | null = null;
@@ -901,13 +903,20 @@ export class GeminiHttpDriver implements PromptExecutor {
       let statusError: { message: string; httpStatus?: number } | null = null;
       let hasEmittedAnswerText = false;
       let insertedSeparator = false;
+      let notifiedCursorState = false;
+      let abortStreamEarly = false;
+      let channelOpened = false;
+      let receivedCleanClose = false;
       const needsSeparator = roundOpts.isRelay && accumulatedText.length > 0;
       const roundMedia: string[] = [];
 
       const combinedText = () =>
         accumulatedText && roundText ? `${accumulatedText}\n\n${roundText}` : accumulatedText || roundText;
 
-      const consumeFrame = (frame: ParsedStreamFrame) => {
+      const consumeFrame = (frame: ParsedStreamFrame): boolean => {
+        const hadCid = Boolean(roundCursor?.cid);
+        const hadRid = Boolean(roundCursor?.rid);
+        const hadRcid = Boolean(roundCursor?.rcid);
         if (frame.controlToken) {
           roundCursor = {
             cid: frame.cid ?? roundCursor?.cid ?? "",
@@ -923,11 +932,40 @@ export class GeminiHttpDriver implements PromptExecutor {
             controlToken: roundCursor?.controlToken,
           };
         }
+        if (
+          roundCursor?.cid &&
+          (!notifiedCursorState ||
+            (!hadCid && Boolean(roundCursor.cid)) ||
+            (!hadRid && Boolean(roundCursor.rid)) ||
+            (!hadRcid && Boolean(roundCursor.rcid)))
+        ) {
+          notifiedCursorState = true;
+          const convUrl = conversationUrlFromCid(account.user_index, roundCursor.cid);
+          session.assignedAccountId = account.id;
+          session.conversationUrl = convUrl;
+          const prevSlot = session.getSlot(account.id, session.interactionMode);
+          session.setSlot({
+            accountId: account.id,
+            interactionMode: session.interactionMode,
+            conversationUrl: convUrl,
+            lastSyncedMessageId: prevSlot?.lastSyncedMessageId ?? 0,
+            cursorRid: roundCursor.rid || prevSlot?.cursorRid || null,
+            cursorRcid: roundCursor.rcid || prevSlot?.cursorRcid || null,
+          });
+          params.onStateChange?.();
+        }
         if (frame.title) roundTitle = frame.title;
         if (frame.modelHash) roundModelHash = frame.modelHash;
         if (frame.modelName) roundModelName = frame.modelName;
         if (frame.limitNotice) limitNotice = frame.limitNotice;
         if (frame.confirmCardError) parseError = frame.confirmCardError;
+
+        // Abort immediately on model mismatch before streaming any downgraded text.
+        if (roundModelHash && roundModelHash !== modelHash) {
+          abortStreamEarly = true;
+          return false;
+        }
+
         // Do NOT emit params.onNotice for frame.mcpTool: our MCP server already emits
         // native ACP tool_call/tool_call_update cards, and emitting mid-stream notices
         // during processSession splits T3 Code's final assistant message inside the
@@ -948,6 +986,11 @@ export class GeminiHttpDriver implements PromptExecutor {
             sawActionCard = true;
           } else {
             const cleanText = sanitizeGeminiMarkdown(frame.text);
+            if (isRateLimitText(cleanText)) {
+              roundText = cleanText;
+              abortStreamEarly = true;
+              return false;
+            }
             if (!hasEmittedAnswerText && isGeminiCannedErrorResponse(cleanText)) {
               sawCannedError = cleanText;
             } else if (cleanText !== roundText && !roundText.startsWith(cleanText)) {
@@ -964,10 +1007,17 @@ export class GeminiHttpDriver implements PromptExecutor {
             }
           }
         }
+        return true;
       };
 
       try {
         await channel.open(signal);
+        channelOpened = true;
+        if (signal.aborted) {
+          await channel.terminate().catch(() => {});
+          throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
+        }
+        this.activeRounds.set(session.sessionId, activeHandle);
         const configMessage = [
           [
             [1, modelHash, wiz.hl || "en", requestId],
@@ -983,15 +1033,16 @@ export class GeminiHttpDriver implements PromptExecutor {
         const inputMessage = [null, [1, null, null, null, null, null, null, null, [roundOpts.prompt]]];
         await channel.send([configMessage, inputMessage], signal);
 
-        if (roundOpts.acceptTerms) {
+        if (roundOpts.acceptTerms && wiz.termsToken && !this.taskTermsAccepted.has(account.id)) {
           try {
             await acceptTaskTerms({
               client: this.client,
               bootstrap: this.bootstrap,
               account,
               language: wiz.hl || "en",
-              termsToken: wiz.termsToken ?? "",
+              termsToken: wiz.termsToken,
             });
+            this.taskTermsAccepted.add(account.id);
           } catch (err) {
             logStderr("gemini-http", `Task terms acceptance failed on ${account.id}: ${String(err)}`);
           }
@@ -999,22 +1050,34 @@ export class GeminiHttpDriver implements PromptExecutor {
 
         let finished = false;
         await channel.readRecords(async (record: ChannelRecord) => {
-          if (finished) return;
+          if (finished || abortStreamEarly) return false;
           if (record.kind === "bard_error") {
             bardCode = record.bardCode ?? null;
-            return;
+            finished = true;
+            return false;
           }
           if (record.kind === "status_error") {
             statusError = { message: record.error ?? "processSession status error", httpStatus: record.httpStatus };
             finished = true;
-            return;
+            return false;
           }
           if (record.kind === "end") {
-            if (!record.payload) finished = true;
+            if (!record.payload) {
+              receivedCleanClose = true;
+              finished = true;
+              return false;
+            }
+            if (jspbString(record.payload, 25) === CHANNEL_COMMITTED) {
+              receivedCleanClose = true;
+            }
             return;
           }
           if (record.kind === "payload" && record.payload) {
-            consumeFrame(parseProcessSessionPayload(record.payload));
+            if (jspbString(record.payload, 25) === CHANNEL_COMMITTED) {
+              receivedCleanClose = true;
+            }
+            const keepGoing = consumeFrame(parseProcessSessionPayload(record.payload));
+            if (!keepGoing) return false;
           }
         }, signal);
       } catch (err) {
@@ -1044,6 +1107,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         logStderr("gemini-http", `processSession error on ${account.id}: ${errMsg}`);
         await channel.end().catch(() => {});
         await channel.terminate().catch(() => {});
+        receivedCleanClose = true;
         if (/HTTP 429/.test(errMsg)) {
           const snap = await this.pool.captureAccountUsage(account, "rate_limit");
           this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
@@ -1096,6 +1160,9 @@ export class GeminiHttpDriver implements PromptExecutor {
       } finally {
         if (this.activeRounds.get(session.sessionId) === activeHandle) {
           this.activeRounds.delete(session.sessionId);
+        }
+        if (channelOpened && !receivedCleanClose && !activeHandle.cancelSent) {
+          await channel.terminate().catch(() => {});
         }
       }
 
@@ -1152,6 +1219,16 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
         if (code === 1097) {
           this.cursors.delete(cKey);
+          const expiredSlot = session.getSlot(account.id, session.interactionMode);
+          if (expiredSlot) {
+            if (session.conversationUrl === expiredSlot.conversationUrl) {
+              session.conversationUrl = null;
+            }
+            expiredSlot.conversationUrl = "";
+            expiredSlot.cursorRid = null;
+            expiredSlot.cursorRcid = null;
+          }
+          params.onStateChange?.();
           return {
             ok: false,
             result: {
@@ -1161,6 +1238,20 @@ export class GeminiHttpDriver implements PromptExecutor {
               status: "error",
               driver: "http_utls",
               errorMessage: "Conversation expired (1097)",
+            },
+          };
+        }
+        if (code === 1061) {
+          // Transient concurrent/rejected generation error — do not corrupt session cursor.
+          return {
+            ok: false,
+            result: {
+              text: combinedText() || `Gemini Web rejected generation on ${account.id} (Bard error 1061).`,
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "error",
+              driver: "http_utls",
+              errorMessage: "Bard error 1061",
             },
           };
         }
@@ -1218,7 +1309,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         return {
           ok: false,
           result: {
-            text: "",
+            text: combinedText(),
             accountId: account.id,
             accountTier: account.tier,
             status: "error",
@@ -1280,6 +1371,7 @@ export class GeminiHttpDriver implements PromptExecutor {
     let autoConfirmCount = 0;
     let authRetried = false;
     let expiredChatRetried = false;
+    let bard1061Retried = false;
     const runRoundWithAutoConfirm = async (roundOpts: {
       prompt: string;
       startCursor: ConversationCursor | null;
@@ -1305,6 +1397,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             } catch {
               // best effort
             }
+            this.appCache.delete(account.id);
             this.bootstrap.invalidate(account);
             try {
               wiz = await this.bootstrap.get(account, true);
@@ -1324,6 +1417,25 @@ export class GeminiHttpDriver implements PromptExecutor {
           }
           if (/HTTP (?:401|403)|signed out \(status 16\)|Authentication rejected/i.test(errStr)) {
             this.pool.markAuthFailed(account.id);
+          }
+
+          // On Bard error 1061 (transient concurrent/rejected generation), retry once after a short backoff
+          // on the same account without corrupting the session cursor; if retry fails, allow pool failover.
+          if (!bard1061Retried && !signal.aborted && /Bard error 1061/i.test(errStr)) {
+            bard1061Retried = true;
+            const delayMs = this.channelOptions.retry1061DelayMs ?? DEFAULT_RETRY_1061_DELAY_MS;
+            logStderr("gemini-http", `Bard error 1061 on ${account.id} — retrying once after ${delayMs}ms`);
+            const slept = await sleepWithAbort(delayMs, signal);
+            if (!slept) {
+              return {
+                text: accumulatedText,
+                accountId: account.id,
+                accountTier: account.tier,
+                status: "cancelled",
+                driver: "http_utls",
+              };
+            }
+            continue;
           }
 
           // On 1097 (expired conversation) when resuming an existing cursor, start a fresh chat
@@ -1360,9 +1472,54 @@ export class GeminiHttpDriver implements PromptExecutor {
               userPrompt: params.promptText,
               includeSystemHeader: true,
               includeTaskGuardrail: this.config.gemini_http.task_mode_system_guardrail,
-              systemContext: params.systemContext,
+              systemContext: params.systemContext ?? params.getSystemContext?.(),
               handoffBlock: recoveryHandoff,
             });
+            let recoveryAttachments = currentOpts.roundAttachments;
+            if (freshPrompt.length > MAX_INLINE_PROMPT_CHARS) {
+              const offloaded = offloadOversizedPrompt(freshPrompt, params.promptText);
+              if (offloaded) {
+                logStderr(
+                  "gemini-http",
+                  `Offloaded oversized 1097 recovery prompt (${freshPrompt.length} chars) to attachment ${basename(offloaded.tempFilePath)}`,
+                );
+                try {
+                  const uploadedOffload = await uploadPath({
+                    client: this.client,
+                    bootstrap: this.bootstrap,
+                    wiz,
+                    account,
+                    modelHeaderJson: this.modelHeaderJson(account, session, wiz),
+                    filePath: offloaded.tempFilePath,
+                    signal,
+                    onWizRefreshed: (nextWiz) => {
+                      wiz = nextWiz;
+                    },
+                  });
+                  freshPrompt = offloaded.inlinePrompt;
+                  recoveryAttachments = [...currentOpts.roundAttachments.slice(0, 9), uploadedOffload];
+                } catch (offloadErr) {
+                  if (isUploadAuthError(offloadErr)) {
+                    this.pool.markAuthFailed(account.id);
+                  }
+                  const msg = `Attachment upload failed on ${account.id}: ${String(offloadErr)}`;
+                  return {
+                    text: msg,
+                    accountId: account.id,
+                    accountTier: account.tier,
+                    status: "error",
+                    driver: "http_utls",
+                    errorMessage: msg,
+                  };
+                } finally {
+                  try {
+                    unlinkSync(offloaded.tempFilePath);
+                  } catch {
+                    // Best-effort temp cleanup.
+                  }
+                }
+              }
+            }
             if (customApp) {
               freshPrompt = customMcpPromptPrefix(customApp.name, freshPrompt);
             }
@@ -1371,6 +1528,7 @@ export class GeminiHttpDriver implements PromptExecutor {
               ...currentOpts,
               prompt: freshPrompt,
               startCursor: null,
+              roundAttachments: recoveryAttachments,
             };
             continue;
           }
@@ -1406,8 +1564,25 @@ export class GeminiHttpDriver implements PromptExecutor {
           accountTier: account.tier,
           status: "error",
           driver: "http_utls",
+          submittedToGemini: true,
+          conversationUrl: latestCursor?.cid
+            ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+            : session.conversationUrl,
+          cursorRid: latestCursor?.rid || null,
+          cursorRcid: latestCursor?.rcid || null,
           errorMessage: confirmErr,
         };
+      }
+    };
+
+    const drainAndUnlinkToolImages = () => {
+      const queued = session.drainToolImages();
+      for (const img of queued) {
+        try {
+          unlinkSync(img.path);
+        } catch {
+          // Ignore temp cleanup errors.
+        }
       }
     };
 
@@ -1419,17 +1594,16 @@ export class GeminiHttpDriver implements PromptExecutor {
       isRelay: false,
     });
     if (firstFailure) {
-      if (firstFailure.submittedToGemini) {
-        session.consumePendingModeHandoff();
-        session.consumePendingHandoffReason();
-      }
+      if (signal.aborted) drainAndUnlinkToolImages();
       return firstFailure;
     }
-    session.consumePendingModeHandoff();
-    session.consumePendingHandoffReason();
 
     for (let relayRound = 0; relayRound < MAX_VISUAL_RELAYS; relayRound += 1) {
-      if (signal.aborted || !latestCursor?.cid) break;
+      if (signal.aborted) {
+        drainAndUnlinkToolImages();
+        break;
+      }
+      if (!latestCursor?.cid) break;
       const drained = session.drainToolImages();
       if (drained.length === 0) break;
 
@@ -1449,8 +1623,12 @@ export class GeminiHttpDriver implements PromptExecutor {
               bootstrap: this.bootstrap,
               wiz,
               account,
-              modelHeaderJson,
+              modelHeaderJson: this.modelHeaderJson(account, session, wiz),
               filePath: img.path,
+              signal,
+              onWizRefreshed: (nextWiz) => {
+                wiz = nextWiz;
+              },
             }),
           ),
         );
@@ -1496,7 +1674,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       ? this.pool.captureAccountUsage(account, "session_end")
       : Promise.resolve(null);
     const [artifacts, endSnap] = await Promise.all([
-      this.downloadArtifacts(account, session.cwd, [...collectedMedia]),
+      this.downloadArtifacts(account, session.cwd, [...collectedMedia], signal),
       endUsageTask,
     ]);
     let usageDeltaPct: number | null = null;
@@ -1507,6 +1685,14 @@ export class GeminiHttpDriver implements PromptExecutor {
     ) {
       usageDeltaPct = Number((endSnap.fiveHourUsedPct - start5hUsed).toFixed(2));
     }
+    let usageWeeklyDeltaPct: number | null = null;
+    if (
+      startWeeklyUsed !== null &&
+      endSnap?.weeklyUsedPct !== null &&
+      endSnap?.weeklyUsedPct !== undefined
+    ) {
+      usageWeeklyDeltaPct = Number((endSnap.weeklyUsedPct - startWeeklyUsed).toFixed(2));
+    }
 
     return {
       text: accumulatedText,
@@ -1516,6 +1702,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       status: "ok",
       driver: "http_utls",
       usage5hDeltaPct: usageDeltaPct,
+      usageWeeklyDeltaPct,
       conversationUrl: latestCursor?.cid
         ? conversationUrlFromCid(account.user_index, latestCursor.cid)
         : session.conversationUrl,
@@ -1527,27 +1714,52 @@ export class GeminiHttpDriver implements PromptExecutor {
     };
   }
 
-  private async downloadArtifacts(account: AccountEntry, cwd: string, urls: string[]): Promise<string[]> {
+  private async downloadArtifacts(
+    account: AccountEntry,
+    cwd: string,
+    urls: string[],
+    signal?: AbortSignal,
+  ): Promise<string[]> {
     if (urls.length === 0) return [];
     const dir = join(cwd, this.config.gemini_http.artifact_dir);
     mkdirSync(dir, { recursive: true });
     const saved: string[] = [];
     for (let i = 0; i < urls.length; i += 1) {
+      if (signal?.aborted) break;
       const mediaUrl = urls[i]!;
+      const controller = new AbortController();
+      const onParentAbort = () => controller.abort(signal?.reason ?? new Error("artifact download aborted"));
+      if (signal) signal.addEventListener("abort", onParentAbort, { once: true });
+      const timer = setTimeout(() => {
+        controller.abort(new Error(`artifact download timed out after ${DEFAULT_ARTIFACT_DOWNLOAD_TIMEOUT_MS}ms`));
+      }, DEFAULT_ARTIFACT_DOWNLOAD_TIMEOUT_MS);
+      timer.unref?.();
       try {
-        const res = await this.client.request(account.profile, mediaUrl, { method: "GET" });
+        const res = await this.client.request(account.profile, mediaUrl, {
+          method: "GET",
+          signal: controller.signal,
+        });
         if (!res.ok) continue;
-        const ct = res.headers.get("content-type") ?? "";
+        const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+        const rawUrlExt = extname(new URL(mediaUrl).pathname).toLowerCase();
+        const urlExt = ALLOWED_ARTIFACT_EXTS.has(rawUrlExt) ? rawUrlExt : "";
         const ext = ct.includes("webp")
           ? ".webp"
           : ct.includes("jpeg") || ct.includes("jpg")
             ? ".jpg"
-            : extname(new URL(mediaUrl).pathname) || ".png";
+            : ct.includes("png")
+              ? ".png"
+              : ct.includes("gif")
+                ? ".gif"
+                : urlExt || ".png";
         const file = join(dir, `gemini-${Date.now()}-${i + 1}${ext}`);
         writeFileSync(file, Buffer.from(await res.arrayBuffer()));
         saved.push(file);
       } catch (err) {
         logStderr("gemini-http", `Artifact download failed (${mediaUrl}): ${String(err)}`);
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onParentAbort);
       }
     }
     return saved;

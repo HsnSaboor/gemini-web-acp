@@ -16,9 +16,12 @@ export interface CachedAccountQuota {
 }
 
 const DEFAULT_COOLDOWN_MS = 30 * 60 * 1000;
+const FIVE_HOUR_MS = 5 * 60 * 60 * 1000;
+
+export type CooldownReason = "rate_limit" | "auth" | "downgrade";
 
 export class GeminiHttpPool {
-  private readonly cooldowns = new Map<string, number>();
+  private readonly cooldowns = new Map<string, { until: number; reason: CooldownReason }>();
   private readonly quotaCache = new Map<string, CachedAccountQuota>();
   private readonly rrCursor = new Map<string, number>();
 
@@ -35,9 +38,9 @@ export class GeminiHttpPool {
   }
 
   isCooledDown(accountId: string, now = Date.now()): boolean {
-    const until = this.cooldowns.get(accountId);
-    if (!until) return false;
-    if (until <= now) {
+    const entry = this.cooldowns.get(accountId);
+    if (!entry) return false;
+    if (entry.until <= now) {
       this.cooldowns.delete(accountId);
       return false;
     }
@@ -45,26 +48,26 @@ export class GeminiHttpPool {
   }
 
   getCooldownUntil(accountId: string): number | null {
-    return this.isCooledDown(accountId) ? (this.cooldowns.get(accountId) ?? null) : null;
+    return this.isCooledDown(accountId) ? (this.cooldowns.get(accountId)?.until ?? null) : null;
   }
 
   markRateLimited(accountId: string, resetsAt?: string | null, fallbackCooldownMs = DEFAULT_COOLDOWN_MS): number {
     const now = Date.now();
     const parsed = parseResetTimestampMs(resetsAt, now);
     const until = parsed && parsed > now ? parsed : now + fallbackCooldownMs;
-    this.cooldowns.set(accountId, until);
+    this.cooldowns.set(accountId, { until, reason: "rate_limit" });
     return until;
   }
 
   markDowngraded(accountId: string, cooldownMs = 15 * 60 * 1000): number {
     const until = Date.now() + cooldownMs;
-    this.cooldowns.set(accountId, until);
+    this.cooldowns.set(accountId, { until, reason: "downgrade" });
     return until;
   }
 
   markAuthFailed(accountId: string, cooldownMs = 10 * 60 * 1000): number {
     const until = Date.now() + cooldownMs;
-    this.cooldowns.set(accountId, until);
+    this.cooldowns.set(accountId, { until, reason: "auth" });
     return until;
   }
 
@@ -77,10 +80,12 @@ export class GeminiHttpPool {
     for (const r of rows) {
       const ref = Date.parse(r.captured_at);
       const parsed = parseResetTimestampMs(r.resets_at, Number.isFinite(ref) ? ref : now);
-      if (parsed && parsed > now) {
-        this.cooldowns.set(r.account_id, parsed);
+      if (parsed !== null) {
+        if (parsed > now) {
+          this.cooldowns.set(r.account_id, { until: parsed, reason: "rate_limit" });
+        }
       } else if (Number.isFinite(ref) && now - ref < DEFAULT_COOLDOWN_MS) {
-        this.cooldowns.set(r.account_id, ref + DEFAULT_COOLDOWN_MS);
+        this.cooldowns.set(r.account_id, { until: ref + DEFAULT_COOLDOWN_MS, reason: "rate_limit" });
       }
     }
   }
@@ -99,16 +104,86 @@ export class GeminiHttpPool {
       capturedAtMs: Date.now(),
     };
     this.quotaCache.set(accountId, entry);
-    if (entry.isLimited || (entry.fiveHourRemainingPct !== null && entry.fiveHourRemainingPct <= 1)) {
-      this.markRateLimited(accountId, entry.fiveHourResetsAt);
-    } else if (!entry.isLimited && entry.fiveHourRemainingPct !== null && entry.fiveHourRemainingPct > 5) {
-      this.clearCooldown(accountId);
+    const fiveHourExhausted = entry.fiveHourRemainingPct !== null && entry.fiveHourRemainingPct <= 1;
+    const weeklyExhausted = entry.weeklyRemainingPct !== null && entry.weeklyRemainingPct <= 1;
+    if (entry.isLimited || fiveHourExhausted || weeklyExhausted) {
+      let limitingResetsAt: string | null = null;
+      if (weeklyExhausted && !fiveHourExhausted) {
+        limitingResetsAt = entry.weeklyResetsAt ?? entry.fiveHourResetsAt;
+      } else if (fiveHourExhausted && !weeklyExhausted) {
+        limitingResetsAt = entry.fiveHourResetsAt ?? entry.weeklyResetsAt;
+      } else if (fiveHourExhausted && weeklyExhausted) {
+        const now = Date.now();
+        const ms5 = parseResetTimestampMs(entry.fiveHourResetsAt, now) ?? 0;
+        const msw = parseResetTimestampMs(entry.weeklyResetsAt, now) ?? 0;
+        limitingResetsAt = msw >= ms5 ? (entry.weeklyResetsAt ?? entry.fiveHourResetsAt) : (entry.fiveHourResetsAt ?? entry.weeklyResetsAt);
+      } else {
+        limitingResetsAt = entry.fiveHourResetsAt ?? entry.weeklyResetsAt;
+      }
+      this.markRateLimited(accountId, limitingResetsAt);
+    } else {
+      const fiveHourOk = entry.fiveHourRemainingPct === null || entry.fiveHourRemainingPct > 5;
+      const weeklyOk = entry.weeklyRemainingPct === null || entry.weeklyRemainingPct > 5;
+      const hasAnyWindow = entry.fiveHourRemainingPct !== null || entry.weeklyRemainingPct !== null;
+      if (hasAnyWindow && fiveHourOk && weeklyOk) {
+        const currentCooldown = this.cooldowns.get(accountId);
+        if (currentCooldown?.reason === "rate_limit") {
+          this.clearCooldown(accountId);
+        }
+      }
     }
     return entry;
   }
 
   getCachedQuota(accountId: string): CachedAccountQuota | null {
     return this.quotaCache.get(accountId) ?? null;
+  }
+
+  private effectiveFiveHourUsedPct(accountId: string, now: number): number {
+    const q = this.quotaCache.get(accountId);
+    if (!q || typeof q.fiveHourUsedPct !== "number") return 0;
+    if (now - q.capturedAtMs > FIVE_HOUR_MS) return 0;
+    const resetMs = parseResetTimestampMs(q.fiveHourResetsAt, q.capturedAtMs);
+    if (resetMs !== null && resetMs <= now) return 0;
+    return q.fiveHourUsedPct;
+  }
+
+  /**
+   * Explains why selectCandidates() returned an empty set so the caller can
+   * surface an actionable message instead of a bare "No healthy accounts".
+   */
+  explainNoCandidates(modelSpec: ModelSpec): string {
+    const now = Date.now();
+    if (modelSpec.pinnedAccountId) {
+      const pinned = this.accounts.find((a) => a.id === modelSpec.pinnedAccountId);
+      if (!pinned) return `Pinned account "${modelSpec.pinnedAccountId}" is not configured.`;
+      const until = this.getCooldownUntil(pinned.id);
+      if (until !== null) {
+        return `Pinned account "${pinned.id}" is cooling down until ${new Date(until).toISOString()} (${this.cooldowns.get(pinned.id)?.reason ?? "rate_limit"}).`;
+      }
+      return `Pinned account "${pinned.id}" is unavailable or cooled down.`;
+    }
+
+    const sameTier = this.accounts.filter((a) => a.tier === modelSpec.tier);
+    if (sameTier.length === 0) {
+      return `No "${modelSpec.tier}" accounts are configured (${this.accounts.length} account(s) loaded); add one to accounts.json.`;
+    }
+
+    const supportsModel = sameTier.filter((a) => a.models.includes(modelSpec.accountModel));
+    if (supportsModel.length === 0) {
+      return `No "${modelSpec.tier}" account supports model "${modelSpec.accountModel}" (need ${modelSpec.accountModel} in its models list).`;
+    }
+
+    const cooled = supportsModel
+      .map((a) => ({ id: a.id, until: this.getCooldownUntil(a.id), reason: this.cooldowns.get(a.id)?.reason }))
+      .filter((a) => a.until !== null);
+    if (cooled.length === supportsModel.length) {
+      const soonest = cooled.reduce((min, a) => (a.until! < min ? a.until! : min), Number.POSITIVE_INFINITY);
+      const detail = cooled.map((a) => `${a.id} (${a.reason})`).join(", ");
+      return `All ${cooled.length} "${modelSpec.tier}" account(s) are cooling down for ${modelSpec.id}: ${detail}. Earliest recovery ${new Date(soonest).toISOString()} (in ${Math.max(1, Math.round((soonest - now) / 60000))}m).`;
+    }
+
+    return `No healthy "${modelSpec.tier}" accounts available for ${modelSpec.id}.`;
   }
 
   selectCandidates(modelSpec: ModelSpec, preferredAccountId?: string | null): AccountEntry[] {
@@ -118,11 +193,12 @@ export class GeminiHttpPool {
       return this.isCooledDown(pinned.id) ? [] : [pinned];
     }
 
+    const now = Date.now();
     const eligible = this.accounts.filter(
       (a) =>
         a.tier === modelSpec.tier &&
         a.models.includes(modelSpec.accountModel) &&
-        !this.isCooledDown(a.id),
+        !this.isCooledDown(a.id, now),
     );
 
     const rrKey = `${modelSpec.tier}:${modelSpec.accountModel}`;
@@ -138,12 +214,9 @@ export class GeminiHttpPool {
         if (a.id === preferredAccountId) return -1;
         if (b.id === preferredAccountId) return 1;
       }
-      const qa = this.quotaCache.get(a.id)?.fiveHourUsedPct;
-      const qb = this.quotaCache.get(b.id)?.fiveHourUsedPct;
-      // Treat unprobed accounts as 0% used so new threads spread across fresh accounts
-      // instead of piling onto whichever account happened to be probed first.
-      const effA = typeof qa === "number" ? qa : 0;
-      const effB = typeof qb === "number" ? qb : 0;
+      // Treat unprobed or stale/reset accounts as 0% used so new threads spread across fresh accounts.
+      const effA = this.effectiveFiveHourUsedPct(a.id, now);
+      const effB = this.effectiveFiveHourUsedPct(b.id, now);
       if (effA !== effB) return effA - effB;
       if (!preferredAccountId) {
         return (rrRank.get(a.id) ?? 0) - (rrRank.get(b.id) ?? 0);
