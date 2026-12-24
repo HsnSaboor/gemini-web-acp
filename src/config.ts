@@ -116,7 +116,6 @@ export interface GeminiHttpConfig {
   artifact_dir: string;
   cookies_dir: string;
   calibration_path: string;
-  request_timeout_ms: number;
 }
 
 export interface TelemetryConfig {
@@ -215,7 +214,6 @@ export function defaultConfig(secret = randomBytes(24).toString("hex")): AppConf
       artifact_dir: ".gemini-artifacts",
       cookies_dir: COOKIES_DIR,
       calibration_path: CALIBRATION_PATH,
-      request_timeout_ms: 120_000,
     },
     telemetry: {
       db_path: DEFAULT_DB_PATH,

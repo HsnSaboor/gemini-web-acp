@@ -227,9 +227,26 @@ export function parseModelCatalogFull(rawInnerJson: string): ModelCatalogFullRes
     const id = typeof item[0] === "string" ? item[0] : "";
     const name = typeof item[1] === "string" ? item[1] : "";
     if (!id || !name) continue;
-    const description = typeof item[2] === "string" ? item[2] : null;
-    const tag = typeof item[4] === "string" ? item[4] : typeof item[3] === "string" ? item[3] : null;
-    const mode = typeof item[5] === "number" ? item[5] : null;
+    const description =
+      typeof item[11] === "string" && item[11].trim()
+        ? item[11]
+        : typeof item[2] === "string"
+          ? item[2]
+          : null;
+    const tag =
+      typeof item[16] === "string" && item[16].trim()
+        ? item[16]
+        : typeof item[4] === "string" && item[4].trim()
+          ? item[4]
+          : typeof item[3] === "string"
+            ? item[3]
+            : null;
+    const mode =
+      typeof item[17] === "number"
+        ? item[17]
+        : typeof item[5] === "number"
+          ? item[5]
+          : null;
     models.push({ id, name, tag, description, mode });
   }
   const statusRaw = parsed?.[14];

@@ -28,6 +28,7 @@ import {
 } from "./custom-mcp.ts";
 import type { GeminiHttpPool } from "./pool.ts";
 import { buildModelExtensionHeader, nextReqId } from "./rpc.ts";
+import { computeStreamDelta } from "./markdown.ts";
 import { attachmentPayload, uploadPath, type UploadedAttachment } from "./upload.ts";
 
 export const CHAT_MODE_PREAMBLE =
@@ -385,7 +386,8 @@ export class GeminiHttpDriver implements PromptExecutor {
   }
 
   private modelModeFor(session: SessionContext): number {
-    return session.model.accountModel === "gemini-helium" ? 2 : 4;
+    // Live otAQ7b catalog modes: Helium = 1, Neon = 3, Auto = 6.
+    return session.model.accountModel === "gemini-helium" ? 1 : 3;
   }
 
   private modelHeaderJson(account: AccountEntry, session: SessionContext, wiz: WizGlobalData): string {
@@ -516,17 +518,17 @@ export class GeminiHttpDriver implements PromptExecutor {
   ): Promise<PromptTurnResult> {
     const { session, signal } = params;
     let start5hUsed: number | null = this.pool.getCachedQuota(account.id)?.fiveHourUsedPct ?? null;
-
-    if (this.config.telemetry.capture_usage_on_session_start && !session.hasSentFirstTurn) {
-      const snap = await this.pool.captureAccountUsage(account, "session_start");
-      if (snap?.fiveHourUsedPct !== null && snap?.fiveHourUsedPct !== undefined) {
-        start5hUsed = snap.fiveHourUsedPct;
-      }
-    }
+    const usageProbe = this.config.telemetry.capture_usage_on_session_start && !session.hasSentFirstTurn
+      ? this.pool.captureAccountUsage(account, "session_start")
+      : Promise.resolve(null);
 
     let wiz: WizGlobalData;
     try {
-      wiz = await this.bootstrap.get(account);
+      const [wizResult, startSnap] = await Promise.all([this.bootstrap.get(account), usageProbe]);
+      wiz = wizResult;
+      if (startSnap?.fiveHourUsedPct !== null && startSnap?.fiveHourUsedPct !== undefined) {
+        start5hUsed = startSnap.fiveHourUsedPct;
+      }
     } catch (err) {
       const msg = err instanceof AuthExpiredError ? err.message : String(err);
       return {
@@ -582,19 +584,11 @@ export class GeminiHttpDriver implements PromptExecutor {
       handoffBlock,
     });
 
-    const customApp = await this.resolveCustomApp(account);
-    if (customApp) {
-      const hadMention = composedPrompt.startsWith(`${this.config.mcp.devmode_app_mention} `);
-      if (!hadMention) composedPrompt = customMcpPromptPrefix(customApp.name, composedPrompt);
-      else composedPrompt = customMcpPromptPrefix(customApp.name, composedPrompt);
-    }
-
     let attachments: UploadedAttachment[] = [];
     const attachmentPaths = [...(params.imagePaths ?? []), ...(params.docPaths ?? [])];
     const modelHeaderJson = this.modelHeaderJson(account, session, wiz);
-    if (attachmentPaths.length > 0) {
-      try {
-        const uploaded = await Promise.all(
+    const uploadTask = attachmentPaths.length > 0
+      ? Promise.all(
           attachmentPaths.slice(0, 10).map((filePath) =>
             uploadPath({
               client: this.client,
@@ -605,19 +599,29 @@ export class GeminiHttpDriver implements PromptExecutor {
               filePath,
             }),
           ),
-        );
-        attachments = uploaded;
-      } catch (err) {
-        const msg = `Attachment upload failed on ${account.id}: ${String(err)}`;
-        return {
-          text: msg,
-          accountId: account.id,
-          accountTier: account.tier,
-          status: "error",
-          driver: "http_utls",
-          errorMessage: msg,
-        };
-      }
+        )
+      : Promise.resolve<UploadedAttachment[]>([]);
+    const [customApp, uploadedAttachments] = await Promise.all([
+      this.resolveCustomApp(account),
+      uploadTask.then(
+        (list) => ({ ok: true as const, list }),
+        (err) => ({ ok: false as const, err }),
+      ),
+    ]);
+    if (!uploadedAttachments.ok) {
+      const msg = `Attachment upload failed on ${account.id}: ${String(uploadedAttachments.err)}`;
+      return {
+        text: msg,
+        accountId: account.id,
+        accountTier: account.tier,
+        status: "error",
+        driver: "http_utls",
+        errorMessage: msg,
+      };
+    }
+    attachments = uploadedAttachments.list;
+    if (customApp) {
+      composedPrompt = customMcpPromptPrefix(customApp.name, composedPrompt);
     }
 
     const taskMode = session.interactionMode === "task";
@@ -662,10 +666,8 @@ export class GeminiHttpDriver implements PromptExecutor {
           : undefined,
     });
 
-    const timeoutController = new AbortController();
-    const timeoutId = setTimeout(() => timeoutController.abort(), this.config.gemini_http.request_timeout_ms);
-    const onParentAbort = () => timeoutController.abort();
-    signal.addEventListener("abort", onParentAbort, { once: true });
+    // Long-running Task turns must never be cut off by an absolute timer.
+    // Requests run until the caller cancels (session/cancel) or the network returns.
 
     let fullText = "";
     let fullThought = "";
@@ -706,22 +708,20 @@ export class GeminiHttpDriver implements PromptExecutor {
         params.onNotice({ severity: "info", title: `MCP tool: ${frame.mcpTool}` });
       }
       for (const m of frame.mediaUrls) collectedMedia.add(m);
-      if (frame.thoughtText && frame.thoughtText.length > fullThought.length) {
-        const delta = frame.thoughtText.startsWith(fullThought)
-          ? frame.thoughtText.slice(fullThought.length)
-          : frame.thoughtText;
+      if (frame.thoughtText && frame.thoughtText !== fullThought) {
+        const delta = computeStreamDelta(fullThought, frame.thoughtText);
         fullThought = frame.thoughtText;
         if (delta) params.onThought?.(delta);
       }
-      if (frame.text && frame.text.length > fullText.length) {
-        const delta = frame.text.startsWith(fullText) ? frame.text.slice(fullText.length) : frame.text;
+      if (frame.text && frame.text !== fullText) {
+        const delta = computeStreamDelta(fullText, frame.text);
         fullText = frame.text;
         if (delta) params.onChunk(delta);
       }
     };
 
     try {
-      await channel.open(timeoutController.signal);
+      await channel.open(signal);
       const configMessage = [
         [
           [1, modelHash, wiz.hl || "en", requestId],
@@ -735,7 +735,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         ],
       ];
       const inputMessage = [null, [1, null, null, null, null, null, null, null, [composedPrompt]]];
-      await channel.send([configMessage, inputMessage], timeoutController.signal);
+      await channel.send([configMessage, inputMessage], signal);
 
       if (taskMode && this.taskOnboarded.get(account.id)) {
         try {
@@ -770,7 +770,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         if (record.kind === "payload" && record.payload) {
           consumeFrame(parseProcessSessionPayload(record.payload));
         }
-      }, timeoutController.signal);
+      }, signal);
     } catch (err) {
       if (signal.aborted) {
         if (latestCursor?.cid && latestCursor.rid && latestCursor.controlToken) {
@@ -783,8 +783,10 @@ export class GeminiHttpDriver implements PromptExecutor {
             controlToken: latestCursor.controlToken,
           }).catch(() => {});
         }
-        await channel.end();
-        await channel.terminate();
+        await Promise.race([
+          Promise.allSettled([channel.end(), channel.terminate()]),
+          new Promise((resolve) => setTimeout(resolve, 3000)),
+        ]);
         return {
           text: fullText,
           accountId: account.id,
@@ -795,7 +797,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           conversationUrl: latestCursor?.cid ? conversationUrlFromCid(account.user_index, latestCursor.cid) : session.conversationUrl,
         };
       }
-      const isTimeout = timeoutController.signal.aborted;
+      const isTimeout = signal.aborted;
       const errMsg = err instanceof Error ? err.message : String(err);
       logStderr("gemini-http", `processSession error on ${account.id}: ${errMsg}`);
       await channel.end().catch(() => {});
@@ -832,9 +834,6 @@ export class GeminiHttpDriver implements PromptExecutor {
         errorMessage: errMsg,
         submittedToGemini: Boolean(latestCursor?.rid),
       };
-    } finally {
-      clearTimeout(timeoutId);
-      signal.removeEventListener("abort", onParentAbort);
     }
 
     if (statusError) {
@@ -951,17 +950,20 @@ export class GeminiHttpDriver implements PromptExecutor {
       this.cursors.set(cKey, latestCursor);
     }
 
-    const artifacts = await this.downloadArtifacts(account, session.cwd, [...collectedMedia]);
+    const endUsageTask = this.config.telemetry.capture_usage_on_session_end
+      ? this.pool.captureAccountUsage(account, "session_end")
+      : Promise.resolve(null);
+    const [artifacts, endSnap] = await Promise.all([
+      this.downloadArtifacts(account, session.cwd, [...collectedMedia]),
+      endUsageTask,
+    ]);
     let usageDeltaPct: number | null = null;
-    if (this.config.telemetry.capture_usage_on_session_end) {
-      const endSnap = await this.pool.captureAccountUsage(account, "session_end");
-      if (
-        start5hUsed !== null &&
-        endSnap?.fiveHourUsedPct !== null &&
-        endSnap?.fiveHourUsedPct !== undefined
-      ) {
-        usageDeltaPct = Number((endSnap.fiveHourUsedPct - start5hUsed).toFixed(2));
-      }
+    if (
+      start5hUsed !== null &&
+      endSnap?.fiveHourUsedPct !== null &&
+      endSnap?.fiveHourUsedPct !== undefined
+    ) {
+      usageDeltaPct = Number((endSnap.fiveHourUsedPct - start5hUsed).toFixed(2));
     }
 
     return {

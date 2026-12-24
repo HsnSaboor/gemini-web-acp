@@ -36,6 +36,7 @@ import {
 import { TelemetryDB } from "../src/telemetry/db.ts";
 import { encodeJSPBBase64 } from "../src/gemini-http/jspb.ts";
 import { parseChannelFrameItems } from "../src/gemini-http/channel.ts";
+import { computeStreamDelta, stableMarkdownPrefix } from "../src/gemini-http/markdown.ts";
 import {
   buildCustomMcpPermissionPayload,
   customMcpPromptPrefix,
@@ -447,5 +448,43 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     const encoded = encodeJSPBBase64([1, null, "hello", [4, 5]]);
     expect(typeof encoded).toBe("string");
     expect(encoded.length).toBeGreaterThan(4);
+  });
+
+  test("computes safe stream deltas across markdown reflow and withholds unstable blocks", () => {
+    expect(computeStreamDelta("", "hello")).toBe("hello");
+    expect(computeStreamDelta("hello", "hello world")).toBe(" world");
+    expect(computeStreamDelta("hello world", "hello world")).toBe("");
+    // Reflowed earlier paragraph must not slice mid-word.
+    const emitted = "## Summary\n\nAntigravity vs AI Studio comparison table.\n\nDone so far";
+    const latest = "## Summary\n\nAntigravity vs AI Studio comparison.\n\nDone so far\n\nNext step";
+    const delta = computeStreamDelta(emitted, latest);
+    expect(delta).toContain("Next step");
+    expect(delta.startsWith("ter")).toBe(false);
+    // A completely unrelated replaced response is emitted on a new paragraph.
+    expect(computeStreamDelta("first answer text", "second answer text")).toContain("second answer text");
+    expect(stableMarkdownPrefix("paragraph one\n\n| a | b |", true)).not.toContain("| a | b |");
+    expect(stableMarkdownPrefix("paragraph one\n\n| a | b |\n| --- | --- |", true)).toContain("paragraph one");
+    expect(stableMarkdownPrefix("```ts\nconst x = 1;", true)).toBe("");
+  });
+
+  test("parses live otAQ7b catalog v2 fields (mode at index 17, description at 11)", () => {
+    const catalog = new Array(18).fill(null);
+    catalog[15] = [
+      [
+        "e6fa609c3fa255c0", "Neon", "Neon", [], 2, null, [], false, "", 4, "Neon", "Deeper analysis", "Neon",
+        null, null, false, "", 3, [], "Neon",
+      ],
+      [
+        "56fdd199312815e2", "Helium", "Helium", [], 2, null, [], true, "Helium4p0", 20, "Helium", "Everyday help", "Helium",
+        null, null, true, "Helium4p0", 1, [], "Helium",
+      ],
+    ];
+    const models = parseModelCatalogPayload(JSON.stringify(catalog));
+    expect(models[0]!.name).toBe("Neon");
+    expect(models[0]!.mode).toBe(3);
+    expect(models[0]!.description).toBe("Deeper analysis");
+    expect(models[1]!.name).toBe("Helium");
+    expect(models[1]!.mode).toBe(1);
+    expect(models[1]!.tag).toBe("Helium4p0");
   });
 });
