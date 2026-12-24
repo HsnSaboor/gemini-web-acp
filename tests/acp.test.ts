@@ -181,7 +181,7 @@ describe("ACP v1 server & T3 proxy", () => {
       method: "session/set_mode",
       params: { sessionId: newRes.sessionId, modeId: "task" },
     });
-    expect(acp.getSession(newRes.sessionId)!.model.id).toBe("gemini-task-pro-pool");
+    expect(acp.getSession(newRes.sessionId)!.model.id).toBe("gemini-neon-high-pool");
     expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
     expect(acp.getSession(newRes.sessionId)!.toConfigOptions().map((c) => c.id)).toEqual(["mode", "model"]);
     expect(
@@ -193,23 +193,36 @@ describe("ACP v1 server & T3 proxy", () => {
       ),
     ).toBe(true);
 
-    // Selecting a chat model switches back to Chat mode; thinking becomes configurable again.
+    // Selecting a model inside Task mode leaves Task mode active and still hides thinking.
     await acp.handleMessage({
       jsonrpc: "2.0",
       id: 22,
       method: "session/set_model",
       params: { sessionId: newRes.sessionId, modelId: "gemini-neon-high-jio" },
     });
-    expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("chat");
-    expect(acp.getSession(newRes.sessionId)!.toConfigOptions().map((c) => c.id)).toEqual(["mode", "model", "thinking"]);
+    expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
+    expect(acp.getSession(newRes.sessionId)!.toConfigOptions().map((c) => c.id)).toEqual(["mode", "model"]);
 
+    // Thinking changes are rejected while Task mode is active.
     await acp.handleMessage({
       jsonrpc: "2.0",
       id: 21,
       method: "session/set_config_option",
-      params: { sessionId: newRes.sessionId, configId: "thinking", value: "high" },
+      params: { sessionId: newRes.sessionId, configId: "thinking", value: "low" },
+    });
+    const taskThinkingResp = out.find((m) => m.id === 21) as { error?: { code?: number } } | undefined;
+    expect(taskThinkingResp?.error?.code).toBe(-32602);
+
+    // Returning to Chat restores the thinking config option.
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: 23,
+      method: "session/set_config_option",
+      params: { sessionId: newRes.sessionId, configId: "mode", value: "chat" },
     });
     const session = acp.getSession(newRes.sessionId)!;
+    expect(session.interactionMode).toBe("chat");
+    expect(session.toConfigOptions().map((c) => c.id)).toEqual(["mode", "model", "thinking"]);
     expect(session.thinkingLevel).toBe("high");
     const toolNames = session.getTools().map((t) => t.name);
     expect(toolNames).toContain("delegate_task");
@@ -893,7 +906,7 @@ describe("ACP v1 server & T3 proxy", () => {
       const opts = sess.toConfigOptions();
       expect(opts.some((o) => o.id === "thinking")).toBe(false);
       expect(sess.toModelsState().availableModels.every((m) => m._meta?.supportsReasoningEffort === false)).toBe(true);
-      expect(sess.toModelConfigOption().options.map((o) => o.value).every((v) => v.includes("task"))).toBe(true);
+      expect(sess.toModelConfigOption().options.map((o) => o.value)).toContain("gemini-neon-high-pool");
 
       // Queue an html_preview image and a read image; clearing html_preview leaves read intact.
       const imgPath1 = join(cwd, "preview-test.png");
