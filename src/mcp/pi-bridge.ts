@@ -360,6 +360,9 @@ function wrapPiTool(tool: PiTool, cwd: string, allowlist: string[] = []): McpToo
     target: "pi_sdk",
     destructive: DESTRUCTIVE_TOOLS.has(tool.name),
     async execute(args, ctx) {
+      if (ctx.signal?.aborted) {
+        return textResult(`Error: ${tool.name} aborted`, true);
+      }
       const targetPath = typeof args.path === "string" ? args.path : undefined;
       if (isPathTool && targetPath) {
         assertPathAllowed(targetPath, ctx.cwd || cwd, allowlist);

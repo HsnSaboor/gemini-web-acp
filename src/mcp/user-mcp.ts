@@ -332,6 +332,10 @@ class StdioMcpClient implements McpClientTransport {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (this.proc !== proc) {
+            void reader.cancel().catch(() => {});
+            return;
+          }
           buf += decoder.decode(value, { stream: true });
           if (buf.length > MAX_STDIO_STDOUT_BUFFER_CHARS) {
             const msg = `MCP server '${this.cfg.name}' exceeded ${MAX_STDIO_STDOUT_BUFFER_CHARS} char stdout buffer`;
@@ -340,8 +344,8 @@ class StdioMcpClient implements McpClientTransport {
               this.proc = null;
               this.initialized = false;
               this.initPromise = null;
+              this.rejectAll(msg);
             }
-            this.rejectAll(msg);
             this.killProcess(proc, HAS_SETSID);
             void reader.cancel().catch(() => {});
             return;
@@ -351,12 +355,16 @@ class StdioMcpClient implements McpClientTransport {
             const line = buf.slice(0, nl).trim();
             buf = buf.slice(nl + 1);
             nl = buf.indexOf("\n");
+            if (this.proc !== proc) {
+              void reader.cancel().catch(() => {});
+              return;
+            }
             this.handleLine(line);
           }
         }
         buf += decoder.decode();
         const trailing = buf.trim();
-        if (trailing) this.handleLine(trailing);
+        if (trailing && this.proc === proc) this.handleLine(trailing);
       } catch {
         // Stream closed.
       } finally {
@@ -372,9 +380,13 @@ class StdioMcpClient implements McpClientTransport {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (this.proc !== proc) {
+            void reader.cancel().catch(() => {});
+            return;
+          }
           if (value) this.appendStderr(decoder.decode(value, { stream: true }));
         }
-        this.appendStderr(decoder.decode());
+        if (this.proc === proc) this.appendStderr(decoder.decode());
       } catch {
         // Ignore.
       } finally {

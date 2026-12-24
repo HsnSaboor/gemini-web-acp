@@ -175,6 +175,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         const cleanArgs = stripInjectedSessionId(toolArgs, tool.inputSchema);
         if (tool.destructive && ctx.requestPermission) {
           const ok = await ctx.requestPermission(tool.name, cleanArgs);
+          if (scriptAbort.signal.aborted) throw new Error("Aborted");
           if (!ok) throw new Error(`Permission denied for '${tool.name}'`);
         }
         const res = await tool.execute(cleanArgs, scriptCtx);

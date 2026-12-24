@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCodemodeTool } from "../src/mcp/codemode.ts";
@@ -988,5 +988,74 @@ for await (const chunk of Bun.stdin.stream()) {
     });
     const emailRes = emailQueryNorm.content[0] as { resource?: { uri?: string } };
     expect(emailRes.resource?.uri).toBe("https://example.com?email=alice@example.com");
+
+    // Wave 7 Track 3: bundled short flags ending in value flags + range before literal bracket class
+    expect(() => assertSafeBashCommand("sudo -Eu root rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("env -iu HOME rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("sudo -Eu root echo safe")).not.toThrow();
+    expect(isProtectedGlob("[a-z]/[.x]env")).toBe(true);
+    expect(isProtectedGlob("src/[0-9]*/[._]npmrc")).toBe(true);
+    expect(isProtectedGlob("[a-z]/src/[0-9]*.ts")).toBe(false);
+  });
+
+  test("Wave 7 Track 3: codemode blocks destructive execution after permission resolves post-abort, and wrapPiTool honors aborted signal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-w7-abort-"));
+    try {
+      let destructiveExecuted = false;
+      const userMcp = new UserMcpManager(dir);
+      const writeTool: McpToolEntry = {
+        name: "write",
+        description: "write file",
+        inputSchema: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } },
+        target: "pi_sdk",
+        destructive: true,
+        async execute() {
+          destructiveExecuted = true;
+          return { content: [{ type: "text", text: "wrote" }] };
+        },
+      };
+      const cm = createCodemodeTool({
+        getBaseTools: () => [writeTool],
+        userMcp,
+        sessionStore: new Map(),
+      });
+
+      const ac = new AbortController();
+      let permResolver!: (v: boolean) => void;
+      const runPromise = cm.execute(
+        { code: `return await tools.write({ path: "a.txt", content: "hi" });`, timeout_ms: 5000 },
+        {
+          cwd: dir,
+          sessionId: "sess-w7-abort",
+          delegationDepth: 0,
+          signal: ac.signal,
+          requestPermission: () =>
+            new Promise<boolean>((resolve) => {
+              permResolver = resolve;
+            }),
+        },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      ac.abort();
+      permResolver(true);
+      const res = await runPromise;
+      expect(res.isError).toBe(true);
+      expect(destructiveExecuted).toBe(false);
+
+      // Direct wrapPiTool aborted signal check
+      const piBridge = createPiBridge(dir);
+      const piWrite = piBridge.tools.find((t) => t.name === "write")!;
+      const abortedAc = new AbortController();
+      abortedAc.abort();
+      const targetFile = join(dir, "should-not-exist.txt");
+      const piRes = await piWrite.execute(
+        { path: targetFile, content: "nope" },
+        { cwd: dir, sessionId: "sess-w7-abort", delegationDepth: 0, signal: abortedAc.signal },
+      );
+      expect(piRes.isError).toBe(true);
+      expect(existsSync(targetFile)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

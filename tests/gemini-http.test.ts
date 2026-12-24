@@ -4367,6 +4367,52 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         expect(sessionW5b.pendingHandoffReason).toBeNull();
         expect(roundIdxB).toBe(2);
       }
+
+      // 8. Wave 7 Track 1: pre-send channel.open() failure on resumed conversation does NOT set submittedToGemini or consume pending handoff
+      {
+        const clientW7 = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url) => {
+            if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              return new Response("Internal Server Error", { status: 500 });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        for (const acc of accounts) {
+          clientW7.setProfileCookies(acc.profile, [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+        }
+        const bootstrapW7 = new BootstrapCache(clientW7);
+        const poolW7 = new GeminiHttpPool(accounts, clientW7, bootstrapW7, cfg.gemini_http);
+        const driverW7 = new GeminiHttpDriver(clientW7, bootstrapW7, poolW7, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        const sessionW7 = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+        sessionW7.assignedAccountId = accounts[0]!.id;
+        sessionW7.setSlot({
+          accountId: accounts[0]!.id,
+          interactionMode: sessionW7.interactionMode,
+          conversationUrl: "https://gemini.google.com/u/0/app/prev_cid_w7",
+          lastSyncedMessageId: 1,
+          cursorRid: "r_prev_w7",
+          cursorRcid: "rc_prev_w7",
+        });
+        sessionW7.pendingModeHandoff = { fromMode: "task", toMode: "chat" };
+        sessionW7.pendingHandoffReason = "mode_switch";
+
+        const resW7 = await driverW7.runTurn({
+          session: sessionW7,
+          promptText: "resumed open failure",
+          onChunk: () => {},
+          onNotice: () => {},
+          signal: new AbortController().signal,
+        });
+        expect(resW7.status).toBe("error");
+        expect(resW7.submittedToGemini).toBe(false);
+        expect(sessionW7.pendingModeHandoff).toEqual({ fromMode: "task", toMode: "chat" });
+        expect(sessionW7.pendingHandoffReason).toBe("mode_switch");
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

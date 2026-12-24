@@ -1003,9 +1003,9 @@ export class GeminiHttpDriver implements PromptExecutor {
         accumulatedText && roundText ? `${accumulatedText}\n\n${roundText}` : accumulatedText || roundText;
 
       const consumeFrame = (frame: ParsedStreamFrame): boolean => {
-        const hadCid = Boolean(roundCursor?.cid);
-        const hadRid = Boolean(roundCursor?.rid);
-        const hadRcid = Boolean(roundCursor?.rcid);
+        const prevCid = roundCursor?.cid ?? "";
+        const prevRid = roundCursor?.rid ?? "";
+        const prevRcid = roundCursor?.rcid ?? "";
         if (frame.controlToken) {
           roundCursor = {
             cid: frame.cid ?? roundCursor?.cid ?? "",
@@ -1024,9 +1024,9 @@ export class GeminiHttpDriver implements PromptExecutor {
         if (
           roundCursor?.cid &&
           (!notifiedCursorState ||
-            (!hadCid && Boolean(roundCursor.cid)) ||
-            (!hadRid && Boolean(roundCursor.rid)) ||
-            (!hadRcid && Boolean(roundCursor.rcid)))
+            roundCursor.cid !== prevCid ||
+            roundCursor.rid !== prevRid ||
+            roundCursor.rcid !== prevRcid)
         ) {
           notifiedCursorState = true;
           const convUrl = conversationUrlFromCid(account.user_index, roundCursor.cid);
@@ -1242,7 +1242,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             status: "error",
             driver: "http_utls",
             errorMessage: errMsg,
-            submittedToGemini: Boolean(roundCursor?.rid),
+            submittedToGemini: Boolean(roundOpts.isRelay || requestSent),
             conversationUrl: roundCursor?.cid
               ? conversationUrlFromCid(account.user_index, roundCursor.cid)
               : session.conversationUrl,

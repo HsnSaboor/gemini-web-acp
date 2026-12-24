@@ -130,10 +130,14 @@ function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | nul
           }
         }
         if (flag.startsWith("-")) {
+          const shortFlag =
+            flag.length > 2 && !flag.startsWith("--") && !flag.includes("=")
+              ? `-${flag.slice(-1)}`
+              : flag;
           const takesArg =
             !flag.includes("=") &&
-            ((wrapper === "sudo" && SUDO_VALUE_FLAGS.has(flag)) ||
-              (wrapper === "env" && ENV_VALUE_FLAGS.has(flag)));
+            ((wrapper === "sudo" && (SUDO_VALUE_FLAGS.has(flag) || SUDO_VALUE_FLAGS.has(shortFlag))) ||
+              (wrapper === "env" && (ENV_VALUE_FLAGS.has(flag) || ENV_VALUE_FLAGS.has(shortFlag))));
           idx += takesArg ? 2 : 1;
           continue;
         }
@@ -345,13 +349,12 @@ function isProtectedGlobVariant(variant: string): boolean {
   const singleCollapsed = norm.replace(/\[([^\]!^])\]/g, "$1");
   if (singleCollapsed !== norm && matchesProtectedGlobLiteral(singleCollapsed)) return true;
   // Expand small non-negated literal bracket classes like `[.x]env` or `*.[pk]em`
-  if (/\[[^\]!^]{2,8}\]/.test(singleCollapsed)) {
+  if (/\[[^\]!^-]{2,8}\]/.test(singleCollapsed)) {
     const queue = [singleCollapsed];
     for (let i = 0; i < queue.length && queue.length < 64; i += 1) {
       const cur = queue[i]!;
-      const m = cur.match(/\[([^\]!^]{2,8})\]/);
+      const m = cur.match(/\[([^\]!^-]{2,8})\]/);
       if (!m || m.index === undefined) continue;
-      if (m[1]!.includes("-")) continue; // skip ranges like [a-z]
       const chars = Array.from(new Set(m[1]!.split("")));
       const prefix = cur.slice(0, m.index);
       const suffix = cur.slice(m.index + m[0].length);
