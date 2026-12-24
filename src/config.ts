@@ -13,7 +13,9 @@ export type LogicalModelId =
   | "gemini-neon-high-pool"
   | "gemini-neon-high-jio"
   | "gemini-task-pro-pool"
-  | "gemini-helium-high-pool";
+  | "gemini-helium-high-pool"
+  | "gemini-helium-high-pro-pool"
+  | "gemini-helium-task-pro-pool";
 
 export const THINKING_LEVELS: readonly ThinkingLevel[] = ["low", "medium", "high"] as const;
 
@@ -59,8 +61,8 @@ export const MODEL_SPECS: readonly ModelSpec[] = [
   },
   {
     id: "gemini-task-pro-pool",
-    name: "Gemini Task High (Pro Pool)",
-    description: "Opt-in Task mode with Turn-1 split-brain guardrail; rotates across AI Pro pool.",
+    name: "Gemini Neon Task High (Pro Pool)",
+    description: "Neon Task mode with High thinking and a Turn-1 split-brain guardrail; rotates across AI Pro accounts.",
     interactionMode: "task",
     defaultThinking: "high",
     accountModel: "gemini-neon",
@@ -76,6 +78,26 @@ export const MODEL_SPECS: readonly ModelSpec[] = [
     accountModel: "gemini-helium",
     observedBadge: "Helium",
     tier: "free",
+  },
+  {
+    id: "gemini-helium-high-pro-pool",
+    name: "Gemini Helium High (Pro Pool)",
+    description: "Chat mode with High thinking on Helium; rotates across AI Pro accounts.",
+    interactionMode: "chat",
+    defaultThinking: "high",
+    accountModel: "gemini-helium",
+    observedBadge: "Helium",
+    tier: "pro",
+  },
+  {
+    id: "gemini-helium-task-pro-pool",
+    name: "Gemini Helium Task High (Pro Pool)",
+    description: "Task mode with High thinking on Helium; rotates across AI Pro accounts.",
+    interactionMode: "task",
+    defaultThinking: "high",
+    accountModel: "gemini-helium",
+    observedBadge: "Helium",
+    tier: "pro",
   },
 ] as const;
 

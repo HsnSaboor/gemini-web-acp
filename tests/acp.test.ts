@@ -144,6 +144,8 @@ describe("ACP v1 server & T3 proxy", () => {
       "gemini-neon-high-jio",
       "gemini-task-pro-pool",
       "gemini-helium-high-pool",
+      "gemini-helium-high-pro-pool",
+      "gemini-helium-task-pro-pool",
     ]);
 
     await acp.handleMessage({

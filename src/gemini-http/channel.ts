@@ -2,7 +2,7 @@ import { logStderr } from "../config.ts";
 import type { BootstrapCache, WizGlobalData } from "./bootstrap.ts";
 import { computeMultiSapisidAuth, type GeminiHttpClient, type StoredCookie } from "./client.ts";
 import { encodeJSPBBase64 } from "./jspb.ts";
-import { buildModelExtensionHeader, patchCalibratedModelHeader } from "./rpc.ts";
+import { buildModelExtensionHeader, CLIENT_ID, patchCalibratedModelHeader } from "./rpc.ts";
 
 export const CHANNEL_URL = "https://geminiweb-pa.clients6.google.com/v1/processSession";
 export const CHANNEL_COMMITTED = "response_committed";
@@ -329,6 +329,7 @@ export class ProcessSessionChannel {
         language: this.wiz.hl || "en",
         buildLabel: this.wiz.cfb2h,
         modelMode: this.params.modelMode,
+        clientId: CLIENT_ID,
       });
       const parsed = JSON.parse(modelHeaderJson) as unknown;
       modelHeader = Array.isArray(parsed) ? parsed : [];
@@ -379,7 +380,7 @@ export class ProcessSessionChannel {
       const rid = randomInt(100000);
       const headers = this.channelAuthHeaders();
       const query =
-        `VER=8&RID=${rid}&CVER=22&X-HTTP-Session-Id=gsessionid` +
+        `VER=8&authuser=${this.account.user_index}&RID=${rid}&CVER=22&X-HTTP-Session-Id=gsessionid` +
         `&${encodeURIComponent("$httpHeaders")}=${encodeURIComponent(headers)}&zx=${zx()}&t=1`;
       const combined = combineSignalWithTimeout(signal, reqTimeout);
       let res: Response;
@@ -413,7 +414,7 @@ export class ProcessSessionChannel {
       bodyParts.push(`req${i}___data__=${encodeURIComponent(JSON.stringify(messages[i]))}`);
     }
     const query =
-      `VER=8&gsessionid=${encodeURIComponent(this.gsessionid)}&SID=${encodeURIComponent(this.sid)}` +
+      `VER=8&authuser=${this.account.user_index}&gsessionid=${encodeURIComponent(this.gsessionid)}&SID=${encodeURIComponent(this.sid)}` +
       `&RID=${this.rid}&AID=${this.aid}&zx=${zx()}&t=1`;
     this.rid += 1;
     this.ofs += messages.length;
@@ -446,7 +447,7 @@ export class ProcessSessionChannel {
     const combined = combineSignalWithTimeout(undefined, 5_000);
     try {
       const query =
-        `VER=8&gsessionid=${encodeURIComponent(this.gsessionid)}&SID=${encodeURIComponent(this.sid)}` +
+        `VER=8&authuser=${this.account.user_index}&gsessionid=${encodeURIComponent(this.gsessionid)}&SID=${encodeURIComponent(this.sid)}` +
         `&RID=${this.rid}&TYPE=terminate&zx=${zx()}`;
       this.rid += 1;
       const res = await this.request("POST", query, "", true, combined.signal);
@@ -471,7 +472,7 @@ export class ProcessSessionChannel {
         throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
       }
       const query =
-        `gsessionid=${encodeURIComponent(this.gsessionid)}&VER=8&RID=rpc` +
+        `gsessionid=${encodeURIComponent(this.gsessionid)}&VER=8&authuser=${this.account.user_index}&RID=rpc` +
         `&SID=${encodeURIComponent(this.sid)}&AID=${this.aid}&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`;
       const pollController = new AbortController();
       let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;

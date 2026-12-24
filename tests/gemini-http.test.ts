@@ -402,6 +402,23 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     expect(inner[59]).toBe("req-1");
     expect(inner[79]).toBe(4);
     expect(inner[80]).toBe(2);
+    // Field 5 (context id) must be a 32-hex value; field 4 carries the BotGuard response when supplied.
+    expect(String(inner[4])).toMatch(/^[0-9a-f]{32}$/);
+    expect(inner[17]).toEqual([[0]]);
+    expect(inner[3]).toBeNull();
+    const withBg = buildProcessSessionInner({
+      prompt: "hi",
+      language: "en",
+      taskMode: false,
+      mode: "chat",
+      thinkingLevel: "high",
+      modelMode: 3,
+      requestId: "req-bg",
+      botguardResponse: "!token",
+      botguardSalt: "abcdef0123456789abcdef0123456789",
+    }) as unknown[];
+    expect(withBg[3]).toBe("!token");
+    expect(withBg[4]).toBe("abcdef0123456789abcdef0123456789");
 
     const payload = new Array(53).fill(null);
     payload[1] = ["c_new123", "r_new1"];
@@ -1248,8 +1265,24 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
   });
 
   test("offloadOversizedPrompt & isGeminiCannedErrorResponse handle oversized skills and backend errors", () => {
-    expect(isGeminiCannedErrorResponse("I seem to be encountering an error. Can I try something else for you?")).toBe(true);
-    expect(isGeminiCannedErrorResponse("Something went wrong.")).toBe(true);
+    // Every phrasing observed in real processSession frames must be caught, otherwise a
+    // backend failure is surfaced as a successful turn whose answer is the error card.
+    const cannedFromLiveFrames = [
+      "I seem to be encountering an error. Can I try something else for you?",
+      "I encountered an error doing what you asked. Could you try again?",
+      "I encountered an error. Could you try again?",
+      "I'm having a hard time fulfilling your request. Can I help you with something else?",
+      "Something went wrong.",
+      "Something went wrong and no content was generated.",
+      "There was an error generating a response.",
+    ];
+    for (const text of cannedFromLiveFrames) {
+      expect(isGeminiCannedErrorResponse(text)).toBe(true);
+    }
+    // Real answers must never be mistaken for the error card.
+    for (const text of ["4", "The answer is 4.", "Here is the normal answer.", ""]) {
+      expect(isGeminiCannedErrorResponse(text)).toBe(false);
+    }
     expect(isGeminiCannedErrorResponse("Here is the normal answer.")).toBe(false);
 
     const small = offloadOversizedPrompt("short prompt", "short prompt", 100);

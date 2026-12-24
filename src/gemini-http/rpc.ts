@@ -2,6 +2,8 @@ import type { AccountEntry, ThinkingLevel } from "../config.ts";
 import type { BootstrapCache, WizGlobalData } from "./bootstrap.ts";
 import type { GeminiHttpClient } from "./client.ts";
 
+export const CLIENT_ID: string = globalThis.crypto?.randomUUID?.().toUpperCase() ?? "00000000-0000-4000-8000-000000000000";
+
 export interface BatchExecuteFrame {
   rpcId: string;
   payloadJson: string | null;
@@ -87,8 +89,13 @@ export function buildModelExtensionHeader(params: {
   buildLabel?: string;
   modelMode?: number | null;
   timezone?: string;
+  clientId?: string | null;
 }): string {
   const tz = params.timezone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  const nowMs = Date.now();
+  const sec = Math.floor(nowMs / 1000);
+  const nanos = (nowMs % 1000) * 1_000_000;
+  const timing: unknown[] = [null, [sec, nanos], tz];
   const header: unknown[] = [
     1,
     null,
@@ -106,8 +113,10 @@ export function buildModelExtensionHeader(params: {
     null,
     params.modelMode ?? null,
     THINKING_LEVEL_SLOT[params.thinkingLevel] ?? 2,
-    null,
+    params.clientId ?? CLIENT_ID,
     params.buildLabel ? [params.buildLabel] : null,
+    null,
+    timing,
   ];
   while (header.length < 27) header.push(null);
   header.push(tz);

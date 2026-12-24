@@ -37,7 +37,8 @@ import {
   type CustomMcpApp,
 } from "./custom-mcp.ts";
 import type { GeminiHttpPool } from "./pool.ts";
-import { buildModelExtensionHeader, patchCalibratedModelHeader } from "./rpc.ts";
+import { buildModelExtensionHeader, CLIENT_ID, patchCalibratedModelHeader } from "./rpc.ts";
+import { getBotGuardSolver } from "./botguard.ts";
 import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "./markdown.ts";
 import { attachmentPayload, isUploadAuthError, uploadPath, type UploadedAttachment } from "./upload.ts";
 
@@ -50,7 +51,10 @@ import { attachmentPayload, isUploadAuthError, uploadPath, type UploadedAttachme
 export const MAX_INLINE_PROMPT_CHARS = 24_000;
 
 const GEMINI_CANNED_ERROR_PATTERNS: readonly RegExp[] = [
-  /^I seem to be encountering an error\.\s*Can I try something else for you\??$/i,
+  /^I seem to be encountering an error\.?\s*Can I try something else for you\??$/i,
+  /^I encountered an error(?: doing what you asked)?\.?\s*(?:Could|Would|Can) you try again\??$/i,
+  /^I'?m having a hard time fulfilling your request\.?\s*Can I help you with something else\??$/i,
+  /^I'?m (?:not able|unable) to (?:help|complete|fulfill)(?: with (?:that|this))?(?: request)?\.?\s*(?:Can I help you with something else\??|Could you try again\??)?$/i,
   /^Something went wrong(?:\s+and\s+no\s+content\s+was\s+generated)?\.?$/i,
   /^There was an error generating a response\.?$/i,
 ];
@@ -327,6 +331,8 @@ export function buildProcessSessionInner(params: {
   modelMode: number;
   requestId: string;
   attachments?: UploadedAttachment[];
+  botguardResponse?: string | null;
+  botguardSalt?: string | null;
 }): unknown[] {
   const inner = new Array<unknown>(99).fill(null);
   const attachmentList = params.attachments?.length
@@ -335,6 +341,12 @@ export function buildProcessSessionInner(params: {
   const promptInMessage = params.customApp ? params.prompt : "";
   inner[0] = [promptInMessage, 0, null, attachmentList, null, null, 0];
   inner[1] = [params.language];
+  // inner[3] -> field 4: BotGuard attestation response (base64 token).
+  // inner[4] -> field 5: BotGuard salt/context id (32 hex chars).
+  inner[3] = params.botguardResponse ?? null;
+  inner[4] = params.botguardSalt ?? randomBytes(16).toString("hex");
+  // inner[17] -> field 18: conversation turn index; 0 on a fresh conversation.
+  inner[17] = [[0]];
   if (params.cid) {
     inner[2] = [params.cid, params.rid ?? "", params.rcid ?? ""];
   }
@@ -494,6 +506,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       language: wiz.hl || "en",
       buildLabel: wiz.cfb2h,
       modelMode: this.modelModeFor(session),
+      clientId: CLIENT_ID,
     });
   }
 
@@ -853,7 +866,24 @@ export class GeminiHttpDriver implements PromptExecutor {
       acceptTerms: boolean;
       isRelay: boolean;
     }): Promise<RoundOutcome> => {
-      const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const requestId = globalThis.crypto?.randomUUID?.().toUpperCase() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      let botguardToken: { response: string; salt: string } | null = null;
+      try {
+        botguardToken = await getBotGuardSolver().getToken();
+      } catch (err) {
+        logStderr("gemini-http", `BotGuard token generation failed: ${String(err)}`);
+        return {
+          ok: false,
+          result: {
+            text: "",
+            accountId: account.id,
+            accountTier: account.tier,
+            status: "error",
+            driver: "http_utls",
+            errorMessage: `BotGuard token generation failed: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        };
+      }
       const inner = buildProcessSessionInner({
         prompt: roundOpts.prompt,
         language: wiz.hl || "en",
@@ -867,6 +897,8 @@ export class GeminiHttpDriver implements PromptExecutor {
         modelMode,
         requestId,
         attachments: roundOpts.roundAttachments,
+        botguardResponse: botguardToken?.response ?? null,
+        botguardSalt: botguardToken?.salt ?? null,
       });
       const channel = new ProcessSessionChannel(this.client, this.bootstrap, wiz, account, {
         modelHash,

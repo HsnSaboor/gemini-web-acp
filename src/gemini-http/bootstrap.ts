@@ -79,6 +79,7 @@ export class BootstrapCache {
   private globalGen = 0;
   private readonly ttlMs: number;
   private readonly ardiaProfile: string;
+  private readonly ardiaImportAt = new Map<string, number>();
 
   constructor(
     private readonly client: GeminiHttpClient,
@@ -164,8 +165,12 @@ export class BootstrapCache {
         const parsed = parseWizGlobalData(next.html, account.user_index);
         if (parsed) return { ...next, parsed };
       }
-      // 2. Only import cookies from Ardia when the account explicitly matches the configured Ardia profile.
-      if (account.profile === this.ardiaProfile) {
+      // 2. Refresh the profile from the live Ardia browser session when cookies are stale/expired.
+      //    The multi-login Chrome cookie jar serves every configured /u/N account, so try for all
+      //    profiles, with a per-profile cooldown so a dead session cannot stampede Ardia.
+      const lastImport = this.ardiaImportAt.get(account.profile) ?? 0;
+      if (Date.now() - lastImport >= 60_000) {
+        this.ardiaImportAt.set(account.profile, Date.now());
         try {
           const { exportArdiaCookies } = await import("../browser/ardia-fallback.ts");
           const fresh = await exportArdiaCookies();
