@@ -161,7 +161,10 @@ async function runAcp(): Promise<void> {
   const config = loadConfig();
   const accounts = loadAccounts();
   const telemetry = new TelemetryDB(config.telemetry.db_path);
-  const httpClient = new GeminiHttpClient({ cookiesDir: config.gemini_http.cookies_dir });
+  const httpClient = new GeminiHttpClient({
+    cookiesDir: config.gemini_http.cookies_dir,
+    cookieRotationMode: config.gemini_http.cookie_rotation_mode,
+  });
   const bootstrap = new BootstrapCache(httpClient);
   const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
   pool.hydrateCooldowns(telemetry.getRecentExhaustedAccounts());
@@ -293,7 +296,10 @@ async function runUsage(args: string[]): Promise<void> {
   const telemetry = new TelemetryDB(config.telemetry.db_path);
   try {
     if (live) {
-      const httpClient = new GeminiHttpClient({ cookiesDir: config.gemini_http.cookies_dir });
+      const httpClient = new GeminiHttpClient({
+        cookiesDir: config.gemini_http.cookies_dir,
+        cookieRotationMode: config.gemini_http.cookie_rotation_mode,
+      });
       const bootstrap = new BootstrapCache(httpClient);
       const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
       try {

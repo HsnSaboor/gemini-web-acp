@@ -432,6 +432,9 @@ export class AcpServer {
         if (rawCwd && !isAbsolute(rawCwd)) {
           throw new RpcError(-32602, `cwd must be an absolute path: ${rawCwd}`);
         }
+        if (this.shuttingDown) {
+          throw new RpcError(-32002, "Server shutting down");
+        }
         const cwd = rawCwd || process.cwd();
         const session = await SessionContext.create({
           cwd,
@@ -444,6 +447,10 @@ export class AcpServer {
           emitUpdate: (sid, u) => this.emitSessionUpdate(sid, u),
           askPermission: (sid, toolName, args, tcId, sig) => this.requestPermission(sid, toolName, args, tcId, sig),
         });
+        if (this.shuttingDown) {
+          await session.dispose();
+          throw new RpcError(-32002, "Server shutting down");
+        }
         // If T3 Code creates a fresh ACP session on a thread that ALREADY had a Gemini
         // session (e.g. `pi -> gemini -> pi -> gemini` or restart), inherit its saved
         // per-(account, mode) conversation slots + history so we reuse the warm cached
@@ -556,7 +563,7 @@ export class AcpServer {
               if (created.interactionMode !== saved.interaction_mode) {
                 created.conversationUrl =
                   created.getSlot(created.assignedAccountId, created.interactionMode)?.conversationUrl ?? null;
-                if (created.hasSentFirstTurn && !created.conversationUrl) {
+                if (created.hasSentFirstTurn) {
                   created.pendingModeHandoff = {
                     fromMode: saved.interaction_mode,
                     toMode: created.interactionMode,
@@ -670,6 +677,9 @@ export class AcpServer {
         if (rawCwd && !isAbsolute(rawCwd)) {
           throw new RpcError(-32602, `cwd must be an absolute path: ${rawCwd}`);
         }
+        if (this.shuttingDown) {
+          throw new RpcError(-32002, "Server shutting down");
+        }
         const source = this.sessions.get(sid) ?? null;
         const saved = source ? null : this.telemetry.getSession(sid);
         if (!source && !saved) {
@@ -696,6 +706,10 @@ export class AcpServer {
           emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
           askPermission: (sId, toolName, args, tcId, sig) => this.requestPermission(sId, toolName, args, tcId, sig),
         });
+        if (this.shuttingDown) {
+          await forked.dispose();
+          throw new RpcError(-32002, "Server shutting down");
+        }
         // ACP session/fork must retain the source session's conversation context in an
         // independent session. Copy history into the fork (NEVER inherit parent
         // conversationSlots); the first fork prompt opens a fresh Gemini chat seeded
@@ -1182,6 +1196,7 @@ export class AcpServer {
     if (isRollbackOrRewindHandoff(rawPrompt)) {
       session.inheritedFromThread = false;
       logStderr("acp", `Detected rollback/rewind handoff on ${session.sessionId}; clearing slots for fresh chat`);
+      await this.executor.releaseTab?.(session);
       session.clearSlots();
       this.telemetry.deleteConversationSlots(session.sessionId);
       this.telemetry.clearSessionMessages(session.sessionId);
@@ -1189,6 +1204,7 @@ export class AcpServer {
       session.hasSentFirstTurn = false;
       session.pendingModeHandoff = null;
       session.pendingHandoffReason = null;
+      session.consumeCompactionSummary();
       session.cumulativeContextTokens = 0;
     } else if (session.inheritedFromThread) {
       session.inheritedFromThread = false;
@@ -1338,8 +1354,11 @@ export class AcpServer {
           content: { type: "text", text: result.text },
         });
       }
-      const fullOutputText =
-        turn.textOutputChunks.length > 0 ? turn.textOutputChunks.join("") : result.text;
+      const fullOutputText = failedWithoutStream
+        ? ""
+        : turn.textOutputChunks.length > 0
+          ? turn.textOutputChunks.join("")
+          : result.text;
       const textOutputTokens = countTokens(fullOutputText);
       const thoughtTokens = countTokens(turn.thoughtChunks.join(""));
       const totalInputTokens = turn.promptTokens + turn.mcpResultTokens;
@@ -1694,10 +1713,10 @@ export class AcpServer {
           priorSessionId,
           target.getContextWindowLimit(),
         );
-        if (!matchingSlot && idMap.size > 0) {
+        if (idMap.size > 0) {
           if (prior.interaction_mode !== target.interactionMode) {
             target.pendingModeHandoff = { fromMode: prior.interaction_mode, toMode: target.interactionMode };
-          } else {
+          } else if (!matchingSlot) {
             target.pendingHandoffReason = "session_resume";
           }
         }

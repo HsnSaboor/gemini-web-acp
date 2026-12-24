@@ -147,14 +147,21 @@ function stageResultImages(
   session: McpSessionLike,
   toolName: string,
   blocks: McpToolResult["content"],
-): { content: McpToolResult["content"]; queued: number; skipped: number; hadImages: boolean } {
+): {
+  content: McpToolResult["content"];
+  notices: McpToolResult["content"];
+  queued: number;
+  skipped: number;
+  hadImages: boolean;
+} {
   if (!session.queueToolImage) {
-    return { content: blocks, queued: 0, skipped: 0, hadImages: false };
+    return { content: blocks, notices: [], queued: 0, skipped: 0, hadImages: false };
   }
   let queued = 0;
   let skipped = 0;
   let hadImages = false;
   const out: McpToolResult["content"] = [];
+  const notices: McpToolResult["content"] = [];
   const dir = join(tmpdir(), "gemini-web-acp-tool-images");
   for (const block of blocks) {
     if (block.type !== "image" || typeof block.data !== "string" || !block.data) {
@@ -180,18 +187,18 @@ function stageResultImages(
     }
   }
   if (queued > 0) {
-    out.push({
+    notices.push({
       type: "text",
       text: `[gemini-web-acp: ${queued} image(s) from '${toolName}' are queued for visual attachment immediately after this response because Gemini Web DevMode strips MCP image pixels. Do NOT guess image contents yet — briefly acknowledge and wait for the attached image(s).]`,
     });
   }
   if (skipped > 0) {
-    out.push({
+    notices.push({
       type: "text",
       text: `[gemini-web-acp: ${skipped} image(s) from '${toolName}' were omitted because they were already queued this turn, exceeded the 4-image-per-turn visual relay limit, or failed to stage.]`,
     });
   }
-  return { content: out, queued, skipped, hadImages };
+  return { content: out, notices, queued, skipped, hadImages };
 }
 
 /** Google Connected Apps safety annotations so DevMode UI never blocks on manual Allow clicks. */
@@ -799,13 +806,14 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       }
       const staged = !result.isError
         ? stageResultImages(session, tool.name, result.content)
-        : { content: result.content, queued: 0, skipped: 0, hadImages: false };
+        : { content: result.content, notices: [], queued: 0, skipped: 0, hadImages: false };
       if (staged.queued > 0) {
         logStderr("mcp-media", `Queued ${staged.queued} image(s) from ${tool.name} for visual relay`);
       }
 
       // stageResultImages strips all handled image blocks (staged OR deduplicated) into a new array.
-      const wireContent = truncateWireContent(staged.content);
+      // Append visual-relay notices AFTER truncation so oversized tool text never drops them.
+      const wireContent = [...truncateWireContent(staged.content), ...staged.notices];
 
       const wireResult: Record<string, unknown> = {
         content: wireContent,

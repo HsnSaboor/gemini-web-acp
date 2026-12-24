@@ -188,12 +188,14 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
       ) => {
         if (scriptAbort.signal.aborted) throw new Error("Aborted");
         const resolvedServer = deps.userMcp.resolveServerName(serverName) ?? serverName;
-        const knownSchema = discoveredMcpSchemas.get(`${resolvedServer}\0${toolName}`);
+        const knownSchema =
+          discoveredMcpSchemas.get(`${resolvedServer}\0${toolName}`) ??
+          deps.userMcp.getCachedToolSchema(resolvedServer, toolName);
         const knownProps =
           knownSchema?.properties && typeof knownSchema.properties === "object"
             ? (knownSchema.properties as Record<string, unknown>)
             : undefined;
-        // Preserve session_id if declared in a discovered schema, or whenever it is distinct from ctx.sessionId.
+        // Preserve session_id if declared in a discovered or cached schema, or whenever it is distinct from ctx.sessionId.
         const cleanArgs =
           knownProps && "session_id" in knownProps
             ? toolArgs
@@ -445,8 +447,9 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         if (mcpMatch?.[1] && mcpMatch[2]) {
           const resolved = deps.userMcp.resolveServerName(mcpMatch[1]);
           if (resolved) {
-            const list = await deps.userMcp.listTools(resolved, { timeoutMs: 15_000, signal: scriptAbort.signal });
-            const hit = list.find((t) => t.name === mcpMatch[2]);
+            const r = await listNamespaceToolsSafe(resolved);
+            if (!r.ok && r.error) throw new Error(r.error);
+            const hit = r.tools.find((t) => t.name === mcpMatch[2]);
             if (hit) return { namespace: resolved, ...hit };
           }
         }
@@ -456,8 +459,9 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
           const tn = toolRef.slice(dot + 1);
           const resolved = deps.userMcp.resolveServerName(ns);
           if (resolved) {
-            const list = await deps.userMcp.listTools(resolved, { timeoutMs: 15_000, signal: scriptAbort.signal });
-            const hit = list.find((t) => t.name === tn);
+            const r = await listNamespaceToolsSafe(resolved);
+            if (!r.ok && r.error) throw new Error(r.error);
+            const hit = r.tools.find((t) => t.name === tn);
             if (hit) return { namespace: resolved, ...hit };
           }
         }

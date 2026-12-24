@@ -8,6 +8,7 @@ export type ThinkingLevel = "low" | "medium" | "high";
 export type AccountTier = "pro" | "free";
 export type AccountBillingKind = "paid_pro" | "non_paid_pro" | "free" | "ultra";
 export type DriverMode = "http_utls" | "ardia_fallback";
+export type CookieRotationMode = "passive" | "active";
 
 export type LogicalModelId =
   | "gemini-neon-high-pool"
@@ -117,6 +118,7 @@ export interface GeminiHttpConfig {
   default_mode: InteractionMode;
   default_thinking: ThinkingLevel;
   cookie_keepalive_sec: number;
+  cookie_rotation_mode: CookieRotationMode;
   task_mode_system_guardrail: boolean;
   auto_allow_devmode_tools: boolean;
   fallback_engine: "ardia";
@@ -217,6 +219,7 @@ export function defaultConfig(secret = randomBytes(24).toString("hex")): AppConf
       default_mode: "chat",
       default_thinking: "high",
       cookie_keepalive_sec: 600,
+      cookie_rotation_mode: "passive",
       task_mode_system_guardrail: true,
       auto_allow_devmode_tools: true,
       fallback_engine: "ardia",
@@ -287,6 +290,8 @@ export function loadConfig(configPath?: string): AppConfig {
   gemini_http.cookie_keepalive_sec = Number.isFinite(gemini_http.cookie_keepalive_sec)
     ? Math.max(60, Math.floor(gemini_http.cookie_keepalive_sec))
     : base.gemini_http.cookie_keepalive_sec;
+  gemini_http.cookie_rotation_mode =
+    gemini_http.cookie_rotation_mode === "active" ? "active" : "passive";
   gemini_http.cookies_dir = expandHome(gemini_http.cookies_dir);
   gemini_http.calibration_path = expandHome(gemini_http.calibration_path);
   telemetry.db_path = expandHome(telemetry.db_path);

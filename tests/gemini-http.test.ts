@@ -906,8 +906,11 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
 
       const hfcrValues = [240, 15, 5000];
       let rotateCall = 0;
+      let fakeNow = Date.now();
       const client = new GeminiHttpClient({
         cookiesDir: dir,
+        cookieRotationMode: "active",
+        nowImpl: () => fakeNow,
         fetchImpl: async (url: string) => {
           if (url.includes("RotateCookiesPage")) {
             return new Response(`<script>init('-1', 658, 0, 0, 600)</script>`, { status: 200 });
@@ -943,16 +946,19 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(scheduled.map((s) => s.ms)).toEqual([600_000]);
 
       // Tick 1 -> hfcr = 240s
+      fakeNow += 600_000;
       scheduled.shift()!.fn();
       await new Promise((r) => origSetTimeout(r, 10));
       expect(scheduled.map((s) => s.ms)).toEqual([240_000]);
 
       // Tick 2 -> hfcr = 15s (clamped up to 60s)
+      fakeNow += 600_000;
       scheduled.shift()!.fn();
       await new Promise((r) => origSetTimeout(r, 10));
       expect(scheduled.map((s) => s.ms)).toEqual([60_000]);
 
       // Tick 3 -> hfcr = 5000s (clamped down to 1800s)
+      fakeNow += 600_000;
       scheduled.shift()!.fn();
       await new Promise((r) => origSetTimeout(r, 10));
       expect(scheduled.map((s) => s.ms)).toEqual([1_800_000]);
@@ -1758,7 +1764,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         { id: "mualim-pro", label: "Mualim", tier: "pro" as const, profile: "pro", user_index: 1, priority: 1, models: ["gemini-neon"] },
         { id: "alsaboor1-pro", label: "Saboor", tier: "pro" as const, profile: "pro", user_index: 2, priority: 2, models: ["gemini-neon"] },
       ];
-      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl });
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl, cookieRotationMode: "active" });
       client.setProfileCookies("pro", [
         { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
         { name: "SAPISID", value: "s", domain: ".google.com" },
@@ -2207,6 +2213,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
 
     const client = new GeminiHttpClient({
       cookiesDir: dir,
+      cookieRotationMode: "active",
       fetchImpl: async (url: string, init?: RequestInit) => {
         if (url.includes("RotateCookies")) {
           rotateCalls += 1;
@@ -3302,6 +3309,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       let rotateCalls = 0;
       const upClient = new GeminiHttpClient({
         cookiesDir: dir,
+        cookieRotationMode: "active",
         fetchImpl: async (url) => {
           if (url.includes("RotateCookies")) {
             rotateCalls += 1;
@@ -3359,6 +3367,356 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(rotateCalls).toBeGreaterThanOrEqual(1);
       expect(isUploadAuthError(new Error("attachment upload start auth/HTML response (HTTP 200): <title>Sign in"))).toBe(true);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 3 Track 1: Ardia Set-Cookie guard, visual relay non-rotation, and relay BotGuard abort submittedToGemini", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-w3-t1-"));
+    try {
+      const cfg = defaultConfig();
+      cfg.telemetry.capture_usage_on_session_start = false;
+      cfg.telemetry.capture_usage_on_session_end = false;
+      const accounts = defaultAccounts().accounts;
+      const appHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"AJ_w3","cfb2h":"boq_test","FdrFJe":"-444","TuX5cc":"en","h1eoVe":"https://push.clients6.google.com/upload/"};</script></html>`;
+
+      const makeChannelFrame = (cid: string, text: string) => {
+        const payload = new Array(43).fill(null);
+        payload[1] = [cid, "r_1"];
+        const candidate = new Array(38).fill(null);
+        candidate[0] = "rc_1";
+        candidate[1] = [text];
+        candidate[8] = [2];
+        payload[4] = [candidate];
+        payload[39] = "e6fa609c3fa255c0";
+        payload[42] = "Neon";
+        const msg = [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+        const f1 = JSON.stringify([[1, msg]]);
+        const f2 = JSON.stringify([[2, ["close"]]]);
+        return `${f1.length}\n${f1}${f2.length}\n${f2}`;
+      };
+
+      // 1. Failed Ardia verification response with Set-Cookie header does NOT overwrite <profile>.json on disk.
+      let appAttempt = 0;
+      const ardiaClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url) => {
+          if (url.includes("RotateCookies")) {
+            return new Response(")]}'\n[]", { status: 200 });
+          }
+          if (url.includes("/app")) {
+            appAttempt += 1;
+            const headers: Record<string, string> = { "content-type": "text/html" };
+            // 3rd /app call is the unverified Ardia probe; Google sends a Set-Cookie on the Sign-In redirect.
+            if (appAttempt >= 3) {
+              headers["set-cookie"] = "NID=signin_redirect_cookie; Domain=.google.com; Path=/";
+            }
+            return new Response("<html><title>Sign in - Google Accounts</title></html>", {
+              status: 200,
+              headers,
+            });
+          }
+          return new Response(")]}'\n[]", { status: 200 });
+        },
+      });
+      ardiaClient.saveProfileCookies("default", [
+        { name: "__Secure-1PSID", value: "orig_disk_cookie", domain: ".google.com" },
+      ]);
+      const originalDiskRaw = readFileSync(ardiaClient.cookieFilePath("default"), "utf8");
+      const ardiaBootstrap = new BootstrapCache(ardiaClient, 15 * 60 * 1000, {
+        ardiaProfile: "default",
+        exportArdiaCookies: async () => [
+          { name: "__Secure-1PSID", value: "unverified_ardia_cookie", domain: ".google.com" },
+        ],
+      });
+      await expect(
+        ardiaBootstrap.get({ id: "acc-ardia", profile: "default", user_index: 0 }),
+      ).rejects.toThrow(/session expired/i);
+      expect(appAttempt).toBe(3);
+      // Disk file must be byte-for-byte untouched (neither unverified Ardia cookie nor redirect Set-Cookie persisted).
+      expect(readFileSync(ardiaClient.cookieFilePath("default"), "utf8")).toBe(originalDiskRaw);
+      // In-memory jar must also be restored to original cookies.
+      const memCookies = ardiaClient.loadProfileCookies("default");
+      expect(memCookies.map((c) => `${c.name}=${c.value}`)).toEqual(["__Secure-1PSID=orig_disk_cookie"]);
+
+      // 2. Visual relay upload 401 on a multi-account pool marks the account auth-failed
+      //    and does NOT rotate/replay Round 1 on the second account.
+      const imgRelay = join(dir, "w3-relay-401.png");
+      writeFileSync(imgRelay, Buffer.from("PNG_W3_401"));
+      let sessionInitCalls = 0;
+      let round1Streamed = false;
+      const relayNotices: string[] = [];
+      const relayClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url, init) => {
+          if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+          if (url.includes("push.clients6.google.com/upload")) {
+            return new Response("Unauthorized", { status: 401 });
+          }
+          if (url.includes("processSession") && url.includes("CVER=22")) {
+            sessionInitCalls += 1;
+            return new Response(`[["c","sid_w3_relay"]]`, {
+              status: 200,
+              headers: { "x-http-session-id": "gsid_w3_relay" },
+            });
+          }
+          if (url.includes("processSession") && init?.method === "POST") {
+            return new Response("", { status: 200 });
+          }
+          if (url.includes("processSession")) {
+            if (!round1Streamed) {
+              round1Streamed = true;
+              return new Response(makeChannelFrame("c_w3_relay_401", "Round 1 streamed"), { status: 200 });
+            }
+            return new Response("", { status: 200 });
+          }
+          return new Response(")]}'\n[]", { status: 200 });
+        },
+      });
+      for (const acc of accounts) {
+        relayClient.setProfileCookies(acc.profile, [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      }
+      const relayBootstrap = new BootstrapCache(relayClient);
+      const relayPool = new GeminiHttpPool(accounts, relayClient, relayBootstrap, cfg.gemini_http);
+      const relayDriver = new GeminiHttpDriver(relayClient, relayBootstrap, relayPool, cfg, undefined, {
+        botGuardSolver: MOCK_BOTGUARD_SOLVER,
+      });
+      const relaySession = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      relaySession.queueToolImage(imgRelay, "screenshot", "hash-w3-401");
+      const relayRes = await relayDriver.runTurn({
+        session: relaySession,
+        promptText: "inspect multi-account pool",
+        onChunk: () => {},
+        onNotice: (n) => relayNotices.push(typeof n === "string" ? n : n.title),
+        signal: new AbortController().signal,
+      });
+      expect(relayRes.status).toBe("error");
+      expect(relayRes.errorMessage).toMatch(/Tool image relay upload auth failed/i);
+      expect(relayRes.submittedToGemini).toBe(true);
+      expect(relayPool.isCooledDown(relayRes.accountId)).toBe(true);
+      expect(sessionInitCalls).toBe(1);
+      expect(relayNotices.some((title) => /rotating to/i.test(title))).toBe(false);
+      expect(existsSync(imgRelay)).toBe(false);
+
+      // 3. Abort during botGuardSolver.getToken() on a relay round returns status: "cancelled" with submittedToGemini: true.
+      const imgAbort = join(dir, "w3-relay-bg-abort.png");
+      writeFileSync(imgAbort, Buffer.from("PNG_W3_BG_ABORT"));
+      const abortCtrl = new AbortController();
+      let bgCalls = 0;
+      let abortRound1Done = false;
+      const abortClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url, init) => {
+          if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+          if (url.includes("push.clients6.google.com/upload/session-bg-abort")) {
+            return new Response("/contrib_service/ttl_1d/uploaded_bg_abort", { status: 200 });
+          }
+          if (url.includes("push.clients6.google.com/upload")) {
+            return new Response("", {
+              status: 200,
+              headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/session-bg-abort" },
+            });
+          }
+          if (url.includes("ProcessFile")) {
+            return new Response(
+              `)]}'\n\n${JSON.stringify([["wrb.fr", "ProcessFile", JSON.stringify([null, null, null, ["att_bg_abort"]]), null, null, null, "generic"]])}`,
+              { status: 200 },
+            );
+          }
+          if (url.includes("processSession") && url.includes("CVER=22")) {
+            return new Response(`[["c","sid_bg_abort"]]`, {
+              status: 200,
+              headers: { "x-http-session-id": "gsid_bg_abort" },
+            });
+          }
+          if (url.includes("processSession") && init?.method === "POST") {
+            return new Response("", { status: 200 });
+          }
+          if (url.includes("processSession")) {
+            if (!abortRound1Done) {
+              abortRound1Done = true;
+              return new Response(makeChannelFrame("c_w3_bg_abort", "Round 1 done"), { status: 200 });
+            }
+            return new Response("", { status: 200 });
+          }
+          return new Response(")]}'\n[]", { status: 200 });
+        },
+      });
+      abortClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      const abortBootstrap = new BootstrapCache(abortClient);
+      const abortPool = new GeminiHttpPool([accounts[0]!], abortClient, abortBootstrap, cfg.gemini_http);
+      const abortDriver = new GeminiHttpDriver(abortClient, abortBootstrap, abortPool, cfg, undefined, {
+        botGuardSolver: {
+          getToken: async (_timeoutMs?: number, signal?: AbortSignal) => {
+            bgCalls += 1;
+            if (bgCalls === 1) {
+              return { response: "bg-round-1", salt: "salt-round-1" };
+            }
+            abortCtrl.abort();
+            throw signal?.reason ?? new Error("aborted during relay botguard");
+          },
+        },
+      });
+      const abortSession = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfg });
+      abortSession.queueToolImage(imgAbort, "screenshot", "hash-w3-bg-abort");
+      const abortRes = await abortDriver.runTurn({
+        session: abortSession,
+        promptText: "inspect with botguard abort on relay",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: abortCtrl.signal,
+      });
+      expect(bgCalls).toBe(2);
+      expect(abortRes.status).toBe("cancelled");
+      expect(abortRes.submittedToGemini).toBe(true);
+      expect(existsSync(imgAbort)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("cookie rotation safety: passive default avoids RotateCookies, active mode enforces lock/recency/fingerprint dedup, and core auth cookies are never evicted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-rotate-safety-"));
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    try {
+      // 1. Default config uses passive cookie_rotation_mode so browser-shared sessions (Ardia) are never rotated behind the browser's back.
+      const cfg = defaultConfig("sec");
+      expect(cfg.gemini_http.cookie_rotation_mode).toBe("passive");
+
+      let networkRotateHits = 0;
+      const passiveClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url: string) => {
+          if (url.includes("RotateCookies")) networkRotateHits += 1;
+          return new Response("[]", { status: 200 });
+        },
+      });
+      passiveClient.saveProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "psid-shared-1", domain: ".google.com" },
+        { name: "__Secure-1PSIDTS", value: "ts-v1", domain: ".google.com" },
+        { name: "SAPISID", value: "sapi-1", domain: ".google.com" },
+      ]);
+
+      // startKeepalive in passive mode schedules zero timers and sends zero RotateCookies requests.
+      const scheduledPassive: number[] = [];
+      (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void, ms?: number) => {
+        scheduledPassive.push(ms ?? 0);
+        return { unref: () => {} } as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout;
+      (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = (() => {}) as typeof clearTimeout;
+      passiveClient.startKeepalive(["pro"], 600);
+      expect(scheduledPassive.length).toBe(0);
+
+      // Restore timers before async checks.
+      (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout;
+      (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = origClearTimeout;
+
+      const passiveRes1 = await passiveClient.rotateCookies("pro");
+      expect(passiveRes1.ok).toBe(true);
+      expect(passiveRes1.skipped).toBe("passive_mode");
+      expect(networkRotateHits).toBe(0);
+
+      // When disk is refreshed externally (e.g. Ardia import-cookies), passive rotateCookies reloads fresh cookies from disk.
+      await new Promise((r) => origSetTimeout(r, 15));
+      const externalWriter = new GeminiHttpClient({ cookiesDir: dir });
+      externalWriter.saveProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "psid-shared-1", domain: ".google.com" },
+        { name: "__Secure-1PSIDTS", value: "ts-v2-from-ardia", domain: ".google.com" },
+        { name: "SAPISID", value: "sapi-1", domain: ".google.com" },
+      ]);
+      const passiveRes2 = await passiveClient.rotateCookies("pro");
+      expect(passiveRes2.skipped).toBe("passive_mode_reloaded");
+      expect(
+        passiveClient.loadProfileCookies("pro").find((c) => c.name === "__Secure-1PSIDTS")?.value,
+      ).toBe("ts-v2-from-ardia");
+      expect(networkRotateHits).toBe(0);
+
+      // 2. Core auth cookies are never evicted by empty/expired Set-Cookie headers.
+      passiveClient.mergeSetCookies(
+        "pro",
+        [
+          "__Secure-1PSID=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=.google.com; Path=/",
+          "SAPISID=; Max-Age=0; Domain=.google.com; Path=/",
+          "NID=; Max-Age=0; Domain=.google.com; Path=/",
+        ],
+        "gemini.google.com",
+      );
+      expect(passiveClient.loadProfileCookies("pro").find((c) => c.name === "__Secure-1PSID")?.value).toBe("psid-shared-1");
+      expect(passiveClient.loadProfileCookies("pro").find((c) => c.name === "SAPISID")?.value).toBe("sapi-1");
+
+      // 3. Active mode enforces cross-process recency guard + lockfile guard + session-fingerprint dedup.
+      let activeRotateHits = 0;
+      let sharedClock = 1_700_000_000_000;
+      const activeFetch = async (url: string) => {
+        if (url.includes("RotateCookiesPage")) {
+          return new Response(`<script>init('-1', 658, 0, 0, 600)</script>`, { status: 200 });
+        }
+        if (url.includes("RotateCookies")) {
+          activeRotateHits += 1;
+          return new Response(`)]}'\n[["identity.hfcr", 600]]`, {
+            status: 200,
+            headers: { "set-cookie": `__Secure-1PSIDTS=ts-rot-${activeRotateHits}; Domain=.google.com; Path=/; Secure` },
+          });
+        }
+        return new Response("", { status: 200 });
+      };
+      const peerA = new GeminiHttpClient({
+        cookiesDir: dir,
+        cookieRotationMode: "active",
+        nowImpl: () => sharedClock,
+        fetchImpl: activeFetch,
+      });
+      const peerB = new GeminiHttpClient({
+        cookiesDir: dir,
+        cookieRotationMode: "active",
+        nowImpl: () => sharedClock,
+        fetchImpl: activeFetch,
+      });
+
+      const rotA = await peerA.rotateCookies("pro", { minIntervalSec: 600 });
+      expect(rotA.ok).toBe(true);
+      expect(rotA.skipped).toBeUndefined();
+      expect(activeRotateHits).toBe(1);
+
+      // Peer B sees lastRotatedAt on disk within cooldown and skips network RotateCookies while loading peer A's fresh token.
+      sharedClock += 120_000;
+      const rotB = await peerB.rotateCookies("pro", { minIntervalSec: 600 });
+      expect(rotB.ok).toBe(true);
+      expect(rotB.skipped).toBe("recently_rotated");
+      expect(activeRotateHits).toBe(1);
+      expect(peerB.loadProfileCookies("pro").find((c) => c.name === "__Secure-1PSIDTS")?.value).toBe("ts-rot-1");
+
+      // Active lockfile held by another process skips network RotateCookies cleanly.
+      sharedClock += 600_000;
+      const lockFile = join(dir, ".pro.rotate.lock");
+      writeFileSync(lockFile, "999999:0\n");
+      const rotLocked = await peerB.rotateCookies("pro", { minIntervalSec: 600 });
+      expect(rotLocked.skipped).toBe("locked_by_peer");
+      expect(activeRotateHits).toBe(1);
+      rmSync(lockFile, { force: true });
+
+      // Session-fingerprint dedup: two profiles sharing the same __Secure-1PSID only rotate once per keepalive tick.
+      peerA.saveProfileCookies("free", [
+        { name: "__Secure-1PSID", value: "psid-shared-1", domain: ".google.com" },
+        { name: "SAPISID", value: "sapi-1", domain: ".google.com" },
+      ]);
+      const scheduledActive: Array<{ fn: () => void; ms: number }> = [];
+      (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void, ms?: number) => {
+        scheduledActive.push({ fn, ms: ms ?? 0 });
+        return { unref: () => {} } as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout;
+      (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = (() => {}) as typeof clearTimeout;
+
+      peerA.startKeepalive(["pro", "free"], 600);
+      expect(scheduledActive.length).toBe(1);
+      scheduledActive.shift()!.fn();
+      await new Promise((r) => origSetTimeout(r, 20));
+      expect(activeRotateHits).toBe(2); // Only ONE of ["pro", "free"] rotated because they share __Secure-1PSID!
+      peerA.dispose();
+    } finally {
+      (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout;
+      (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = origClearTimeout;
       rmSync(dir, { recursive: true, force: true });
     }
   });

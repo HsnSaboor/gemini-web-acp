@@ -1008,4 +1008,155 @@ describe("Track 2 S-tier audit regressions", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Wave 3 Track 2: failedWithoutStream zeroes output tokens and session/new + session/fork honor shuttingDown guards", async () => {
+    const dir = makeTempDir("gwa-w3-t2-");
+    const db = new TelemetryDB(":memory:");
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+
+    try {
+      // Finding 2: failedWithoutStream must NOT count local error strings as output tokens.
+      const out1: Array<Record<string, unknown>> = [];
+      const acp1 = new AcpServer({
+        config: cfg,
+        telemetry: db,
+        executor: {
+          async runTurn() {
+            return {
+              text: "Error: upstream Gemini endpoint returned HTTP 503 service unavailable after 3 retries",
+              errorMessage: "upstream Gemini endpoint returned HTTP 503",
+              accountId: "mualim-pro",
+              accountTier: "pro",
+              status: "error",
+            };
+          },
+        },
+        writeLine: (line) => out1.push(JSON.parse(line) as Record<string, unknown>),
+      });
+
+      await acp1.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "session/new",
+        params: { cwd: dir, model: "gemini-neon-high-pool" },
+      });
+      const failSid = (out1.find((m) => m.id === 1)?.result as { sessionId: string }).sessionId;
+
+      await acp1.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/prompt",
+        params: { sessionId: failSid, prompt: [{ type: "text", text: "trigger failure" }] },
+      });
+      const failReply = out1.find((m) => m.id === 2) as { error?: { code?: number } } | undefined;
+      expect(failReply?.error?.code).toBe(-32603);
+
+      const turnRow = db.db
+        .query(
+          "SELECT text_output_tokens, total_output_tokens, status, estimated_api_cost_usd FROM turns WHERE session_id = ?",
+        )
+        .get(failSid) as
+        | { text_output_tokens: number; total_output_tokens: number; status: string; estimated_api_cost_usd: number }
+        | null;
+      expect(turnRow).not.toBeNull();
+      expect(turnRow?.status).toBe("error");
+      expect(turnRow?.text_output_tokens).toBe(0);
+      expect(turnRow?.total_output_tokens).toBe(0);
+      expect(turnRow?.estimated_api_cost_usd).toBe(0);
+
+      // Finding 4a: Pre-await shuttingDown guard rejects session/new and session/fork with -32002.
+      await acp1.shutdown();
+      await acp1.handleMessage({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "session/new",
+        params: { cwd: dir },
+      });
+      await acp1.handleMessage({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "session/fork",
+        params: { sessionId: failSid, cwd: dir },
+      });
+      const newAfterShutdown = out1.find((m) => m.id === 3) as { error?: { code?: number; message?: string } } | undefined;
+      const forkAfterShutdown = out1.find((m) => m.id === 4) as { error?: { code?: number; message?: string } } | undefined;
+      expect(newAfterShutdown?.error?.code).toBe(-32002);
+      expect(newAfterShutdown?.error?.message).toContain("Server shutting down");
+      expect(forkAfterShutdown?.error?.code).toBe(-32002);
+      expect(forkAfterShutdown?.error?.message).toContain("Server shutting down");
+      expect(acp1.sessions.size).toBe(0);
+
+      // Finding 4b: Post-await shuttingDown guard disposes sessions created while shutdown started in flight.
+      const out2: Array<Record<string, unknown>> = [];
+      const acp2 = new AcpServer({
+        config: cfg,
+        telemetry: db,
+        executor: {
+          async runTurn() {
+            return { text: "ok", accountId: "mualim-pro", accountTier: "pro", status: "ok" };
+          },
+        },
+        writeLine: (line) => out2.push(JSON.parse(line) as Record<string, unknown>),
+      });
+
+      const origCreate = SessionContext.create;
+      let releaseCreate!: () => void;
+      const createGate = new Promise<void>((r) => {
+        releaseCreate = r;
+      });
+      let enteredCount = 0;
+      let bothEntered!: () => void;
+      const bothEnteredPromise = new Promise<void>((r) => {
+        bothEntered = r;
+      });
+      let disposedCount = 0;
+      (SessionContext as { create: typeof SessionContext.create }).create = async (opts) => {
+        enteredCount += 1;
+        if (enteredCount === 2) bothEntered();
+        await createGate;
+        const created = await origCreate(opts);
+        const origDispose = created.dispose.bind(created);
+        created.dispose = () => {
+          disposedCount += 1;
+          origDispose();
+        };
+        return created;
+      };
+
+      try {
+        const newPromise = acp2.handleMessage({
+          jsonrpc: "2.0",
+          id: 201,
+          method: "session/new",
+          params: { cwd: dir },
+        });
+        const forkPromise = acp2.handleMessage({
+          jsonrpc: "2.0",
+          id: 202,
+          method: "session/fork",
+          params: { sessionId: failSid, cwd: dir },
+        });
+        await bothEnteredPromise;
+        const shutdownPromise = acp2.shutdown();
+        releaseCreate();
+        await Promise.all([newPromise, forkPromise, shutdownPromise]);
+      } finally {
+        (SessionContext as { create: typeof SessionContext.create }).create = origCreate;
+      }
+
+      const inFlightNew = out2.find((m) => m.id === 201) as { error?: { code?: number; message?: string } } | undefined;
+      const inFlightFork = out2.find((m) => m.id === 202) as { error?: { code?: number; message?: string } } | undefined;
+      expect(inFlightNew?.error?.code).toBe(-32002);
+      expect(inFlightNew?.error?.message).toContain("Server shutting down");
+      expect(inFlightFork?.error?.code).toBe(-32002);
+      expect(inFlightFork?.error?.message).toContain("Server shutting down");
+      expect(disposedCount).toBe(2);
+      expect(acp2.sessions.size).toBe(0);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -696,4 +696,19 @@ describe("Track 3 MCP hardening regressions", () => {
     expect(() => assertSafeBashCommand("sudo -u root ls -la /")).not.toThrow();
     expect(() => assertSafeBashCommand("env -u HOME rm -rf ./dist")).not.toThrow();
   });
+
+  test("Wave 3 Track 3: hasCatastrophicRm blocks leading inline env assignments without env wrapper", () => {
+    const blocked = [
+      "LC_ALL=C rm -rf /",
+      "FOO=1 rm -rf ~",
+      "FOO=1 BAR=baz rm -rf /*",
+      "LC_ALL=C sudo -u root rm -rf /",
+      "FOO=bar command \\rm -rf $HOME/",
+    ];
+    for (const cmd of blocked) {
+      expect(() => assertSafeBashCommand(cmd)).toThrow(/Blocked catastrophic bash command/);
+    }
+    expect(() => assertSafeBashCommand("LC_ALL=C rm -rf ./dist")).not.toThrow();
+    expect(() => assertSafeBashCommand("FOO=1 ls -la /")).not.toThrow();
+  });
 });

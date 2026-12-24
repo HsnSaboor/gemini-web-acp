@@ -617,6 +617,12 @@ export class GeminiHttpDriver implements PromptExecutor {
         return finalizeTurnResult(result);
       }
 
+      // Visual relay upload auth failures happen after Round 1 already streamed and unlinked
+      // tool images; never rotate and replay the full prompt on a second account.
+      if (/Tool image relay upload auth failed/i.test(lastError)) {
+        return finalizeTurnResult(result);
+      }
+
       // Preserve sticky session pinning and prompt cache hits: when this session is already
       // pinned to a healthy account, only rotate away on true account-level failures (rate limit,
       // auth/trust rejection, 1061 rejection, or model downgrade). Transient stream/backend errors stay pinned.
@@ -890,6 +896,7 @@ export class GeminiHttpDriver implements PromptExecutor {
               accountTier: account.tier,
               status: "cancelled",
               driver: "http_utls",
+              ...(roundOpts.isRelay ? { submittedToGemini: true } : {}),
               conversationUrl: latestCursor?.cid
                 ? conversationUrlFromCid(account.user_index, latestCursor.cid)
                 : session.conversationUrl,

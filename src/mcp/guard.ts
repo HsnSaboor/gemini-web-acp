@@ -94,6 +94,10 @@ function hasCatastrophicRm(command: string): boolean {
     let idx = 0;
     while (idx < tokens.length) {
       const tok = tokens[idx]!;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        idx += 1;
+        continue;
+      }
       if (tok === "sudo" || tok === "command" || tok === "env" || tok === "nohup" || tok === "time") {
         const wrapper = tok;
         idx += 1;

@@ -399,7 +399,8 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
       "https://gemini.google.com/u/1/devmode/chat-only-url?pageId=none",
     );
 
-    // Also verify when a target-mode slot DOES exist, session/load resolves it without pendingModeHandoff.
+    // Also verify when a target-mode slot DOES exist, session/load resolves it AND still sets pendingModeHandoff
+    // so any turns executed in the prior mode after the target slot's watermark are handed off.
     const bothSid = "sess-w2-both-slots";
     db.upsertSession({
       session_id: bothSid,
@@ -436,7 +437,7 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     const bothLoaded = server.getSession(bothSid)!;
     expect(bothLoaded.interactionMode).toBe("task");
     expect(bothLoaded.conversationUrl).toBe("https://gemini.google.com/u/1/devmode/task-slot-url?pageId=none");
-    expect(bothLoaded.pendingModeHandoff).toBeNull();
+    expect(bothLoaded.pendingModeHandoff).toEqual({ fromMode: "chat", toMode: "task" });
 
     // Finding 3: Rollback/rewind handoff clears pendingModeHandoff, pendingHandoffReason, cumulativeContextTokens, and session_messages.
     resumed.pendingHandoffReason = "account_failover";
@@ -466,6 +467,177 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     expect(postMsgs.some((m) => m.content.includes("Start fresh from here"))).toBe(true);
 
     db.close();
+  });
+
+  test("Wave 3 Track 2: rollback releases driver tab + clears pendingCompactionSummary, and cross-mode resume/inheritThreadState sets pendingModeHandoff even with existing target slot", async () => {
+    const db = new TelemetryDB(":memory:");
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    const dir = mkdtempSync(join(tmpdir(), "gwa-w3-t2-handoff-"));
+
+    try {
+      const events: string[] = [];
+      let seenPromptText = "";
+      let seenCompactionSummary: string | null = "unset";
+      const out: Array<Record<string, unknown>> = [];
+
+      const server = new AcpServer({
+        config: cfg,
+        telemetry: db,
+        executor: {
+          async releaseTab(session) {
+            events.push(`releaseTab:${session.sessionId}`);
+          },
+          async runTurn({ session, promptText, onChunk }) {
+            events.push(`runTurn:${session.sessionId}`);
+            seenPromptText = promptText;
+            seenCompactionSummary = session.pendingCompactionSummary;
+            onChunk("Post-rollback fresh reply");
+            return {
+              text: "Post-rollback fresh reply",
+              accountId: "mualim-pro",
+              accountTier: "pro",
+              status: "ok",
+              conversationUrl: "https://gemini.google.com/u/1/devmode/w3-fresh?pageId=none",
+            };
+          },
+        },
+        writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+      });
+
+      // 1. Rollback on active session must call releaseTab and consume pendingCompactionSummary.
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "session/new",
+        params: { cwd: dir, model: "gemini-neon-high-pool" },
+      });
+      const activeSid = (out.find((m) => m.id === 1)?.result as { sessionId: string }).sessionId;
+      const activeSession = server.getSession(activeSid)!;
+      activeSession.resetForCompaction("STALE_FUTURE_COMPACTION_SUMMARY");
+      expect(activeSession.pendingCompactionSummary).toBe("STALE_FUTURE_COMPACTION_SUMMARY");
+
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/prompt",
+        params: {
+          sessionId: activeSid,
+          prompt: [
+            {
+              type: "text",
+              text: "Context handoff (checkpoint_rollback):\nRewound to checkpoint 1.\n\nUser message:\nContinue cleanly",
+            },
+          ],
+        },
+      });
+      expect(events).toEqual([`releaseTab:${activeSid}`, `runTurn:${activeSid}`]);
+      expect(seenCompactionSummary).toBeNull();
+      expect(activeSession.pendingCompactionSummary).toBeNull();
+      expect(seenPromptText).not.toContain("STALE_FUTURE_COMPACTION_SUMMARY");
+      expect(seenPromptText).not.toContain("[Compacted conversation context");
+
+      // 2. Cross-mode session/resume with an existing target-mode slot must still set pendingModeHandoff.
+      const resumeSid = "sess-w3-resume-both-slots";
+      db.upsertSession({
+        session_id: resumeSid,
+        thread_id: null,
+        account_id: "mualim-pro",
+        conversation_url: "https://gemini.google.com/u/1/devmode/chat-slot?pageId=none",
+        model_id: "gemini-neon-high-pool",
+        interaction_mode: "chat",
+        thinking_level: "high",
+        cwd: dir,
+        title: "Resume Both Slots",
+        has_sent_first_turn: true,
+      });
+      db.upsertConversationSlot({
+        session_id: resumeSid,
+        account_id: "mualim-pro",
+        interaction_mode: "chat",
+        conversation_url: "https://gemini.google.com/u/1/devmode/chat-slot?pageId=none",
+        last_synced_message_id: 2,
+      });
+      db.upsertConversationSlot({
+        session_id: resumeSid,
+        account_id: "mualim-pro",
+        interaction_mode: "task",
+        conversation_url: "https://gemini.google.com/u/1/devmode/task-slot?pageId=none",
+        last_synced_message_id: 1,
+      });
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "session/resume",
+        params: { sessionId: resumeSid, cwd: dir, model: "gemini-task-pro-pool" },
+      });
+      const resumedBoth = server.getSession(resumeSid)!;
+      expect(resumedBoth.interactionMode).toBe("task");
+      expect(resumedBoth.conversationUrl).toBe("https://gemini.google.com/u/1/devmode/task-slot?pageId=none");
+      expect(resumedBoth.pendingModeHandoff).toEqual({ fromMode: "chat", toMode: "task" });
+
+      // 3. Cross-mode inheritThreadState with an existing target-mode slot must still set pendingModeHandoff.
+      const priorSid = "sess-w3-inherit-prior";
+      const threadId = "thread-w3-mode-return";
+      db.upsertSession({
+        session_id: priorSid,
+        thread_id: threadId,
+        account_id: "mualim-pro",
+        conversation_url: "https://gemini.google.com/u/1/devmode/thread-chat-slot?pageId=none",
+        model_id: "gemini-neon-high-pool",
+        interaction_mode: "chat",
+        thinking_level: "high",
+        cwd: dir,
+        title: "Prior Thread Session",
+        has_sent_first_turn: true,
+      });
+      const m1 = db.recordSessionMessage({
+        session_id: priorSid,
+        role: "user",
+        content: "Turn 1 in task mode",
+        model_id: "gemini-task-pro-pool",
+        account_id: "mualim-pro",
+        interaction_mode: "task",
+      });
+      const m2 = db.recordSessionMessage({
+        session_id: priorSid,
+        role: "assistant",
+        content: "Turn 2 in chat mode",
+        model_id: "gemini-neon-high-pool",
+        account_id: "mualim-pro",
+        interaction_mode: "chat",
+      });
+      db.upsertConversationSlot({
+        session_id: priorSid,
+        account_id: "mualim-pro",
+        interaction_mode: "task",
+        conversation_url: "https://gemini.google.com/u/1/devmode/thread-task-slot?pageId=none",
+        last_synced_message_id: m1,
+      });
+      db.upsertConversationSlot({
+        session_id: priorSid,
+        account_id: "mualim-pro",
+        interaction_mode: "chat",
+        conversation_url: "https://gemini.google.com/u/1/devmode/thread-chat-slot?pageId=none",
+        last_synced_message_id: m2,
+      });
+
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "session/new",
+        params: { cwd: dir, model: "gemini-task-pro-pool", threadId },
+      });
+      const inheritedSid = (out.find((m) => m.id === 4)?.result as { sessionId: string }).sessionId;
+      const inherited = server.getSession(inheritedSid)!;
+      expect(inherited.interactionMode).toBe("task");
+      expect(inherited.conversationUrl).toBe("https://gemini.google.com/u/1/devmode/thread-task-slot?pageId=none");
+      expect(inherited.pendingModeHandoff).toEqual({ fromMode: "chat", toMode: "task" });
+      expect(inherited.pendingHandoffReason).toBeNull();
+    } finally {
+      db.close();
+    }
   });
 
 });

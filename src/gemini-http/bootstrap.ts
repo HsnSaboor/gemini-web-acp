@@ -148,10 +148,11 @@ export class BootstrapCache {
       );
     }
     const url = `https://gemini.google.com/u/${account.user_index}/app`;
-    const loadPage = async () => {
+    const loadPage = async (persistCookies = true) => {
       const res = await this.client.request(account.profile, url, {
         method: "GET",
         redirect: "follow",
+        persistCookies,
         extraHeaders: {
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         },
@@ -191,7 +192,7 @@ export class BootstrapCache {
             let verified = false;
             this.client.setProfileCookies(account.profile, fresh, false);
             try {
-              next = await loadPage();
+              next = await loadPage(false);
               if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
                 const parsed = parseWizGlobalData(next.html, account.user_index);
                 if (parsed) {

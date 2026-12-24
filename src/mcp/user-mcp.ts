@@ -649,6 +649,14 @@ export class UserMcpManager {
     );
   }
 
+  getCachedToolSchema(serverName: string, toolName: string): Record<string, unknown> | undefined {
+    const resolved = this.resolveServerName(serverName);
+    if (!resolved) return undefined;
+    const specs = this.toolsCache.get(resolved);
+    if (!specs) return undefined;
+    return specs.find((spec) => spec.name === toolName)?.inputSchema;
+  }
+
   private getClient(serverName: string): McpClientTransport {
     const resolved = this.resolveServerName(serverName);
     if (!resolved) throw new Error(`Unknown MCP server '${serverName}'`);

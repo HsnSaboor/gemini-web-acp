@@ -420,4 +420,117 @@ describe("Pi-Bolt parity: codemode, user MCP, context & virtualized DOM", () => 
     }
   });
 
+  test("Wave 3 Track 3: describeTool and cross-turn codemode calls preserve declared session_id via UserMcpManager.getCachedToolSchema", async () => {
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const server = Bun.serve({
+      hostname: LOOPBACK,
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: number; method?: string; params?: Record<string, unknown> };
+        if (body.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "mock-cross-turn" } },
+          });
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "plain_op",
+                  description: "No session_id param",
+                  inputSchema: { type: "object", properties: { q: { type: "string" } } },
+                },
+                {
+                  name: "sess_op",
+                  description: "Declares session_id",
+                  inputSchema: { type: "object", properties: { session_id: { type: "string" }, q: { type: "string" } } },
+                },
+              ],
+            },
+          });
+        }
+        if (body.method === "tools/call") {
+          const params = body.params as { name: string; arguments?: Record<string, unknown> };
+          calls.push({ name: params.name, args: params.arguments ?? {} });
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify(params.arguments ?? {}) }] },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "not found" } });
+      },
+    });
+
+    const userMcp = new UserMcpManager(process.cwd(), [
+      {
+        name: "cross-srv",
+        args: [],
+        url: mockUrl(server.port!),
+        description: "Mock cross-turn server",
+        enabled: true,
+        exposure: "codemode",
+        sourcePath: "test",
+      },
+    ]);
+    const codemode = createCodemodeTool({
+      getBaseTools: () => [],
+      userMcp,
+      sessionStore: new Map(),
+    });
+
+    try {
+      // Before any discovery, cache is empty.
+      expect(userMcp.getCachedToolSchema("cross_srv", "sess_op")).toBeUndefined();
+
+      // Turn 1: discover ONLY via describeTool("ns.tool") (not api()), then invoke in same turn.
+      const turn1 = await codemode.execute(
+        {
+          code: `
+            const meta = await describeTool("cross_srv.sess_op");
+            const out = await tools.cross_srv.sess_op({ session_id: "acp-turn-1", q: "same-turn" });
+            return { metaName: meta.name, out };
+          `,
+        },
+        { cwd: process.cwd(), sessionId: "acp-turn-1", delegationDepth: 0 },
+      );
+      expect(turn1.isError).toBe(false);
+      expect(calls[0]).toEqual({ name: "sess_op", args: { session_id: "acp-turn-1", q: "same-turn" } });
+
+      // Cache now resolves both exact server name and normalized alias.
+      expect(userMcp.getCachedToolSchema("cross-srv", "sess_op")).toEqual({
+        type: "object",
+        properties: { session_id: { type: "string" }, q: { type: "string" } },
+      });
+      expect(userMcp.getCachedToolSchema("cross_srv", "sess_op")).toBeDefined();
+      expect(userMcp.getCachedToolSchema("unknown_srv", "sess_op")).toBeUndefined();
+
+      // Turn 2: fresh codemode.execute (empty discoveredMcpSchemas) calls tool directly without api/describeTool.
+      const turn2 = await codemode.execute(
+        {
+          code: `
+            const preserved = await tools.cross_srv.sess_op({ session_id: "acp-turn-2", q: "cross-turn" });
+            const stripped = await tools.cross_srv.plain_op({ session_id: "acp-turn-2", q: "no-schema-prop" });
+            return { preserved, stripped };
+          `,
+        },
+        { cwd: process.cwd(), sessionId: "acp-turn-2", delegationDepth: 0 },
+      );
+      expect(turn2.isError).toBe(false);
+      expect(calls[1]).toEqual({ name: "sess_op", args: { session_id: "acp-turn-2", q: "cross-turn" } });
+      expect(calls[2]).toEqual({ name: "plain_op", args: { q: "no-schema-prop" } });
+    } finally {
+      userMcp.dispose();
+      server.stop(true);
+    }
+  });
+
 });

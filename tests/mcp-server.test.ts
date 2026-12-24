@@ -1183,4 +1183,79 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       hub.stop();
     }
   });
+
+  test("Wave 3 Track 3: preserves visual-relay and omitted-image notices after truncating >120k-char tool output", async () => {
+    const cfg = defaultConfig("test-secret-wave3-trunc-notice");
+    cfg.mcp.port = 0;
+    cfg.mcp.load_pi_extensions = false;
+    const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]).toString("base64");
+    const hugeText = "X".repeat(130_000);
+    const seenHashes = new Set<string>();
+
+    const sess = {
+      sessionId: "wave3-trunc-notice",
+      cwd,
+      delegationDepth: 0,
+      activeTurnUuid: "turn-wave3-trunc",
+      getTools: () => [
+        {
+          name: "huge_with_image",
+          description: "Returns >120k text plus an image block",
+          target: "custom_ext" as const,
+          destructive: false,
+          inputSchema: { type: "object", properties: {} },
+          async execute() {
+            return {
+              content: [
+                { type: "text" as const, text: hugeText },
+                { type: "image" as const, data: pngB64, mimeType: "image/png" },
+              ],
+            };
+          },
+        },
+      ],
+      queueToolImage(_filePath: string, _toolName: string, hash: string) {
+        if (seenHashes.has(hash)) return false;
+        seenHashes.add(hash);
+        return true;
+      },
+    };
+
+    const hub = startMcpServer({
+      config: cfg.mcp,
+      getSession: (id) => (!id || id === sess.sessionId ? sess : null),
+    });
+
+    const callTool = async (id: number) =>
+      (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name: "huge_with_image", arguments: { session_id: sess.sessionId } },
+          }),
+        })
+      ).json()) as { result: { isError?: boolean; content: Array<{ type: string; text?: string }> } };
+
+    try {
+      // 1st call: huge text is truncated, yet visual-relay queued notice is appended AFTER truncation.
+      const first = await callTool(201);
+      expect(first.result.content.some((b) => b.type === "image")).toBe(false);
+      const firstText = first.result.content.map((b) => b.text ?? "").join("\n");
+      expect(firstText).toContain("tool output truncated at 120000 chars");
+      expect(firstText).toContain("queued for visual attachment");
+
+      // 2nd call (same image hash rejected by queueToolImage): omitted-image notice also survives truncation.
+      const second = await callTool(202);
+      expect(second.result.content.some((b) => b.type === "image")).toBe(false);
+      const secondText = second.result.content.map((b) => b.text ?? "").join("\n");
+      expect(secondText).toContain("tool output truncated at 120000 chars");
+      expect(secondText).toContain("were omitted because they were already queued this turn");
+    } finally {
+      hub.stop();
+    }
+  });
 });
