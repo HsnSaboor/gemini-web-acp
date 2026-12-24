@@ -115,25 +115,53 @@ export class BootstrapCache {
       );
     }
     const url = `https://gemini.google.com/u/${account.user_index}/app`;
-    const res = await this.client.request(account.profile, url, {
-      method: "GET",
-      redirect: "follow",
-      extraHeaders: {
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      },
-    });
-    const html = await res.text();
+    const loadPage = async () => {
+      const res = await this.client.request(account.profile, url, {
+        method: "GET",
+        redirect: "follow",
+        extraHeaders: {
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+      });
+      const html = await res.text();
+      return { res, html };
+    };
+    let { res, html } = await loadPage();
     if (detectAuthRedirect(res.url || url, res.status, html)) {
       throw new AuthExpiredError(
         account.id,
         `Google session expired for ${account.id} (/u/${account.user_index}). Run "gemini-web-acp import-cookies".`,
       );
     }
-    const parsed = parseWizGlobalData(html, account.user_index);
+    let parsed = parseWizGlobalData(html, account.user_index);
+    if (!parsed) {
+      // Stale __Secure-1PSIDTS/PSIDCC cookies can yield HTTP 200 with a guest page.
+      // Rotate cookies once, then fall back to a live Ardia cookie refresh if available.
+      try {
+        await this.client.rotateCookies(account.profile);
+      } catch {
+        // best effort
+      }
+      ({ res, html } = await loadPage());
+      parsed = parseWizGlobalData(html, account.user_index);
+      if (!parsed) {
+        try {
+          const { exportArdiaCookies } = await import("../browser/ardia-fallback.ts");
+          const fresh = await exportArdiaCookies();
+          if (fresh.length > 0) {
+            this.client.setProfileCookies(account.profile, fresh, true);
+            ({ res, html } = await loadPage());
+            parsed = parseWizGlobalData(html, account.user_index);
+          }
+        } catch {
+          // Ardia may not be running; report the original auth failure below.
+        }
+      }
+    }
     if (!parsed) {
       throw new AuthExpiredError(
         account.id,
-        `Could not parse WIZ_global_data (SNlM0e/cfb2h) for ${account.id} (HTTP ${res.status}). Refresh cookies.`,
+        `Could not parse WIZ_global_data (SNlM0e/cfb2h) for ${account.id} (HTTP ${res.status}). Refresh cookies via "gemini-web-acp import-cookies".`,
       );
     }
     this.cache.set(this.key(account), parsed);
