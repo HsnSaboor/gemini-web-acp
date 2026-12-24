@@ -465,8 +465,11 @@ class StdioMcpClient implements McpClientTransport {
     if (this.disposed) throw new Error(`MCP server '${this.cfg.name}' is disposed`);
     if (this.initialized && this.proc) return;
     if (this.initPromise) return raceWithSignal(this.initPromise, signal);
-    const promise = (async () => {
+    let spawnedProc: ReturnType<typeof Bun.spawn> | null = null;
+    let promise!: Promise<void>;
+    promise = (async () => {
       if (!this.proc) await this.spawnProcess();
+      spawnedProc = this.proc;
       // Do not pass Caller 1's signal into the shared initialize RPC; each caller races via raceWithSignal.
       await this.rawRpc(
         "initialize",
@@ -477,14 +480,20 @@ class StdioMcpClient implements McpClientTransport {
         },
         timeoutMs,
       );
+      if (this.initPromise !== promise || this.proc !== spawnedProc || this.disposed) {
+        throw new Error(`MCP server '${this.cfg.name}' initialization superseded`);
+      }
       this.writeJson({ jsonrpc: "2.0", method: "notifications/initialized" });
       this.initialized = true;
     })().catch((err) => {
-      this.initPromise = null;
-      this.initialized = false;
-      const stuckProc = this.proc;
-      this.proc = null;
-      this.killProcess(stuckProc);
+      if (this.initPromise === promise) {
+        this.initPromise = null;
+        this.initialized = false;
+      }
+      if (spawnedProc && this.proc === spawnedProc) {
+        this.proc = null;
+        this.killProcess(spawnedProc);
+      }
       throw err;
     });
     this.initPromise = promise;

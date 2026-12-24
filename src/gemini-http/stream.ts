@@ -568,10 +568,14 @@ export class GeminiHttpDriver implements PromptExecutor {
       };
     }
 
-    const finalizeTurnResult = (res: PromptTurnResult): PromptTurnResult => {
+    const finalizeTurnResult = (res: PromptTurnResult & { nonRetryable?: boolean }): PromptTurnResult => {
       if (res.status === "ok" || res.submittedToGemini) {
         session.consumePendingModeHandoff();
         session.consumePendingHandoffReason();
+      }
+      if ("nonRetryable" in res) {
+        const { nonRetryable: _nonRetryable, ...clean } = res;
+        return clean;
       }
       return res;
     };
@@ -579,9 +583,23 @@ export class GeminiHttpDriver implements PromptExecutor {
     let lastError = "";
     for (let idx = 0; idx < candidates.length; idx += 1) {
       const account = candidates[idx]!;
-      const result = await this.executeOnAccount(account, params);
+      let emittedOutput = false;
+      const trackedParams = {
+        ...params,
+        onChunk: (delta: string) => {
+          if (delta.length > 0) emittedOutput = true;
+          params.onChunk(delta);
+        },
+      };
+      const result = await this.executeOnAccount(account, trackedParams);
+      const cannotRetry = emittedOutput || Boolean(result.nonRetryable);
 
-      if (result.status === "rate_limited" && !session.model.pinnedAccountId && idx + 1 < candidates.length) {
+      if (
+        result.status === "rate_limited" &&
+        !cannotRetry &&
+        !session.model.pinnedAccountId &&
+        idx + 1 < candidates.length
+      ) {
         const nextAcc = candidates[idx + 1]!;
         params.onNotice({
           severity: "warning",
@@ -592,7 +610,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
 
       if (result.status === "schema_drift") {
-        if (this.fallbackDriver) {
+        if (!cannotRetry && this.fallbackDriver) {
           params.onNotice({
             severity: "warning",
             title: "HTTP protocol schema drift detected — using Ardia fallback",
@@ -603,6 +621,10 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
 
       if (result.status === "ok" || result.status === "cancelled" || result.status === "rate_limited") {
+        return finalizeTurnResult(result);
+      }
+
+      if (cannotRetry) {
         return finalizeTurnResult(result);
       }
 
@@ -664,7 +686,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       onStateChange?: () => void;
       signal: AbortSignal;
     },
-  ): Promise<PromptTurnResult> {
+  ): Promise<PromptTurnResult & { nonRetryable?: boolean }> {
     const { session, signal } = params;
     let start5hUsed: number | null = this.pool.getCachedQuota(account.id)?.fiveHourUsedPct ?? null;
     let startWeeklyUsed: number | null = this.pool.getCachedQuota(account.id)?.weeklyUsedPct ?? null;
@@ -1077,6 +1099,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         return true;
       };
 
+      let requestSent = false;
       try {
         await channel.open(signal);
         channelOpened = true;
@@ -1098,6 +1121,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           ],
         ];
         const inputMessage = [null, [1, null, null, null, null, null, null, null, [roundOpts.prompt]]];
+        requestSent = true;
         await channel.send([configMessage, inputMessage], signal);
 
         if (roundOpts.acceptTerms && wiz.termsToken && !this.taskTermsAccepted.has(account.id)) {
@@ -1161,7 +1185,7 @@ export class GeminiHttpDriver implements PromptExecutor {
               accountTier: account.tier,
               status: "cancelled",
               driver: "http_utls",
-              submittedToGemini: true,
+              submittedToGemini: Boolean(roundOpts.isRelay || requestSent),
               conversationUrl: roundCursor?.cid
                 ? conversationUrlFromCid(account.user_index, roundCursor.cid)
                 : session.conversationUrl,
@@ -1426,7 +1450,9 @@ export class GeminiHttpDriver implements PromptExecutor {
       };
     };
 
+    let round1Completed = false;
     const applyRoundSuccess = (outcome: Extract<RoundOutcome, { ok: true }>) => {
+      round1Completed = true;
       if (outcome.cursor) latestCursor = outcome.cursor;
       if (outcome.title) latestTitle = outcome.title;
       if (outcome.modelHash) seenModelHash = outcome.modelHash;
@@ -1451,8 +1477,10 @@ export class GeminiHttpDriver implements PromptExecutor {
       roundAttachments: UploadedAttachment[];
       acceptTerms: boolean;
       isRelay: boolean;
-    }): Promise<PromptTurnResult | null> => {
+    }): Promise<(PromptTurnResult & { nonRetryable?: boolean }) | null> => {
       let currentOpts = roundOpts;
+      const withFollowUpFlag = (res: PromptTurnResult): PromptTurnResult & { nonRetryable?: boolean } =>
+        round1Completed || currentOpts.isRelay ? { ...res, nonRetryable: true } : res;
       while (true) {
         const outcome = await runRound(currentOpts);
         if (!outcome.ok) {
@@ -1478,14 +1506,20 @@ export class GeminiHttpDriver implements PromptExecutor {
             } catch (refreshErr) {
               this.pool.markAuthFailed(account.id);
               const refreshMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
-              return {
+              return withFollowUpFlag({
                 text: refreshMsg,
                 accountId: account.id,
                 accountTier: account.tier,
                 status: "error",
                 driver: "http_utls",
+                ...(currentOpts.isRelay ? { submittedToGemini: true } : {}),
+                conversationUrl: latestCursor?.cid
+                  ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+                  : session.conversationUrl,
+                cursorRid: latestCursor?.rid || null,
+                cursorRcid: latestCursor?.rcid || null,
                 errorMessage: refreshMsg,
-              };
+              });
             }
           }
           if (/HTTP (?:401|403)|signed out \(status 16\)|Authentication rejected/i.test(errStr)) {
@@ -1500,13 +1534,19 @@ export class GeminiHttpDriver implements PromptExecutor {
             logStderr("gemini-http", `Bard error 1061 on ${account.id} — retrying once after ${delayMs}ms`);
             const slept = await sleepWithAbort(delayMs, signal);
             if (!slept) {
-              return {
+              return withFollowUpFlag({
                 text: accumulatedText,
                 accountId: account.id,
                 accountTier: account.tier,
                 status: "cancelled",
                 driver: "http_utls",
-              };
+                ...(currentOpts.isRelay ? { submittedToGemini: true } : {}),
+                conversationUrl: latestCursor?.cid
+                  ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+                  : session.conversationUrl,
+                cursorRid: latestCursor?.rid || null,
+                cursorRcid: latestCursor?.rcid || null,
+              });
             }
             continue;
           }
@@ -1606,7 +1646,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             continue;
           }
 
-          return outcome.result;
+          return withFollowUpFlag(outcome.result);
         }
         applyRoundSuccess(outcome);
         if (!outcome.needsConfirm) return null;
@@ -1631,7 +1671,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           };
           continue;
         }
-        return {
+        return withFollowUpFlag({
           text: confirmErr,
           accountId: account.id,
           accountTier: account.tier,
@@ -1644,7 +1684,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           cursorRid: latestCursor?.rid || null,
           cursorRcid: latestCursor?.rcid || null,
           errorMessage: confirmErr,
-        };
+        });
       }
     };
 
@@ -1750,6 +1790,7 @@ export class GeminiHttpDriver implements PromptExecutor {
               status: "error",
               driver: "http_utls",
               submittedToGemini: true,
+              nonRetryable: true,
               conversationUrl: latestCursor?.cid
                 ? conversationUrlFromCid(account.user_index, latestCursor.cid)
                 : session.conversationUrl,
@@ -1779,7 +1820,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         });
         if (relayFailure) {
           drainAndUnlinkToolImages();
-          return relayFailure;
+          return { ...relayFailure, nonRetryable: true };
         }
       } finally {
         for (const img of drained) {

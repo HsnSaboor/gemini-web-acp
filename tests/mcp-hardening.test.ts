@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCodemodeTool } from "../src/mcp/codemode.ts";
 import { loadPiExtensions } from "../src/mcp/extensions.ts";
-import { assertPathAllowed, assertSafeBashCommand, isProtectedPath, redactSecrets, snapshotBeforeMutation } from "../src/mcp/guard.ts";
+import {
+  assertPathAllowed,
+  assertSafeBashCommand,
+  isProtectedGlob,
+  isProtectedPath,
+  redactSecrets,
+  snapshotBeforeMutation,
+} from "../src/mcp/guard.ts";
 import { parseSseJsonRpcResponse, StreamableHttpMcpClient } from "../src/mcp/http-client.ts";
 import { createPiBridge, normalizeContentBlocks, type McpToolEntry } from "../src/mcp/pi-bridge.ts";
 import { resolveT3Endpoint, T3McpProxy } from "../src/mcp/t3-proxy.ts";
@@ -710,5 +717,202 @@ describe("Track 3 MCP hardening regressions", () => {
     }
     expect(() => assertSafeBashCommand("LC_ALL=C rm -rf ./dist")).not.toThrow();
     expect(() => assertSafeBashCommand("FOO=1 ls -la /")).not.toThrow();
+  });
+
+  test("Wave 4 Track 3: isProtectedGlob and wrapPiTool block protected globs/patterns in grep and find", async () => {
+    const blockedGlobs = [
+      ".git/**",
+      "**/.git/*",
+      ".ssh/**",
+      "**/.ssh/id_rsa",
+      ".aws/**",
+      "**/.aws/credentials",
+      ".config/gemini-web-acp/**",
+      "**/gemini-web-acp/config.json",
+      "**/gemini-web-acp/cookies/**",
+      ".npmrc",
+      "**/.pypirc",
+      ".env",
+      "**/.env",
+      ".env.*",
+      ".env.local",
+      "{.env.example,.env.local}",
+      "**/id_rsa",
+      "id_ed25519",
+      "id_ecdsa",
+      "id_dsa",
+      "**/credentials.json",
+      "secrets.json",
+      "*.pem",
+      "**/*.key",
+      "certs/*.p12",
+      "*.pfx",
+      "**/*.{pem,crt}",
+    ];
+    for (const g of blockedGlobs) {
+      expect(isProtectedGlob(g)).toBe(true);
+    }
+
+    const allowedGlobs = [
+      "*.ts",
+      "src/**/*.ts",
+      ".env.example",
+      "**/.env.sample",
+      ".env.template",
+      "{.env.example,.env.template}",
+      ".github/**",
+      ".gitignore",
+      "package.json",
+      "primary_key.sql",
+    ];
+    for (const g of allowedGlobs) {
+      expect(isProtectedGlob(g)).toBe(false);
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "gwa-glob-w4-"));
+    writeFileSync(join(dir, ".env.example"), "API_URL=https://example.com\n");
+    writeFileSync(join(dir, "app.ts"), "export const ok = 1;\n");
+    const bridge = createPiBridge(dir);
+    try {
+      const grepTool = bridge.tools.find((t) => t.name === "grep")!;
+      const findTool = bridge.tools.find((t) => t.name === "find")!;
+      const ctx = { cwd: dir, sessionId: "s-w4-glob", delegationDepth: 0 };
+
+      await expect(grepTool.execute({ pattern: "API", glob: "**/.env*" }, ctx)).rejects.toThrow(
+        /Access blocked for protected path/,
+      );
+      await expect(grepTool.execute({ pattern: "BEGIN", glob: "*.pem" }, ctx)).rejects.toThrow(
+        /Access blocked for protected path/,
+      );
+      await expect(findTool.execute({ pattern: "**/id_rsa" }, ctx)).rejects.toThrow(
+        /Access blocked for protected path/,
+      );
+      await expect(findTool.execute({ pattern: "**/.ssh/*" }, ctx)).rejects.toThrow(
+        /Access blocked for protected path/,
+      );
+
+      // Safe .env.example template glob is allowed.
+      const okGrep = await grepTool.execute({ pattern: "API_URL", glob: ".env.example" }, ctx);
+      expect(okGrep.isError).toBeFalsy();
+      expect(okGrep.content[0]?.text).toContain("API_URL");
+    } finally {
+      bridge.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 4 Track 3: assertSafeBashCommand blocks mkfs, dd, and chmod with inline env assignments and wrapper flags", () => {
+    const blocked = [
+      "FOO=1 mkfs.ext4 /dev/sda",
+      "sudo -u root mkfs.ext4 /dev/sda",
+      "LC_ALL=C /sbin/mkfs.xfs /dev/nvme0n1",
+      "env -u HOME dd if=/dev/zero of=/dev/sda",
+      "FOO=1 sudo -u root dd if=/dev/zero of=/dev/nvme0n1 bs=1M",
+      "FOO=1 chmod -R 777 /",
+      "sudo -u root chmod -R 777 /",
+      'env -u HOME chmod --recursive 777 "/*"',
+    ];
+    for (const cmd of blocked) {
+      expect(() => assertSafeBashCommand(cmd)).toThrow(/Blocked catastrophic bash command/);
+    }
+
+    expect(() => assertSafeBashCommand("FOO=1 dd if=/dev/zero of=./test.img bs=1M count=1")).not.toThrow();
+    expect(() => assertSafeBashCommand("FOO=1 chmod -R 777 ./dist")).not.toThrow();
+    expect(() => assertSafeBashCommand("sudo -u root chmod -R 755 /tmp/test")).not.toThrow();
+  });
+
+  test("Wave 4 Track 3: StreamableHttpMcpClient throws on ensureInitialized and rpc after dispose()", async () => {
+    let initCalls = 0;
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.method === "DELETE") return new Response(null, { status: 204 });
+        const body = (await req.json()) as { id?: number; method?: string };
+        if (body.method === "initialize") {
+          initCalls += 1;
+          await Bun.sleep(40);
+          return Response.json(
+            { jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25" } },
+            { headers: { "mcp-session-id": "sid-w4" } },
+          );
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+    try {
+      // 1. Dispose while ensureInitialized() is in-flight -> must reject instead of returning undefined.
+      const inFlightClient = new StreamableHttpMcpClient({ url: `http://127.0.0.1:${srv.port}/mcp` });
+      const initPromise = inFlightClient.ensureInitialized(5_000);
+      await Bun.sleep(10);
+      inFlightClient.dispose();
+      await expect(initPromise).rejects.toThrow(/disposed/i);
+      expect(initCalls).toBe(1);
+
+      // 2. Subsequent ensureInitialized() and rpc() after dispose() must immediately throw.
+      await expect(inFlightClient.ensureInitialized(5_000)).rejects.toThrow(/disposed/i);
+      await expect(inFlightClient.rpc("tools/list")).rejects.toThrow(/disposed/i);
+      expect(initCalls).toBe(1);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("Wave 4 Track 3: StdioMcpClient.ensureInitialized .catch() does not clobber a concurrently restarted process", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-stdio-w4-"));
+    const markerFile = join(dir, "attempt.txt");
+    const serverScript = join(dir, "fake-mcp.ts");
+    writeFileSync(
+      serverScript,
+      `import { existsSync, writeFileSync } from "node:fs";
+const marker = process.env.MARKER_FILE!;
+const isFirst = !existsSync(marker);
+if (isFirst) writeFileSync(marker, "1");
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      if (isFirst) {
+        process.exit(1);
+      }
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: {} } }) + "\\n");
+    } else if (msg.method === "tools/list") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ping_ok", description: "ok", inputSchema: { type: "object", properties: {} } }] } }) + "\\n");
+    }
+  }
+}
+`,
+    );
+
+    const mgr = new UserMcpManager(dir, [
+      {
+        name: "flaky-stdio",
+        command: process.execPath,
+        args: [serverScript],
+        env: { MARKER_FILE: markerFile },
+        enabled: true,
+        exposure: "codemode",
+        sourcePath: "test",
+      },
+    ]);
+    try {
+      // First attempt exits during initialize; immediately restart a second attempt on failure.
+      await expect(mgr.listTools("flaky-stdio")).rejects.toThrow();
+      const tools = await mgr.listTools("flaky-stdio");
+      expect(tools.map((t) => t.name)).toEqual(["ping_ok"]);
+      // Verify the restarted process remains healthy and was not killed by the first attempt's .catch().
+      const toolsAgain = await mgr.listTools("flaky-stdio");
+      expect(toolsAgain.map((t) => t.name)).toEqual(["ping_ok"]);
+    } finally {
+      mgr.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

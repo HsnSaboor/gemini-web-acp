@@ -7,7 +7,7 @@ import {
 
 type PiTool = ReturnType<typeof createCodingTools>[number];
 import type { McpToolTarget } from "../telemetry/db.ts";
-import { assertPathAllowed, assertSafeBashCommand, redactSecrets, snapshotBeforeMutation } from "./guard.ts";
+import { assertPathAllowed, assertSafeBashCommand, isProtectedGlob, redactSecrets, snapshotBeforeMutation } from "./guard.ts";
 
 export interface McpContentBlock {
   type: "text" | "image" | "audio" | "resource" | "resource_link";
@@ -345,8 +345,6 @@ export class JobRegistry {
   }
 }
 
-const GIT_DIR_GLOB_RE = /(?:^|\/)\.git(?:\/|$)/i;
-
 function wrapPiTool(tool: PiTool, cwd: string, allowlist: string[] = []): McpToolEntry {
   const isMutating = tool.name === "edit" || tool.name === "write";
   const isPathTool = isMutating || tool.name === "read" || tool.name === "grep" || tool.name === "find" || tool.name === "ls";
@@ -363,10 +361,10 @@ function wrapPiTool(tool: PiTool, cwd: string, allowlist: string[] = []): McpToo
       if (isPathTool && targetPath) {
         assertPathAllowed(targetPath, ctx.cwd || cwd, allowlist);
       }
-      if (tool.name === "grep" && typeof args.glob === "string" && GIT_DIR_GLOB_RE.test(args.glob)) {
+      if (tool.name === "grep" && typeof args.glob === "string" && isProtectedGlob(args.glob)) {
         throw new Error(`Access blocked for protected path: ${args.glob}`);
       }
-      if (tool.name === "find" && typeof args.pattern === "string" && GIT_DIR_GLOB_RE.test(args.pattern)) {
+      if (tool.name === "find" && typeof args.pattern === "string" && isProtectedGlob(args.pattern)) {
         throw new Error(`Access blocked for protected path: ${args.pattern}`);
       }
       if (isMutating && targetPath) {

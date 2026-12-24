@@ -137,6 +137,7 @@ export class StreamableHttpMcpClient {
   private generation = 0;
   private sessionId: string | null = null;
   private protocolVersion: string;
+  private disposed = false;
 
   constructor(opts: StreamableHttpClientOptions) {
     this.url = opts.url;
@@ -183,6 +184,9 @@ export class StreamableHttpMcpClient {
     signal?: AbortSignal,
     retried = false,
   ): Promise<T> {
+    if (this.disposed) {
+      throw new Error(`MCP HTTP client (${this.url}) is disposed`);
+    }
     const id = this.nextId++;
     const gen = this.generation;
     const hadSession = this.sessionId !== null;
@@ -268,6 +272,9 @@ export class StreamableHttpMcpClient {
   }
 
   async ensureInitialized(timeoutMs = 10_000, signal?: AbortSignal): Promise<void> {
+    if (this.disposed) {
+      throw new Error(`MCP HTTP client (${this.url}) is disposed`);
+    }
     if (this.initialized) return;
     if (this.initPromise) return raceWithSignal(this.initPromise, signal);
     const gen = this.generation;
@@ -284,14 +291,26 @@ export class StreamableHttpMcpClient {
       if (result && typeof result.protocolVersion === "string" && result.protocolVersion) {
         this.protocolVersion = result.protocolVersion;
       }
-      if (this.generation !== gen) return;
+      if (this.disposed || this.generation !== gen) {
+        throw new Error(
+          this.disposed
+            ? `MCP HTTP client (${this.url}) is disposed`
+            : `MCP HTTP client (${this.url}) session reset during initialization`,
+        );
+      }
       await fetch(this.url, {
         method: "POST",
         headers: { ...this.buildHeaders(), "mcp-protocol-version": this.protocolVersion },
         body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
         signal: AbortSignal.timeout(Math.min(timeoutMs, 3_000)),
       }).catch(() => {});
-      if (this.generation !== gen) return;
+      if (this.disposed || this.generation !== gen) {
+        throw new Error(
+          this.disposed
+            ? `MCP HTTP client (${this.url}) is disposed`
+            : `MCP HTTP client (${this.url}) session reset during initialization`,
+        );
+      }
       this.initialized = true;
     })().finally(() => {
       if (this.initPromise === promise) {
@@ -313,6 +332,7 @@ export class StreamableHttpMcpClient {
   }
 
   dispose(): void {
+    this.disposed = true;
     const activeSid = this.sessionId;
     const deleteHeaders = activeSid ? this.buildHeaders() : null;
     this.generation += 1;

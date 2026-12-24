@@ -214,6 +214,45 @@ export function parseSetCookieHeader(raw: string, fallbackHost: string): StoredC
   return { name, value, domain, path, secure, httpOnly, ...(expires !== undefined ? { expires } : {}) };
 }
 
+export function applySetCookies(
+  cookies: StoredCookie[],
+  setCookies: string[],
+  host: string,
+): { cookies: StoredCookie[]; updated: number } {
+  const current = [...cookies];
+  if (setCookies.length === 0) return { cookies: current, updated: 0 };
+  const nowSec = Math.floor(Date.now() / 1000);
+  let updated = 0;
+  for (const raw of setCookies) {
+    const parsed = parseSetCookieHeader(raw, host);
+    if (!parsed) continue;
+    const targetDomain = normalizeCookieDomain(parsed.domain);
+    const targetPath = normalizeCookiePath(parsed.path);
+    const idx = current.findIndex(
+      (c) =>
+        c.name === parsed.name &&
+        normalizeCookieDomain(c.domain) === targetDomain &&
+        normalizeCookiePath(c.path) === targetPath,
+    );
+    const shouldEvict =
+      parsed.value === "" || (typeof parsed.expires === "number" && parsed.expires <= nowSec);
+    if (shouldEvict) {
+      if (CORE_AUTH_COOKIE_NAMES.has(parsed.name)) {
+        continue;
+      }
+      if (idx >= 0) {
+        current.splice(idx, 1);
+        updated += 1;
+      }
+      continue;
+    }
+    if (idx >= 0) current[idx] = parsed;
+    else current.push(parsed);
+    updated += 1;
+  }
+  return { cookies: current, updated };
+}
+
 export function extractSetCookies(res: Response): string[] {
   const headersObj = res.headers as unknown as { getSetCookie?: () => string[] };
   if (typeof headersObj.getSetCookie === "function") {
@@ -263,6 +302,7 @@ export class GeminiHttpClient {
 
   setProfileCookies(profile: string, cookies: StoredCookie[], persist = false): void {
     this.jars.set(profile, cookies);
+    this.lastRotatedAtByProfile.delete(profile);
     if (persist) this.saveProfileCookies(profile, cookies);
   }
 
@@ -334,6 +374,8 @@ export class GeminiHttpClient {
       this.cookieFileMtimes.set(profile, parsed.mtimeMs);
       if (parsed.lastRotatedAtMs !== undefined) {
         this.lastRotatedAtByProfile.set(profile, parsed.lastRotatedAtMs);
+      } else {
+        this.lastRotatedAtByProfile.delete(profile);
       }
       return isNewer;
     }
@@ -365,6 +407,8 @@ export class GeminiHttpClient {
         this.cookieFileMtimes.set(profile, parsed.mtimeMs);
         if (parsed.lastRotatedAtMs !== undefined) {
           this.lastRotatedAtByProfile.set(profile, parsed.lastRotatedAtMs);
+        } else {
+          this.lastRotatedAtByProfile.delete(profile);
         }
         return parsed.cookies;
       }
@@ -389,36 +433,7 @@ export class GeminiHttpClient {
 
   mergeSetCookies(profile: string, setCookies: string[], host: string, persist = true): number {
     if (setCookies.length === 0) return 0;
-    const current = [...this.loadProfileCookies(profile)];
-    const nowSec = Math.floor(Date.now() / 1000);
-    let updated = 0;
-    for (const raw of setCookies) {
-      const parsed = parseSetCookieHeader(raw, host);
-      if (!parsed) continue;
-      const targetDomain = normalizeCookieDomain(parsed.domain);
-      const targetPath = normalizeCookiePath(parsed.path);
-      const idx = current.findIndex(
-        (c) =>
-          c.name === parsed.name &&
-          normalizeCookieDomain(c.domain) === targetDomain &&
-          normalizeCookiePath(c.path) === targetPath,
-      );
-      const shouldEvict =
-        parsed.value === "" || (typeof parsed.expires === "number" && parsed.expires <= nowSec);
-      if (shouldEvict) {
-        if (CORE_AUTH_COOKIE_NAMES.has(parsed.name)) {
-          continue;
-        }
-        if (idx >= 0) {
-          current.splice(idx, 1);
-          updated += 1;
-        }
-        continue;
-      }
-      if (idx >= 0) current[idx] = parsed;
-      else current.push(parsed);
-      updated += 1;
-    }
+    const { cookies: current, updated } = applySetCookies(this.loadProfileCookies(profile), setCookies, host);
     if (updated > 0) {
       this.jars.set(profile, current);
       if (persist && (existsSync(this.cookieFilePath(profile)) || this.cookieSourcePaths.has(profile))) {
@@ -431,10 +446,16 @@ export class GeminiHttpClient {
   async request(
     profile: string,
     url: string,
-    init?: RequestInit & { extraHeaders?: Record<string, string>; includeSapisidAuth?: boolean; persistCookies?: boolean },
+    init?: RequestInit & {
+      extraHeaders?: Record<string, string>;
+      includeSapisidAuth?: boolean;
+      persistCookies?: boolean;
+      cookiesOverride?: StoredCookie[];
+    },
   ): Promise<Response> {
     const parsedUrl = new URL(url);
-    const cookies = this.loadProfileCookies(profile);
+    const hasOverride = init?.cookiesOverride !== undefined;
+    const cookies = hasOverride ? init.cookiesOverride! : this.loadProfileCookies(profile);
     const cookieHeader = buildCookieHeader(cookies, parsedUrl.hostname, parsedUrl.pathname);
     const headers = new Headers(BASE_CHROME_HEADERS);
     if (init?.extraHeaders) {
@@ -467,9 +488,19 @@ export class GeminiHttpClient {
       headers,
       ...(signal ? { signal } : {}),
     });
-    const setCookies = extractSetCookies(res);
-    if (setCookies.length > 0) {
-      this.mergeSetCookies(profile, setCookies, parsedUrl.hostname, init?.persistCookies ?? true);
+    if (!hasOverride) {
+      const setCookies = extractSetCookies(res);
+      if (setCookies.length > 0) {
+        let responseHost = parsedUrl.hostname;
+        if (res.url) {
+          try {
+            responseHost = new URL(res.url).hostname || parsedUrl.hostname;
+          } catch {
+            responseHost = parsedUrl.hostname;
+          }
+        }
+        this.mergeSetCookies(profile, setCookies, responseHost, init?.persistCookies ?? true);
+      }
     }
     return res;
   }
@@ -545,6 +576,8 @@ export class GeminiHttpClient {
         this.cookieFileMtimes.set(profile, diskInfo.mtimeMs);
         if (diskInfo.lastRotatedAtMs !== undefined) {
           this.lastRotatedAtByProfile.set(profile, diskInfo.lastRotatedAtMs);
+        } else {
+          this.lastRotatedAtByProfile.delete(profile);
         }
       }
       const minCooldownMs =

@@ -708,6 +708,19 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         return rpcOk(id, { ...textResult(`Error: unknown tool '${toolName}'`, true) }, isModern);
       }
 
+      const toolSchemaProps =
+        tool.inputSchema && typeof tool.inputSchema === "object"
+          ? (tool.inputSchema as { properties?: unknown }).properties
+          : undefined;
+      if (
+        requestedSessionId !== undefined &&
+        toolSchemaProps &&
+        typeof toolSchemaProps === "object" &&
+        "session_id" in (toolSchemaProps as Record<string, unknown>)
+      ) {
+        rawArgs.session_id = requestedSessionId;
+      }
+
       const toolCallId = `tc-${randomBytes(5).toString("hex")}`;
       const subRequestPermission = session.requestPermission
         ? (tn: string, a: Record<string, unknown>) =>

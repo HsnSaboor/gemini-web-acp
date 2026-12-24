@@ -1258,4 +1258,107 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       hub.stop();
     }
   });
+
+  test("Wave 4 Track 3: direct tools/call preserves session_id only when target tool schema declares session_id", async () => {
+    const cfg = defaultConfig("test-secret-wave4-session-id");
+    cfg.mcp.port = 0;
+    cfg.mcp.load_pi_extensions = false;
+
+    const observed: {
+      startArgs: Record<string, Record<string, unknown>>;
+      permArgs: Record<string, Record<string, unknown>>;
+      execArgs: Record<string, Record<string, unknown>>;
+    } = { startArgs: {}, permArgs: {}, execArgs: {} };
+
+    const sess = {
+      sessionId: "wave4-session-preserve",
+      cwd,
+      delegationDepth: 0,
+      activeTurnUuid: "turn-wave4-sid",
+      onToolStart(ev: { toolName: string; args: Record<string, unknown> }) {
+        observed.startArgs[ev.toolName] = { ...ev.args };
+      },
+      async requestPermission(toolName: string, args: Record<string, unknown>) {
+        observed.permArgs[toolName] = { ...args };
+        return true;
+      },
+      getTools: () => [
+        {
+          name: "tool_with_session_id",
+          description: "Tool whose own schema declares session_id",
+          target: "custom_ext" as const,
+          destructive: true,
+          inputSchema: {
+            type: "object",
+            properties: {
+              session_id: { type: "string" },
+              query: { type: "string" },
+            },
+          },
+          async execute(args: Record<string, unknown>) {
+            observed.execArgs.tool_with_session_id = { ...args };
+            return { content: [{ type: "text" as const, text: JSON.stringify(args) }] };
+          },
+        },
+        {
+          name: "tool_without_session_id",
+          description: "Tool whose own schema does not declare session_id",
+          target: "custom_ext" as const,
+          destructive: false,
+          inputSchema: {
+            type: "object",
+            properties: {
+              query: { type: "string" },
+            },
+          },
+          async execute(args: Record<string, unknown>) {
+            observed.execArgs.tool_without_session_id = { ...args };
+            return { content: [{ type: "text" as const, text: JSON.stringify(args) }] };
+          },
+        },
+      ],
+    };
+
+    const hub = startMcpServer({
+      config: cfg.mcp,
+      getSession: (id) => (!id || id === sess.sessionId ? sess : null),
+    });
+
+    const callTool = async (id: number, name: string, args: Record<string, unknown>) =>
+      (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        })
+      ).json()) as { result: { isError?: boolean; content: Array<{ type: string; text?: string }> } };
+
+    try {
+      const r1 = await callTool(301, "tool_with_session_id", {
+        session_id: sess.sessionId,
+        query: "hello",
+      });
+      expect(r1.result.isError).toBeFalsy();
+      expect(observed.startArgs.tool_with_session_id?.session_id).toBe(sess.sessionId);
+      expect(observed.permArgs.tool_with_session_id?.session_id).toBe(sess.sessionId);
+      expect(observed.execArgs.tool_with_session_id?.session_id).toBe(sess.sessionId);
+      expect(observed.execArgs.tool_with_session_id?.query).toBe("hello");
+
+      const r2 = await callTool(302, "tool_without_session_id", {
+        session_id: sess.sessionId,
+        query: "world",
+      });
+      expect(r2.result.isError).toBeFalsy();
+      expect(observed.startArgs.tool_without_session_id?.session_id).toBeUndefined();
+      expect(observed.execArgs.tool_without_session_id?.session_id).toBeUndefined();
+      expect(observed.execArgs.tool_without_session_id?.query).toBe("world");
+    } finally {
+      hub.stop();
+    }
+  });
 });

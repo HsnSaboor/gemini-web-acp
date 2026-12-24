@@ -3720,4 +3720,510 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Wave 4 Track 1: non-rotation after output/follow-up, isolated Ardia cookiesOverride, stale lastRotatedAt clear, redirect Set-Cookie host, relay 1061/auth cursor, and channel.open abort", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-w4-t1-"));
+    try {
+      const cfg = defaultConfig();
+      cfg.telemetry.capture_usage_on_session_start = false;
+      cfg.telemetry.capture_usage_on_session_end = false;
+      const accounts = defaultAccounts().accounts;
+      const appHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"AJ_w4","cfb2h":"boq_test","FdrFJe":"-555","TuX5cc":"en","h1eoVe":"https://push.clients6.google.com/upload/"};</script></html>`;
+
+      const makeChannelFrame = (cid: string, rid: string, rcid: string, text: string, opts?: { actionCard?: boolean }) => {
+        const payload = new Array(43).fill(null);
+        payload[1] = [cid, rid];
+        const candidate = new Array(38).fill(null);
+        candidate[0] = rcid;
+        candidate[1] = [opts?.actionCard ? "http://googleusercontent.com/action_card_content/w4-card-1" : text];
+        candidate[8] = [2];
+        payload[4] = [candidate];
+        payload[39] = "e6fa609c3fa255c0";
+        payload[42] = "Neon";
+        const msg = [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+        const f1 = JSON.stringify([[1, msg]]);
+        const f2 = JSON.stringify([[2, ["close"]]]);
+        return `${f1.length}\n${f1}${f2.length}\n${f2}`;
+      };
+
+      const makeBardErrorFrame = (code: number) => {
+        const f1 = JSON.stringify([[1, { __sm__: { status: [[[13, "rejected", [[null, [code]]]]]] } }]]);
+        return `${f1.length}\n${f1}`;
+      };
+
+      // --- Fix 1a & 1b: Never rotate or invoke fallbackDriver after Round 1 emits output or enters follow-up loop ---
+      {
+        const imgRelay = join(dir, "w4-relay-429.png");
+        writeFileSync(imgRelay, Buffer.from("PNG_W4_429"));
+        let fallbackCalls = 0;
+        const fakeFallback = {
+          runTurn: async () => {
+            fallbackCalls += 1;
+            return {
+              text: "fallback",
+              accountId: "fallback",
+              accountTier: "pro" as const,
+              status: "ok" as const,
+            };
+          },
+        };
+        let initCalls = 0;
+        let round1Done = false;
+        const notices: string[] = [];
+        const client1a = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+            if (url.includes("push.clients6.google.com/upload/session-w4-429")) {
+              return new Response("/contrib_service/ttl_1d/w4_429", { status: 200 });
+            }
+            if (url.includes("push.clients6.google.com/upload")) {
+              return new Response("", {
+                status: 200,
+                headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/session-w4-429" },
+              });
+            }
+            if (url.includes("ProcessFile")) {
+              return new Response(
+                `)]}'\n\n${JSON.stringify([["wrb.fr", "ProcessFile", JSON.stringify([null, null, null, ["att_w4_429"]]), null, null, null, "generic"]])}`,
+                { status: 200 },
+              );
+            }
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              initCalls += 1;
+              if (initCalls === 2) {
+                return new Response("Rate limited", { status: 429 });
+              }
+              return new Response(`[["c","sid_w4_1a"]]`, {
+                status: 200,
+                headers: { "x-http-session-id": "gsid_w4_1a" },
+              });
+            }
+            if (url.includes("processSession") && init?.method === "POST") {
+              return new Response("", { status: 200 });
+            }
+            if (url.includes("processSession")) {
+              if (!round1Done) {
+                round1Done = true;
+                return new Response(makeChannelFrame("c_w4_1a", "r_1a", "rc_1a", "Partial Round 1 answer"), {
+                  status: 200,
+                });
+              }
+              return new Response("", { status: 200 });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        for (const acc of accounts) {
+          client1a.setProfileCookies(acc.profile, [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+        }
+        const bootstrap1a = new BootstrapCache(client1a);
+        const pool1a = new GeminiHttpPool(accounts, client1a, bootstrap1a, cfg.gemini_http);
+        const driver1a = new GeminiHttpDriver(client1a, bootstrap1a, pool1a, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        (driver1a as unknown as { fallbackDriver: typeof fakeFallback }).fallbackDriver = fakeFallback;
+        const session1a = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+        session1a.queueToolImage(imgRelay, "screenshot", "hash-w4-429");
+        const res1a = await driver1a.runTurn({
+          session: session1a,
+          promptText: "relay hits 429",
+          onChunk: () => {},
+          onNotice: (n) => notices.push(typeof n === "string" ? n : n.title),
+          signal: new AbortController().signal,
+        });
+        expect(res1a.status).toBe("rate_limited");
+        expect(pool1a.isCooledDown(res1a.accountId)).toBe(true);
+        expect(initCalls).toBe(2); // Round 1 + Relay Round on account 1 only; never rotated to account 2.
+        expect(fallbackCalls).toBe(0);
+        expect(notices.some((t) => /rotating to/i.test(t))).toBe(false);
+
+        // Fix 1b: Auto-confirm follow-up hits schema_drift (even with zero text emitted in Round 1) -> no fallbackDriver, no rotation.
+        let initCalls1b = 0;
+        let round1bDone = false;
+        const client1b = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              initCalls1b += 1;
+              return new Response(`[["c","sid_w4_1b_${initCalls1b}"]]`, {
+                status: 200,
+                headers: { "x-http-session-id": `gsid_w4_1b_${initCalls1b}` },
+              });
+            }
+            if (url.includes("processSession") && init?.method === "POST") {
+              return new Response("", { status: 200 });
+            }
+            if (url.includes("processSession")) {
+              if (!round1bDone) {
+                round1bDone = true;
+                return new Response(
+                  makeChannelFrame("c_w4_1b", "r_1b", "rc_1b", "", { actionCard: true }),
+                  { status: 200 },
+                );
+              }
+              // Auto-confirm follow-up returns Bard error 1052 -> schema_drift
+              return new Response(makeBardErrorFrame(1052), { status: 200 });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        for (const acc of accounts) {
+          client1b.setProfileCookies(acc.profile, [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+        }
+        const bootstrap1b = new BootstrapCache(client1b);
+        const pool1b = new GeminiHttpPool(accounts, client1b, bootstrap1b, cfg.gemini_http);
+        const driver1b = new GeminiHttpDriver(client1b, bootstrap1b, pool1b, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        (driver1b as unknown as { fallbackDriver: typeof fakeFallback }).fallbackDriver = fakeFallback;
+        const session1b = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+        const chunks1b: string[] = [];
+        const res1b = await driver1b.runTurn({
+          session: session1b,
+          promptText: "auto confirm schema drift",
+          onChunk: (d) => chunks1b.push(d),
+          onNotice: () => {},
+          signal: new AbortController().signal,
+        });
+        expect(chunks1b.length).toBe(0);
+        expect(res1b.status).toBe("schema_drift");
+        expect(initCalls1b).toBe(2); // Round 1 + auto-confirm on account 1 only
+        expect(fallbackCalls).toBe(0); // Never invoked fallbackDriver after Round 1 completed
+      }
+
+      // --- Fix 2: Isolated Ardia cookie verification via cookiesOverride ---
+      {
+        const seenCookiesDuringProbe: string[] = [];
+        let seenAuthHeader = "";
+        let jarDuringInFlightProbe: string[] = [];
+        let probeAttempt = 0;
+        let client2!: GeminiHttpClient;
+        client2 = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            const hdrs = new Headers(init?.headers);
+            if (url.includes("/override-test")) {
+              seenAuthHeader = hdrs.get("Authorization") ?? "";
+              return new Response("ok", {
+                status: 200,
+                headers: { "set-cookie": "LEAKED=should_not_persist; Domain=.google.com; Path=/" },
+              });
+            }
+            if (url.includes("/app")) {
+              probeAttempt += 1;
+              if (probeAttempt <= 2) {
+                return new Response("<html><title>Sign in - Google Accounts</title></html>", { status: 200 });
+              }
+              // 3rd /app call is the Ardia verification probe using cookiesOverride.
+              seenCookiesDuringProbe.push(hdrs.get("Cookie") ?? "");
+              jarDuringInFlightProbe = client2
+                .loadProfileCookies("iso")
+                .map((c) => `${c.name}=${c.value}`);
+              return new Response(appHtml, {
+                status: 200,
+                headers: { "set-cookie": "NID=verified_nid; Domain=.google.com; Path=/" },
+              });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        client2.saveProfileCookies("iso", [
+          { name: "__Secure-1PSID", value: "orig_jar_psid", domain: ".google.com" },
+        ]);
+
+        // Direct cookiesOverride test: uses override Cookie + Authorization, never mutates jar or disk.
+        const diskBefore = readFileSync(client2.cookieFilePath("iso"), "utf8");
+        await client2.request("iso", "https://gemini.google.com/override-test", {
+          includeSapisidAuth: true,
+          cookiesOverride: [
+            { name: "__Secure-1PSID", value: "override_psid", domain: ".google.com" },
+            { name: "SAPISID", value: "override_sapisid", domain: ".google.com" },
+          ],
+        });
+        expect(seenAuthHeader).toContain("SAPISIDHASH ");
+        expect(readFileSync(client2.cookieFilePath("iso"), "utf8")).toBe(diskBefore);
+        expect(client2.loadProfileCookies("iso").some((c) => c.name === "LEAKED")).toBe(false);
+
+        // BootstrapCache Ardia verification: in-flight jar stays untouched, then merges verified Set-Cookie & persists.
+        const bootstrap2 = new BootstrapCache(client2, 15 * 60 * 1000, {
+          ardiaProfile: "iso",
+          exportArdiaCookies: async () => [
+            { name: "__Secure-1PSID", value: "fresh_ardia_psid", domain: ".google.com" },
+          ],
+        });
+        const wiz2 = await bootstrap2.get({ id: "acc-iso", profile: "iso", user_index: 0 });
+        expect(wiz2.snlm0e).toBe("AJ_w4");
+        expect(seenCookiesDuringProbe[0]).toContain("__Secure-1PSID=fresh_ardia_psid");
+        expect(jarDuringInFlightProbe).toEqual(["__Secure-1PSID=orig_jar_psid"]);
+        const finalCookies = client2.loadProfileCookies("iso");
+        expect(finalCookies.find((c) => c.name === "__Secure-1PSID")?.value).toBe("fresh_ardia_psid");
+        expect(finalCookies.find((c) => c.name === "NID")?.value).toBe("verified_nid");
+      }
+
+      // --- Fix 3: Clear stale lastRotatedAtByProfile on missing disk lastRotatedAt & setProfileCookies ---
+      {
+        let rotHits = 0;
+        const clock = 1_700_000_000_000;
+        const client3 = new GeminiHttpClient({
+          cookiesDir: dir,
+          cookieRotationMode: "active",
+          nowImpl: () => clock,
+          fetchImpl: async (url) => {
+            if (url.includes("RotateCookiesPage")) {
+              return new Response(`<script>init('-1', 658, 0, 0, 600)</script>`, { status: 200 });
+            }
+            if (url.includes("RotateCookies")) {
+              rotHits += 1;
+              return new Response(`)]}'\n[["identity.hfcr", 600]]`, {
+                status: 200,
+                headers: { "set-cookie": `__Secure-1PSIDTS=ts-${rotHits}; Domain=.google.com; Path=/; Secure` },
+              });
+            }
+            return new Response("", { status: 200 });
+          },
+        });
+        client3.saveProfileCookies("stale", [
+          { name: "__Secure-1PSID", value: "p3", domain: ".google.com" },
+          { name: "SAPISID", value: "s3", domain: ".google.com" },
+        ]);
+        const r1 = await client3.rotateCookies("stale", { minIntervalSec: 600 });
+        expect(r1.skipped).toBeUndefined();
+        expect(rotHits).toBe(1);
+
+        // Overwrite disk file WITHOUT lastRotatedAt (simulating external import-cookies).
+        writeFileSync(
+          client3.cookieFilePath("stale"),
+          JSON.stringify({
+            profile: "stale",
+            updatedAt: new Date(clock + 1000).toISOString(),
+            cookies: [
+              { name: "__Secure-1PSID", value: "p3-new", domain: ".google.com" },
+              { name: "SAPISID", value: "s3-new", domain: ".google.com" },
+            ],
+          }),
+        );
+        client3.reloadProfileCookiesFromDisk("stale");
+        const r2 = await client3.rotateCookies("stale", { minIntervalSec: 600 });
+        expect(r2.skipped).toBeUndefined();
+        expect(rotHits).toBe(2);
+
+        // setProfileCookies replaces jar and clears lastRotatedAtByProfile so next rotate is not skipped.
+        client3.setProfileCookies(
+          "stale",
+          [
+            { name: "__Secure-1PSID", value: "p3-replaced", domain: ".google.com" },
+            { name: "SAPISID", value: "s3-replaced", domain: ".google.com" },
+          ],
+          true,
+        );
+        const diskPayload = JSON.parse(readFileSync(client3.cookieFilePath("stale"), "utf8")) as {
+          lastRotatedAt?: string;
+        };
+        expect(diskPayload.lastRotatedAt).toBeUndefined();
+        const r3 = await client3.rotateCookies("stale", { minIntervalSec: 600 });
+        expect(r3.skipped).toBeUndefined();
+        expect(rotHits).toBe(3);
+      }
+
+      // --- Fix 4: Merge Set-Cookie headers under post-redirect res.url hostname ---
+      {
+        const client4 = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async () => {
+            const res = new Response("redirected", {
+              status: 200,
+              headers: { "set-cookie": "GAPS=1:redirect_token; Path=/; Secure" },
+            });
+            Object.defineProperty(res, "url", { value: "https://accounts.google.com/CheckCookie" });
+            return res;
+          },
+        });
+        client4.setProfileCookies("redir", [{ name: "__Secure-1PSID", value: "v4", domain: ".google.com" }]);
+        await client4.request("redir", "https://gemini.google.com/app", { persistCookies: false });
+        const gaps = client4.loadProfileCookies("redir").find((c) => c.name === "GAPS");
+        expect(gaps?.value).toBe("1:redirect_token");
+        expect(gaps?.domain).toBe("accounts.google.com");
+      }
+
+      // --- Fix 5: Preserve submittedToGemini + cursor metadata on relay 1061 backoff abort & auth-retry bootstrap error ---
+      {
+        // 5a: Relay round 1061 backoff abort
+        const img1061 = join(dir, "w4-relay-1061.png");
+        writeFileSync(img1061, Buffer.from("PNG_W4_1061"));
+        const abort1061 = new AbortController();
+        let relay1061Round = 0;
+        const client5a = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+            if (url.includes("push.clients6.google.com/upload/session-w4-1061")) {
+              return new Response("/contrib_service/ttl_1d/w4_1061", { status: 200 });
+            }
+            if (url.includes("push.clients6.google.com/upload")) {
+              return new Response("", {
+                status: 200,
+                headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/session-w4-1061" },
+              });
+            }
+            if (url.includes("ProcessFile")) {
+              return new Response(
+                `)]}'\n\n${JSON.stringify([["wrb.fr", "ProcessFile", JSON.stringify([null, null, null, ["att_w4_1061"]]), null, null, null, "generic"]])}`,
+                { status: 200 },
+              );
+            }
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              relay1061Round += 1;
+              return new Response(`[["c","sid_w4_5a_${relay1061Round}"]]`, {
+                status: 200,
+                headers: { "x-http-session-id": `gsid_w4_5a_${relay1061Round}` },
+              });
+            }
+            if (url.includes("processSession") && init?.method === "POST") {
+              return new Response("", { status: 200 });
+            }
+            if (url.includes("processSession")) {
+              if (relay1061Round === 1) {
+                return new Response(makeChannelFrame("c_w4_1061", "r_1061", "rc_1061", "Round 1 ok"), {
+                  status: 200,
+                });
+              }
+              setTimeout(() => abort1061.abort(new Error("user cancelled during 1061 backoff")), 15);
+              return new Response(makeBardErrorFrame(1061), { status: 200 });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        client5a.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+        const bootstrap5a = new BootstrapCache(client5a);
+        const pool5a = new GeminiHttpPool([accounts[0]!], client5a, bootstrap5a, cfg.gemini_http);
+        const driver5a = new GeminiHttpDriver(client5a, bootstrap5a, pool5a, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+          retry1061DelayMs: 200,
+        });
+        const session5a = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfg });
+        session5a.queueToolImage(img1061, "screenshot", "hash-w4-1061");
+        const res5a = await driver5a.runTurn({
+          session: session5a,
+          promptText: "relay 1061 abort",
+          onChunk: () => {},
+          onNotice: () => {},
+          signal: abort1061.signal,
+        });
+        expect(res5a.status).toBe("cancelled");
+        expect(res5a.submittedToGemini).toBe(true);
+        expect(res5a.conversationUrl).toContain("w4_1061");
+        expect(res5a.cursorRid).toBe("r_1061");
+        expect(res5a.cursorRcid).toBe("rc_1061");
+
+        // 5b: Relay round auth-retry bootstrap error
+        const imgAuth = join(dir, "w4-relay-auth.png");
+        writeFileSync(imgAuth, Buffer.from("PNG_W4_AUTH"));
+        let appCalls5b = 0;
+        let sessionInit5b = 0;
+        const client5b = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            if (url.includes("/app")) {
+              appCalls5b += 1;
+              if (appCalls5b === 1) return new Response(appHtml, { status: 200 });
+              return new Response("<html><title>Sign in - Google Accounts</title></html>", { status: 200 });
+            }
+            if (url.includes("push.clients6.google.com/upload/session-w4-auth")) {
+              return new Response("/contrib_service/ttl_1d/w4_auth", { status: 200 });
+            }
+            if (url.includes("push.clients6.google.com/upload")) {
+              return new Response("", {
+                status: 200,
+                headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/session-w4-auth" },
+              });
+            }
+            if (url.includes("ProcessFile")) {
+              return new Response(
+                `)]}'\n\n${JSON.stringify([["wrb.fr", "ProcessFile", JSON.stringify([null, null, null, ["att_w4_auth"]]), null, null, null, "generic"]])}`,
+                { status: 200 },
+              );
+            }
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              sessionInit5b += 1;
+              if (sessionInit5b === 2) {
+                return new Response("Unauthorized", { status: 401 });
+              }
+              return new Response(`[["c","sid_w4_5b"]]`, {
+                status: 200,
+                headers: { "x-http-session-id": "gsid_w4_5b" },
+              });
+            }
+            if (url.includes("processSession") && init?.method === "POST") {
+              return new Response("", { status: 200 });
+            }
+            if (url.includes("processSession")) {
+              return new Response(makeChannelFrame("c_w4_auth", "r_auth", "rc_auth", "Round 1 auth ok"), {
+                status: 200,
+              });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        for (const acc of accounts) {
+          client5b.setProfileCookies(acc.profile, [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+        }
+        const bootstrap5b = new BootstrapCache(client5b, 15 * 60 * 1000, { ardiaProfile: "" });
+        const pool5b = new GeminiHttpPool(accounts, client5b, bootstrap5b, cfg.gemini_http);
+        const driver5b = new GeminiHttpDriver(client5b, bootstrap5b, pool5b, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        const session5b = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+        session5b.queueToolImage(imgAuth, "screenshot", "hash-w4-auth");
+        const res5b = await driver5b.runTurn({
+          session: session5b,
+          promptText: "relay auth bootstrap error",
+          onChunk: () => {},
+          onNotice: () => {},
+          signal: new AbortController().signal,
+        });
+        expect(res5b.status).toBe("error");
+        expect(res5b.submittedToGemini).toBe(true);
+        expect(res5b.conversationUrl).toContain("w4_auth");
+        expect(res5b.cursorRid).toBe("r_auth");
+        expect(res5b.cursorRcid).toBe("rc_auth");
+        expect(sessionInit5b).toBe(2); // Did not rotate to second account
+      }
+
+      // --- Fix 6: Abort during channel.open(signal) before channel.send() reports submittedToGemini: false ---
+      {
+        const abortOpen = new AbortController();
+        const client6 = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url) => {
+            if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              abortOpen.abort(new Error("aborted during channel.open"));
+              throw abortOpen.signal.reason;
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        client6.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+        const bootstrap6 = new BootstrapCache(client6);
+        const pool6 = new GeminiHttpPool([accounts[0]!], client6, bootstrap6, cfg.gemini_http);
+        const driver6 = new GeminiHttpDriver(client6, bootstrap6, pool6, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        const session6 = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfg });
+        const res6 = await driver6.runTurn({
+          session: session6,
+          promptText: "abort during channel open",
+          onChunk: () => {},
+          onNotice: () => {},
+          signal: abortOpen.signal,
+        });
+        expect(res6.status).toBe("cancelled");
+        expect(res6.submittedToGemini).toBe(false);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

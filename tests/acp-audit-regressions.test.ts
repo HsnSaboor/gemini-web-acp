@@ -1159,4 +1159,77 @@ describe("Track 2 S-tier audit regressions", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Wave 4 Track 2: /compact rejects rate_limited, schema_drift, and sandbox_full without wiping history or slots", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-w4-compact-"));
+    const db = new TelemetryDB(join(dir, "telemetry.db"));
+    try {
+      const cfg = defaultConfig("sec");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+      let nextStatus: "rate_limited" | "schema_drift" | "sandbox_full" = "rate_limited";
+      let releaseTabCalls = 0;
+      const out: Array<Record<string, unknown>> = [];
+      const acp = new AcpServer({
+        config: cfg,
+        telemetry: db,
+        executor: {
+          runTurn: async () => ({
+            text: `Simulated ${nextStatus} failure message`,
+            accountId: "mualim-pro",
+            accountTier: "pro",
+            status: nextStatus,
+            driver: "http_utls",
+          }),
+          releaseTab: async () => {
+            releaseTabCalls += 1;
+          },
+        },
+        writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+      });
+
+      await acp.handleMessage({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir } });
+      const sid = ((out.find((m) => m.id === 1) as { result?: { sessionId?: string } })?.result?.sessionId)!;
+      const session = acp.getSession(sid)!;
+      session.hasSentFirstTurn = true;
+      session.conversationUrl = "https://gemini.google.com/u/1/app/keep-me";
+      session.conversationSlots.set("chat", {
+        interactionMode: "chat",
+        accountId: "mualim-pro",
+        conversationUrl: "https://gemini.google.com/u/1/app/keep-me",
+        lastSyncedMessageId: 0,
+      });
+      db.upsertConversationSlot({
+        session_id: sid,
+        interaction_mode: "chat",
+        account_id: "mualim-pro",
+        conversation_url: "https://gemini.google.com/u/1/app/keep-me",
+        last_synced_message_id: 0,
+      });
+      db.recordSessionMessage({ session_id: sid, role: "user", content: "Important prior user message" });
+      db.recordSessionMessage({ session_id: sid, role: "assistant", content: "Important prior assistant reply" });
+
+      for (const [idx, status] of (["rate_limited", "schema_drift", "sandbox_full"] as const).entries()) {
+        nextStatus = status;
+        const reqId = 10 + idx;
+        await acp.handleMessage({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "session/prompt",
+          params: { sessionId: sid, prompt: [{ type: "text", text: "/compact" }] },
+        });
+        const msgs = db.getSessionMessages(sid);
+        expect(msgs.length).toBe(2);
+        expect(msgs[0]?.content).toBe("Important prior user message");
+        expect(db.getConversationSlots(sid).length).toBe(1);
+        expect(session.conversationUrl).toBe("https://gemini.google.com/u/1/app/keep-me");
+        expect(session.pendingCompactionSummary).toBeNull();
+      }
+      expect(releaseTabCalls).toBe(0);
+      await acp.shutdown();
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

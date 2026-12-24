@@ -28,18 +28,14 @@ const SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{15,}|npm_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED_TOKEN]"],
 ];
 
-const CMD_PREFIX = String.raw`(?:^|[;&|\n]\s*)(?:(?:sudo|command|env|nohup|time)\s+)*(?:\\|(?:\/usr)?\/bin\/)?`;
-
 const CATASTROPHIC_BASH_PATTERNS: readonly [RegExp, string][] = [
   // Classic bash fork bomb
   [/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, "fork bomb"],
-  // Filesystem format or raw block-device overwrite
-  [new RegExp(`${CMD_PREFIX}mkfs(?:\\.[a-z0-9]+)?\\b`, "m"), "mkfs filesystem format"],
-  [new RegExp(`${CMD_PREFIX}dd\\b[^;&|\\n]*\\bof=\\/dev\\/(?:sd[a-z]|nvme\\d+n\\d+|hd[a-z]|vd[a-z]|mmcblk\\d+|disk\\d+)`, "m"), "raw block device overwrite via dd"],
-  [/>\s*\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|mmcblk\d+)/, "raw block device redirect"],
-  // Recursive world-writable chmod on root
-  [new RegExp(`${CMD_PREFIX}chmod\\s+(?:-[a-zA-Z]*R[a-zA-Z]*|--recursive)\\s+777\\s+["']?\\/(?:\\*)?["']?(?:\\s|$|[;&|\\n])`, "m"), "recursive chmod 777 on /"],
+  // Raw block-device redirect
+  [/>\s*\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|mmcblk\d+|disk\d+)/, "raw block device redirect"],
 ];
+
+const RAW_BLOCK_DEVICE_RE = /^\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|mmcblk\d+|disk\d+)/;
 
 function stripQuotes(token: string): string {
   if (token.length >= 2 && ((token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'")))) {
@@ -85,84 +81,135 @@ const ENV_VALUE_FLAGS = new Set([
   "--split-string",
 ]);
 
-function hasCatastrophicRm(command: string): boolean {
+function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | null {
+  const tokens = seg.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx += 1;
+      continue;
+    }
+    if (tok === "sudo" || tok === "command" || tok === "env" || tok === "nohup" || tok === "time") {
+      const wrapper = tok;
+      idx += 1;
+      // Skip wrapper flags/env assignments like `env FOO=1`, `sudo -u root`, or `env -u HOME`
+      while (idx < tokens.length) {
+        const flag = tokens[idx]!;
+        if (flag === "--") {
+          idx += 1;
+          break;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(flag)) {
+          idx += 1;
+          continue;
+        }
+        if (flag.startsWith("-")) {
+          const takesArg =
+            !flag.includes("=") &&
+            ((wrapper === "sudo" && SUDO_VALUE_FLAGS.has(flag)) ||
+              (wrapper === "env" && ENV_VALUE_FLAGS.has(flag)));
+          idx += takesArg ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+  const cmdTok = tokens[idx];
+  if (!cmdTok) return null;
+  const cmd = cmdTok.replace(/^\\/, "").replace(/^\/(?:usr\/)?s?bin\//, "");
+  return { cmd, args: tokens.slice(idx + 1) };
+}
+
+function detectCatastrophicCommand(command: string): string | null {
   const segments = command.split(/[;&|\n]+/);
   for (const rawSeg of segments) {
     const seg = rawSeg.trim();
     if (!seg) continue;
-    const tokens = seg.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
-    let idx = 0;
-    while (idx < tokens.length) {
-      const tok = tokens[idx]!;
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
-        idx += 1;
-        continue;
-      }
-      if (tok === "sudo" || tok === "command" || tok === "env" || tok === "nohup" || tok === "time") {
-        const wrapper = tok;
-        idx += 1;
-        // Skip wrapper flags/env assignments like `env FOO=1`, `sudo -u root`, or `env -u HOME`
-        while (idx < tokens.length) {
-          const flag = tokens[idx]!;
-          if (flag === "--") {
-            idx += 1;
-            break;
-          }
-          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(flag)) {
-            idx += 1;
-            continue;
-          }
-          if (flag.startsWith("-")) {
-            const takesArg =
-              !flag.includes("=") &&
-              ((wrapper === "sudo" && SUDO_VALUE_FLAGS.has(flag)) ||
-                (wrapper === "env" && ENV_VALUE_FLAGS.has(flag)));
-            idx += takesArg ? 2 : 1;
-            continue;
-          }
-          break;
-        }
-        continue;
-      }
-      break;
-    }
-    const cmdTok = tokens[idx];
-    if (!cmdTok) continue;
-    const normalizedCmd = cmdTok.replace(/^\\/, "").replace(/^\/(?:usr\/)?bin\//, "");
-    if (normalizedCmd !== "rm") continue;
+    const unwrapped = unwrapCommandTokens(seg);
+    if (!unwrapped) continue;
+    const { cmd, args } = unwrapped;
 
-    let hasRecursive = false;
-    let hasForce = false;
-    let endOfFlags = false;
-    const targets: string[] = [];
-    for (let i = idx + 1; i < tokens.length; i += 1) {
-      const t = tokens[i]!;
-      if (!endOfFlags && t === "--") {
-        endOfFlags = true;
-        continue;
+    if (cmd === "rm") {
+      let hasRecursive = false;
+      let hasForce = false;
+      let endOfFlags = false;
+      const targets: string[] = [];
+      for (const t of args) {
+        if (!endOfFlags && t === "--") {
+          endOfFlags = true;
+          continue;
+        }
+        if (!endOfFlags && t.startsWith("--")) {
+          if (t === "--recursive") hasRecursive = true;
+          else if (t === "--force") hasForce = true;
+          continue;
+        }
+        if (!endOfFlags && t.startsWith("-") && t.length > 1) {
+          if (/[rR]/.test(t)) hasRecursive = true;
+          if (/f/.test(t)) hasForce = true;
+          continue;
+        }
+        targets.push(t);
       }
-      if (!endOfFlags && t.startsWith("--")) {
-        if (t === "--recursive") hasRecursive = true;
-        else if (t === "--force") hasForce = true;
-        continue;
+      if (hasRecursive && hasForce && targets.some(isDangerousRmTarget)) {
+        return "destructive rm targeting root or home directory";
       }
-      if (!endOfFlags && t.startsWith("-") && t.length > 1) {
-        if (/[rR]/.test(t)) hasRecursive = true;
-        if (/f/.test(t)) hasForce = true;
-        continue;
-      }
-      targets.push(t);
+      continue;
     }
-    if (hasRecursive && hasForce && targets.some(isDangerousRmTarget)) {
-      return true;
+
+    if (/^mkfs(?:\.[a-z0-9]+)?$/i.test(cmd)) {
+      return "mkfs filesystem format";
+    }
+
+    if (cmd === "dd") {
+      for (const t of args) {
+        const unquoted = stripQuotes(t);
+        if (unquoted.startsWith("of=")) {
+          const target = stripQuotes(unquoted.slice(3));
+          if (RAW_BLOCK_DEVICE_RE.test(target)) {
+            return "raw block device overwrite via dd";
+          }
+        }
+      }
+      continue;
+    }
+
+    if (cmd === "chmod") {
+      let hasRecursive = false;
+      let endOfFlags = false;
+      const positional: string[] = [];
+      for (const t of args) {
+        if (!endOfFlags && t === "--") {
+          endOfFlags = true;
+          continue;
+        }
+        if (!endOfFlags && t.startsWith("--")) {
+          if (t === "--recursive") hasRecursive = true;
+          continue;
+        }
+        if (!endOfFlags && t.startsWith("-") && t.length > 1) {
+          if (/R/.test(t)) hasRecursive = true;
+          continue;
+        }
+        positional.push(stripQuotes(t));
+      }
+      const [mode, ...targets] = positional;
+      if (hasRecursive && (mode === "777" || mode === "0777") && targets.some((t) => /^\/\*?$/.test(t))) {
+        return "recursive chmod 777 on /";
+      }
     }
   }
-  return false;
+  return null;
 }
 
 export function assertSafeBashCommand(command: string): void {
-  if (hasCatastrophicRm(command)) {
-    throw new Error("Blocked catastrophic bash command (destructive rm targeting root or home directory)");
+  const tokenReason = detectCatastrophicCommand(command);
+  if (tokenReason) {
+    throw new Error(`Blocked catastrophic bash command (${tokenReason})`);
   }
   for (const [re, reason] of CATASTROPHIC_BASH_PATTERNS) {
     if (re.test(command)) {
@@ -223,6 +270,49 @@ export function assertPathAllowed(filePath: string, cwd: string, allowlist: stri
   if (isProtectedPath(filePath, cwd, allowlist)) {
     throw new Error(`Access blocked for protected path: ${filePath}`);
   }
+}
+
+const PROTECTED_GLOB_SEGMENT_RE =
+  /(?:^|\/)(?:\.git|\.ssh|\.aws)(?:\/|$)|(?:^|\/)\.config\/gemini-web-acp(?:\/|$)|(?:^|\/)gemini-web-acp\/(?:config\.json|cookies)(?:\/|$|\*|\?)|(?:^|\/)(?:\.npmrc|\.pypirc)(?:\/|$|\*|\?)|(?:^|\/)(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|secrets\.json)(?:$|\*|\?)|(?:^|\/)[^/]*\.(?:pem|key|p12|pfx)$/i;
+
+const SAFE_ENV_FILENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
+
+function expandSimpleBraces(pattern: string, maxVariants = 64): string[] {
+  const results = [pattern];
+  for (let i = 0; i < results.length && results.length < maxVariants; i += 1) {
+    const cur = results[i]!;
+    const match = cur.match(/\{([^{}]+)\}/);
+    if (!match || match.index === undefined) continue;
+    const parts = match[1]!.split(",");
+    if (parts.length <= 1) continue;
+    const prefix = cur.slice(0, match.index);
+    const suffix = cur.slice(match.index + match[0].length);
+    const expanded = parts
+      .slice(0, maxVariants - results.length + 1)
+      .map((p) => `${prefix}${p}${suffix}`);
+    results.splice(i, 1, ...expanded);
+    i -= 1;
+  }
+  return results;
+}
+
+function isProtectedGlobVariant(variant: string): boolean {
+  const norm = variant.replaceAll("\\", "/").trim();
+  if (!norm) return false;
+  if (PROTECTED_GLOB_SEGMENT_RE.test(norm)) return true;
+  for (const seg of norm.split("/")) {
+    const lower = seg.toLowerCase();
+    if (!lower) continue;
+    if (SAFE_ENV_FILENAMES.has(lower)) continue;
+    if (/^\.env(?:\.|$|\*|\?|\[)/.test(lower)) return true;
+  }
+  return false;
+}
+
+export function isProtectedGlob(glob: string): boolean {
+  const trimmed = glob.trim();
+  if (!trimmed) return false;
+  return expandSimpleBraces(trimmed).some(isProtectedGlobVariant);
 }
 
 export function redactSecrets(text: string): string {

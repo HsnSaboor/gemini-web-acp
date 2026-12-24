@@ -1,5 +1,5 @@
 import type { AccountEntry } from "../config.ts";
-import type { GeminiHttpClient, StoredCookie } from "./client.ts";
+import { applySetCookies, extractSetCookies, type GeminiHttpClient, type StoredCookie } from "./client.ts";
 
 export interface WizGlobalData {
   snlm0e: string;
@@ -148,11 +148,12 @@ export class BootstrapCache {
       );
     }
     const url = `https://gemini.google.com/u/${account.user_index}/app`;
-    const loadPage = async (persistCookies = true) => {
+    const loadPage = async (opts?: { persistCookies?: boolean; cookiesOverride?: StoredCookie[] }) => {
       const res = await this.client.request(account.profile, url, {
         method: "GET",
         redirect: "follow",
-        persistCookies,
+        persistCookies: opts?.persistCookies ?? true,
+        ...(opts?.cookiesOverride !== undefined ? { cookiesOverride: opts.cookiesOverride } : {}),
         extraHeaders: {
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         },
@@ -175,8 +176,8 @@ export class BootstrapCache {
       }
       // 2. Refresh the profile from the live Ardia browser session when cookies are stale/expired.
       //    Only run when ardiaProfile matches account.profile (or "*"), with a per-profile cooldown
-      //    so a dead session cannot stampede Ardia. Load into memory first and persist to disk ONLY
-      //    after loadPage() verifies valid WIZ_global_data.
+      //    so a dead session cannot stampede Ardia. Verify fresh cookies in isolation via
+      //    cookiesOverride so this.jars and disk remain untouched if verification fails.
       const ardiaAllowed =
         Boolean(this.ardiaProfile) &&
         (this.ardiaProfile === "*" || this.ardiaProfile === account.profile);
@@ -188,27 +189,25 @@ export class BootstrapCache {
             ? await this.exportArdiaCookies()
             : await (await import("../browser/ardia-fallback.ts")).exportArdiaCookies();
           if (fresh.length > 0) {
-            const prevCookies = [...this.client.loadProfileCookies(account.profile)];
-            let verified = false;
-            this.client.setProfileCookies(account.profile, fresh, false);
-            try {
-              next = await loadPage(false);
-              if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
-                const parsed = parseWizGlobalData(next.html, account.user_index);
-                if (parsed) {
-                  verified = true;
-                  const verifiedCookies = this.client.loadProfileCookies(account.profile);
-                  this.client.setProfileCookies(
-                    account.profile,
-                    verifiedCookies.length > 0 ? verifiedCookies : fresh,
-                    true,
-                  );
-                  return { ...next, parsed };
+            next = await loadPage({ persistCookies: false, cookiesOverride: fresh });
+            if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
+              const parsed = parseWizGlobalData(next.html, account.user_index);
+              if (parsed) {
+                let responseHost = new URL(url).hostname;
+                if (next.res.url) {
+                  try {
+                    responseHost = new URL(next.res.url).hostname || responseHost;
+                  } catch {
+                    // keep fallback host
+                  }
                 }
-              }
-            } finally {
-              if (!verified) {
-                this.client.setProfileCookies(account.profile, prevCookies, false);
+                const setCookies = extractSetCookies(next.res);
+                const verifiedCookies =
+                  setCookies.length > 0
+                    ? applySetCookies(fresh, setCookies, responseHost).cookies
+                    : [...fresh];
+                this.client.setProfileCookies(account.profile, verifiedCookies, true);
+                return { ...next, parsed };
               }
             }
           }

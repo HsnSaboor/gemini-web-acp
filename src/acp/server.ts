@@ -999,8 +999,10 @@ export class AcpServer {
           });
           return;
         }
-        if (!summary || sumResult.status === "error") {
-          throw new Error(sumResult.errorMessage || "Compaction summary failed");
+        if (!summary || (sumResult.status !== "ok" && sumResult.status !== "downgraded")) {
+          throw new Error(
+            sumResult.errorMessage || summary || `Compaction summary failed (${sumResult.status})`,
+          );
         }
         const textOutputTokens = countTokens(summary);
         const thoughtTokens = countTokens(turn.thoughtChunks.join(""));
