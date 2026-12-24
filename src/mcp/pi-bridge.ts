@@ -65,17 +65,30 @@ export function redactUriCredentials(uri: string): string {
   return redactSecrets(withoutCreds);
 }
 
-function redactStructuredValue(val: unknown, seen = new WeakSet<object>()): unknown {
-  if (typeof val === "string") return redactSecrets(val);
+function redactStructuredValue(val: unknown, seen = new WeakMap<object, unknown>()): unknown {
+  if (typeof val === "string") return redactUriCredentials(redactSecrets(val));
   if (!val || typeof val !== "object") return val;
-  if (seen.has(val)) return val;
-  seen.add(val);
+  if (seen.has(val)) return seen.get(val);
   if (Array.isArray(val)) {
-    return val.map((item) => redactStructuredValue(item, seen));
+    const out: unknown[] = [];
+    seen.set(val, out);
+    for (const item of val) out.push(redactStructuredValue(item, seen));
+    return out;
   }
   const out: Record<string, unknown> = {};
+  seen.set(val, out);
+  const SENSITIVE_KEY_RE = /^(?:secret|cookie|cookies|access_?token|refresh_?token|session_?token|id_?token|api_?key|client_?secret|password|passwd|auth_?token|private_?key|bearer_?token|token)$/i;
   for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-    out[k] = redactStructuredValue(v, seen);
+    if (typeof v === "string") {
+      const redacted = redactUriCredentials(redactSecrets(v));
+      if (redacted === v && SENSITIVE_KEY_RE.test(k) && v.trim().length > 0 && !/^\[REDACTED/.test(v)) {
+        out[k] = "[REDACTED_SECRET]";
+      } else {
+        out[k] = redacted;
+      }
+    } else {
+      out[k] = redactStructuredValue(v, seen);
+    }
   }
   return out;
 }

@@ -289,7 +289,8 @@ function resolveCanonicalPath(filePath: string, cwd?: string, depth = 0): string
 function matchesProtected(absPosix: string): boolean {
   const base = basename(absPosix).toLowerCase();
   if (base === ".env.example" || base === ".env.sample" || base === ".env.template") {
-    return false;
+    const parentProbe = absPosix.slice(0, absPosix.length - base.length) + "safe";
+    return PROTECTED_PATH_RE.test(parentProbe);
   }
   if (PROTECTED_BASENAMES.has(base)) return true;
   return PROTECTED_PATH_RE.test(absPosix);
