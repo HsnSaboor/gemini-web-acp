@@ -1004,6 +1004,11 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(() => assertSafeBashCommand("env -uHOME_u rm -rf /")).toThrow(/catastrophic/i);
     expect(() => assertSafeBashCommand("env -C/tmp/u rm -rf /")).toThrow(/catastrophic/i);
     expect(() => assertSafeBashCommand("sudo -uroot echo safe")).not.toThrow();
+
+    // Wave 9 Track 3: env -u/-C values containing 'S' must NOT trigger -S split-string expansion
+    expect(() => assertSafeBashCommand("env -uSfoo rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("env -CSfoo rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("env -uSfoo echo safe")).not.toThrow();
   });
 
   test("Wave 7 Track 3: codemode blocks destructive execution after permission resolves post-abort, and wrapPiTool honors aborted signal", async () => {

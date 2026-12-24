@@ -313,8 +313,11 @@ export function conversationUrlFromCid(userIndex: number, cid: string): string {
 }
 
 export function isRateLimitText(text: string): boolean {
-  return /(?:you['’]ve reached (?:your|a) (?:limit|usage limit)|rate limit exceeded|quota exceeded|try again later|too many requests)/i.test(
-    text,
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 350) return false;
+  if (trimmed.includes("```") || /^#{1,6}\s/m.test(trimmed)) return false;
+  return /^(?:sorry,?\s+)?(?:you(?:'ve|’ve| have) reached (?:your|a|the) (?:[\w\s-]{0,30})?(?:limit|usage limit)|rate limit exceeded|quota exceeded|too many requests)\b/i.test(
+    trimmed,
   );
 }
 
@@ -1039,7 +1042,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             sawActionCard = true;
           } else {
             cleanFrameText = sanitizeGeminiMarkdown(frame.text);
-            if (isRateLimitText(cleanFrameText)) {
+            if (!hasEmittedAnswerText && isRateLimitText(cleanFrameText)) {
               roundText = cleanFrameText;
               abortStreamEarly = true;
               return false;
@@ -1387,7 +1390,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         };
       }
 
-      if (isRateLimitText(roundText) || limitNotice) {
+      if ((!hasEmittedAnswerText && isRateLimitText(roundText)) || limitNotice) {
         const snap = await this.pool.captureAccountUsage(account, "rate_limit");
         if (!this.pool.isCooledDown(account.id)) {
           this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);

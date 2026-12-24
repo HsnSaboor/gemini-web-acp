@@ -323,9 +323,13 @@ class StdioMcpClient implements McpClientTransport {
     this.proc = proc;
     this.ownProcessGroup = HAS_SETSID;
 
+    let stdoutReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let stderrReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
     const readStdout = async () => {
       if (!proc.stdout || typeof proc.stdout === "number") return;
       const reader = proc.stdout.getReader();
+      stdoutReader = reader;
       const decoder = new TextDecoder();
       let buf = "";
       try {
@@ -368,6 +372,7 @@ class StdioMcpClient implements McpClientTransport {
       } catch {
         // Stream closed.
       } finally {
+        if (stdoutReader === reader) stdoutReader = null;
         reader.releaseLock();
       }
     };
@@ -375,6 +380,7 @@ class StdioMcpClient implements McpClientTransport {
     const drainStderr = async () => {
       if (!proc.stderr || typeof proc.stderr === "number") return;
       const reader = proc.stderr.getReader();
+      stderrReader = reader;
       const decoder = new TextDecoder();
       try {
         while (true) {
@@ -390,6 +396,7 @@ class StdioMcpClient implements McpClientTransport {
       } catch {
         // Ignore.
       } finally {
+        if (stderrReader === reader) stderrReader = null;
         reader.releaseLock();
       }
     };
@@ -397,7 +404,20 @@ class StdioMcpClient implements McpClientTransport {
     this.stderrRing = "";
     const stdoutDone = readStdout();
     const stderrDone = drainStderr();
-    void Promise.all([stdoutDone, stderrDone, proc.exited]).then(([, , code]) => {
+    void proc.exited.then(async (code) => {
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        Promise.all([stdoutDone, stderrDone]),
+        new Promise<void>((resolve) => {
+          drainTimer = setTimeout(() => {
+            void stdoutReader?.cancel().catch(() => {});
+            void stderrReader?.cancel().catch(() => {});
+            resolve();
+          }, 500);
+          drainTimer.unref?.();
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
       if (this.proc === proc) {
         this.proc = null;
         this.initialized = false;

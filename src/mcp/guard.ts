@@ -109,7 +109,8 @@ function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | nul
         if (wrapper === "env" && splitExpansions < 4) {
           let splitPayload: string | null = null;
           let consumed = 0;
-          const bundledShortS = /^-[A-Za-z]*S(.*)$/.exec(flag);
+          // Match -S only when no preceding short flag in the bundle takes a value (-u, -C).
+          const bundledShortS = /^-[a-tv-zABD-RT-Z]*S(.*)$/.exec(flag);
           if (flag === "--split-string" || (bundledShortS && bundledShortS[1] === "")) {
             if (idx + 1 < tokens.length) {
               splitPayload = stripQuotes(tokens[idx + 1]!);

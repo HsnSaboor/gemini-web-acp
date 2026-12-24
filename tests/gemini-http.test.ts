@@ -4465,6 +4465,22 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         expect(sessionW8.pendingHandoffReason).toBe("mode_switch");
         driverW8.dispose();
       }
+
+      // 10. Wave 9 Track 1: isRateLimitText ignores normal answers quoting rate-limit phrases or markdown/code
+      {
+        const { isRateLimitText } = await import("../src/gemini-http/stream.ts");
+        expect(isRateLimitText("You have reached your usage limit for Gemini Pro. Please try again later.")).toBe(true);
+        expect(isRateLimitText("You've reached a limit. Please try again later.")).toBe(true);
+        expect(isRateLimitText("Rate limit exceeded. Try again later.")).toBe(true);
+        expect(
+          isRateLimitText(
+            "### Findings\n`isRateLimitText(text)` runs an unanchored regex (`you['’]ve reached your limit|rate limit exceeded|try again later`)",
+          ),
+        ).toBe(false);
+        expect(
+          isRateLimitText("To handle HTTP 429, display a friendly message asking the user to try again later."),
+        ).toBe(false);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
