@@ -1155,7 +1155,7 @@ export class TelemetryDB {
     return this.db.transaction(() => {
       const turnsStmt = this.db.prepare(`
         SELECT
-          id, turn_uuid, session_id, account_id, account_tier, interaction_mode, thinking_level,
+          id, turn_uuid, session_id, account_id, account_tier, account_billing_kind, interaction_mode, thinking_level,
           requested_model, observed_model, prompt_tokens, mcp_result_tokens,
           text_output_tokens, mcp_call_tokens, total_output_tokens, mcp_call_count,
           latency_ms, status, created_at, usage_weekly_delta_pct, tokenizer_id
@@ -1200,6 +1200,7 @@ export class TelemetryDB {
           session_id: string;
           account_id: string;
           account_tier: AccountTier;
+          account_billing_kind: string | null;
           interaction_mode: InteractionMode;
           thinking_level: string;
           requested_model: string;
@@ -1238,7 +1239,7 @@ export class TelemetryDB {
               observed_model: t.observed_model,
               requested_model: t.requested_model,
               account_tier: t.account_tier,
-              account_billing_kind: billingKindOverride,
+              account_billing_kind: billingKindOverride ?? t.account_billing_kind ?? undefined,
               thinking_level: t.thinking_level,
               prompt_tokens: t.prompt_tokens,
               mcp_result_tokens: t.mcp_result_tokens,

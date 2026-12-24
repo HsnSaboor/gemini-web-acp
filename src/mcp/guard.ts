@@ -130,14 +130,20 @@ function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | nul
           }
         }
         if (flag.startsWith("-")) {
-          const shortFlag =
-            flag.length > 2 && !flag.startsWith("--") && !flag.includes("=")
-              ? `-${flag.slice(-1)}`
-              : flag;
-          const takesArg =
-            !flag.includes("=") &&
-            ((wrapper === "sudo" && (SUDO_VALUE_FLAGS.has(flag) || SUDO_VALUE_FLAGS.has(shortFlag))) ||
-              (wrapper === "env" && (ENV_VALUE_FLAGS.has(flag) || ENV_VALUE_FLAGS.has(shortFlag))));
+          const valueFlags = wrapper === "sudo" ? SUDO_VALUE_FLAGS : wrapper === "env" ? ENV_VALUE_FLAGS : null;
+          let takesArg = false;
+          if (valueFlags && !flag.includes("=")) {
+            if (flag.startsWith("--") || flag.length === 2) {
+              takesArg = valueFlags.has(flag);
+            } else {
+              for (let c = 1; c < flag.length; c += 1) {
+                if (valueFlags.has(`-${flag[c]}`)) {
+                  takesArg = c === flag.length - 1;
+                  break;
+                }
+              }
+            }
+          }
           idx += takesArg ? 2 : 1;
           continue;
         }

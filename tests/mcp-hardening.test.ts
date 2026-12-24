@@ -996,6 +996,14 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(isProtectedGlob("[a-z]/[.x]env")).toBe(true);
     expect(isProtectedGlob("src/[0-9]*/[._]npmrc")).toBe(true);
     expect(isProtectedGlob("[a-z]/src/[0-9]*.ts")).toBe(false);
+
+    // Wave 8 Track 3: attached inline short-flag values must NOT skip the next command token
+    expect(() => assertSafeBashCommand("sudo -uroot rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("sudo -groot rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("sudo -uuser rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("env -uHOME_u rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("env -C/tmp/u rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("sudo -uroot echo safe")).not.toThrow();
   });
 
   test("Wave 7 Track 3: codemode blocks destructive execution after permission resolves post-abort, and wrapPiTool honors aborted signal", async () => {
@@ -1054,6 +1062,26 @@ for await (const chunk of Bun.stdin.stream()) {
       );
       expect(piRes.isError).toBe(true);
       expect(existsSync(targetFile)).toBe(false);
+
+      // Wave 8 Track 3: already-aborted signal must NOT execute synchronous prefix of codemode script
+      destructiveExecuted = false;
+      const preAbortedRes = await cm.execute(
+        { code: `return await tools.write({ path: "b.txt", content: "hi" });`, timeout_ms: 5000 },
+        {
+          cwd: dir,
+          sessionId: "sess-w8-preabort",
+          delegationDepth: 0,
+          signal: abortedAc.signal,
+        },
+      );
+      expect(preAbortedRes.isError).toBe(true);
+      expect(destructiveExecuted).toBe(false);
+
+      // Wave 8 Track 3: StreamableHttpMcpClient.ensureInitialized with already-aborted signal aborts without connecting
+      const httpClient = new StreamableHttpMcpClient({
+        url: "http://127.0.0.1:1/mcp",
+      });
+      await expect(httpClient.ensureInitialized(500, abortedAc.signal)).rejects.toThrow(/abort/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

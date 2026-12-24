@@ -134,6 +134,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
     async execute(args: Record<string, unknown>, ctx: ToolExecContext): Promise<McpToolResult> {
       const code = typeof args.code === "string" ? args.code : "";
       if (!code.trim()) return textResult("Error: 'code' is required", true);
+      if (ctx.signal?.aborted) return textResult("codemode error: codemode aborted", true);
 
       const timeoutMs =
         typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)

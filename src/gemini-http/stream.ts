@@ -388,7 +388,7 @@ export interface ChannelTimeoutOptions {
   maxConsecutiveIdleTimeouts?: number;
   requestTimeoutMs?: number;
   retry1061DelayMs?: number;
-  botGuardSolver?: Pick<BotGuardSolver, "getToken">;
+  botGuardSolver?: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose">>;
 }
 
 interface ActiveRoundHandle {
@@ -406,7 +406,7 @@ export class GeminiHttpDriver implements PromptExecutor {
   private readonly activeRounds = new Map<string, ActiveRoundHandle>();
   private readonly fallbackDriver: ArdiaFallbackDriver | null;
   private readonly channelOptions: Omit<ChannelTimeoutOptions, "botGuardSolver">;
-  private readonly botGuardSolver: Pick<BotGuardSolver, "getToken">;
+  private readonly botGuardSolver: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose">>;
   private calibration: DevmodeCalibration | null;
 
   constructor(
@@ -583,6 +583,15 @@ export class GeminiHttpDriver implements PromptExecutor {
     let lastError = "";
     for (let idx = 0; idx < candidates.length; idx += 1) {
       const account = candidates[idx]!;
+      if (params.signal.aborted) {
+        return finalizeTurnResult({
+          text: "Turn cancelled.",
+          accountId: session.assignedAccountId ?? account.id,
+          accountTier: account.tier,
+          status: "cancelled",
+          driver: "http_utls",
+        });
+      }
       let emittedOutput = false;
       const trackedParams = {
         ...params,
@@ -832,6 +841,15 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
     }
     if (!uploadedAttachments.ok) {
+      if (signal.aborted) {
+        return {
+          text: "Turn cancelled.",
+          accountId: account.id,
+          accountTier: account.tier,
+          status: "cancelled",
+          driver: "http_utls",
+        };
+      }
       if (isUploadAuthError(uploadedAttachments.err)) {
         this.pool.markAuthFailed(account.id);
       }
@@ -1003,6 +1021,32 @@ export class GeminiHttpDriver implements PromptExecutor {
         accumulatedText && roundText ? `${accumulatedText}\n\n${roundText}` : accumulatedText || roundText;
 
       const consumeFrame = (frame: ParsedStreamFrame): boolean => {
+        if (frame.title) roundTitle = frame.title;
+        if (frame.modelHash) roundModelHash = frame.modelHash;
+        if (frame.modelName) roundModelName = frame.modelName;
+        if (frame.limitNotice) limitNotice = frame.limitNotice;
+        if (frame.confirmCardError) parseError = frame.confirmCardError;
+
+        // Abort immediately on model mismatch before persisting slot or streaming downgraded text.
+        if (roundModelHash && roundModelHash !== modelHash) {
+          abortStreamEarly = true;
+          return false;
+        }
+
+        let cleanFrameText: string | null = null;
+        if (frame.text) {
+          if (isActionCardContentUrl(frame.text)) {
+            sawActionCard = true;
+          } else {
+            cleanFrameText = sanitizeGeminiMarkdown(frame.text);
+            if (isRateLimitText(cleanFrameText)) {
+              roundText = cleanFrameText;
+              abortStreamEarly = true;
+              return false;
+            }
+          }
+        }
+
         const prevCid = roundCursor?.cid ?? "";
         const prevRid = roundCursor?.rid ?? "";
         const prevRcid = roundCursor?.rcid ?? "";
@@ -1022,6 +1066,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           };
         }
         if (
+          !limitNotice &&
           roundCursor?.cid &&
           (!notifiedCursorState ||
             roundCursor.cid !== prevCid ||
@@ -1043,17 +1088,6 @@ export class GeminiHttpDriver implements PromptExecutor {
           });
           params.onStateChange?.();
         }
-        if (frame.title) roundTitle = frame.title;
-        if (frame.modelHash) roundModelHash = frame.modelHash;
-        if (frame.modelName) roundModelName = frame.modelName;
-        if (frame.limitNotice) limitNotice = frame.limitNotice;
-        if (frame.confirmCardError) parseError = frame.confirmCardError;
-
-        // Abort immediately on model mismatch before streaming any downgraded text.
-        if (roundModelHash && roundModelHash !== modelHash) {
-          abortStreamEarly = true;
-          return false;
-        }
 
         // Do NOT emit params.onNotice for frame.mcpTool: our MCP server already emits
         // native ACP tool_call/tool_call_update cards, and emitting mid-stream notices
@@ -1070,29 +1104,20 @@ export class GeminiHttpDriver implements PromptExecutor {
             }
           }
         }
-        if (frame.text) {
-          if (isActionCardContentUrl(frame.text)) {
-            sawActionCard = true;
-          } else {
-            const cleanText = sanitizeGeminiMarkdown(frame.text);
-            if (isRateLimitText(cleanText)) {
-              roundText = cleanText;
-              abortStreamEarly = true;
-              return false;
-            }
-            if (!hasEmittedAnswerText && isGeminiCannedErrorResponse(cleanText)) {
-              sawCannedError = cleanText;
-            } else if (cleanText !== roundText && !roundText.startsWith(cleanText)) {
-              const delta = computeStreamDelta(roundText, cleanText);
-              roundText = cleanText;
-              if (delta && !signal.aborted) {
-                hasEmittedAnswerText = true;
-                if (needsSeparator && !insertedSeparator) {
-                  insertedSeparator = true;
-                  params.onChunk("\n\n");
-                }
-                params.onChunk(delta);
+        if (cleanFrameText !== null) {
+          const cleanText = cleanFrameText;
+          if (!hasEmittedAnswerText && isGeminiCannedErrorResponse(cleanText)) {
+            sawCannedError = cleanText;
+          } else if (cleanText !== roundText && !roundText.startsWith(cleanText)) {
+            const delta = computeStreamDelta(roundText, cleanText);
+            roundText = cleanText;
+            if (delta && !signal.aborted) {
+              hasEmittedAnswerText = true;
+              if (needsSeparator && !insertedSeparator) {
+                insertedSeparator = true;
+                params.onChunk("\n\n");
               }
+              params.onChunk(delta);
             }
           }
         }
@@ -1293,7 +1318,7 @@ export class GeminiHttpDriver implements PromptExecutor {
               accountTier: account.tier,
               status: "rate_limited",
               driver: "http_utls",
-              submittedToGemini: true,
+              ...(roundOpts.isRelay ? { submittedToGemini: true } : {}),
               errorMessage: `Usage limit on ${account.id} (${code})`,
             },
           };
@@ -1375,7 +1400,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             accountTier: account.tier,
             status: "rate_limited",
             driver: "http_utls",
-            submittedToGemini: true,
+            ...(roundOpts.isRelay ? { submittedToGemini: true } : {}),
             errorMessage: `Usage limit on ${account.id}`,
           },
         };
@@ -1392,7 +1417,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             accountTier: account.tier,
             status: "error",
             driver: "http_utls",
-            submittedToGemini: true,
+            ...(roundOpts.isRelay ? { submittedToGemini: true } : {}),
             errorMessage: msg,
           },
         };
@@ -1625,6 +1650,15 @@ export class GeminiHttpDriver implements PromptExecutor {
                   freshPrompt = offloaded.inlinePrompt;
                   recoveryAttachments = [...currentOpts.roundAttachments.slice(0, 9), uploadedOffload];
                 } catch (offloadErr) {
+                  if (signal.aborted) {
+                    return withFollowUpFlag({
+                      text: accumulatedText || "Turn cancelled.",
+                      accountId: account.id,
+                      accountTier: account.tier,
+                      status: "cancelled",
+                      driver: "http_utls",
+                    });
+                  }
                   if (isUploadAuthError(offloadErr)) {
                     this.pool.markAuthFailed(account.id);
                   }
@@ -1944,5 +1978,9 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
     }
     return saved;
+  }
+
+  dispose(): void {
+    this.botGuardSolver?.dispose?.();
   }
 }

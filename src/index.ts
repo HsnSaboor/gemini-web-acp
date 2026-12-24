@@ -197,6 +197,7 @@ async function runAcp(): Promise<void> {
     cleanedUp = true;
     stopBinaryWatcher();
     mcpServer.stop();
+    driver.dispose();
     pool.dispose();
     telemetry.close();
   };

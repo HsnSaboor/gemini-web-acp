@@ -4413,6 +4413,58 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         expect(sessionW7.pendingModeHandoff).toEqual({ fromMode: "task", toMode: "chat" });
         expect(sessionW7.pendingHandoffReason).toBe("mode_switch");
       }
+
+      // 9. Wave 8 Track 1: Round-1 rate-limit text does NOT poison session slot/assignedAccountId or consume pending handoff
+      {
+        const clientW8 = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              return new Response('[[0,["c","sid_w8","",8]]]', {
+                status: 200,
+                headers: { "x-http-session-id": "gsid_w8" },
+              });
+            }
+            if (url.includes("processSession") && init?.method === "POST") {
+              return new Response("", { status: 200 });
+            }
+            if (url.includes("processSession")) {
+              return new Response(
+                makeChannelFrame("c_w8_rl", "r_w8_rl", "rc_w8_rl", "You have reached your usage limit for Gemini Pro. Please try again later."),
+                { status: 200 },
+              );
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        for (const acc of accounts) {
+          clientW8.setProfileCookies(acc.profile, [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+        }
+        const bootstrapW8 = new BootstrapCache(clientW8);
+        const poolW8 = new GeminiHttpPool([accounts[0]!], clientW8, bootstrapW8, cfg.gemini_http);
+        const driverW8 = new GeminiHttpDriver(clientW8, bootstrapW8, poolW8, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        const sessionW8 = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+        sessionW8.pendingModeHandoff = { fromMode: "chat", toMode: "task" };
+        sessionW8.pendingHandoffReason = "mode_switch";
+
+        const resW8 = await driverW8.runTurn({
+          session: sessionW8,
+          promptText: "round 1 rate limit",
+          onChunk: () => {},
+          onNotice: () => {},
+          signal: new AbortController().signal,
+        });
+        expect(resW8.status).toBe("rate_limited");
+        expect(resW8.submittedToGemini).toBeFalsy();
+        expect(sessionW8.assignedAccountId).toBeNull();
+        expect(sessionW8.conversationUrl).toBeNull();
+        expect(sessionW8.pendingModeHandoff).toEqual({ fromMode: "chat", toMode: "task" });
+        expect(sessionW8.pendingHandoffReason).toBe("mode_switch");
+        driverW8.dispose();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

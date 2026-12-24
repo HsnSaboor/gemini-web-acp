@@ -476,6 +476,9 @@ class StdioMcpClient implements McpClientTransport {
   private async ensureInitialized(timeoutMs = 15_000, signal?: AbortSignal): Promise<void> {
     if (this.disposed) throw new Error(`MCP server '${this.cfg.name}' is disposed`);
     if (this.initialized && this.proc) return;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+    }
     if (this.initPromise) return raceWithSignal(this.initPromise, signal);
     let spawnedProc: ReturnType<typeof Bun.spawn> | null = null;
     let promise!: Promise<void>;
@@ -546,6 +549,9 @@ class HttpMcpClient implements McpClientTransport {
   private async ensureClient(signal?: AbortSignal): Promise<StreamableHttpMcpClient> {
     if (this.disposed) throw new Error(`MCP server '${this.cfg.name}' is disposed`);
     if (this.client) return this.client;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+    }
     if (this.clientPromise) return raceWithSignal(this.clientPromise, signal);
     const promise = (async () => {
       const url = await expandMcpValueAsync(this.cfg.url ?? "");
@@ -702,6 +708,9 @@ export class UserMcpManager {
     if (!resolved) throw new Error(`Unknown MCP server '${serverName}'`);
     if (!opts?.refresh && this.toolsCache.has(resolved)) {
       return this.toolsCache.get(resolved)!;
+    }
+    if (opts?.signal?.aborted) {
+      throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error("Aborted");
     }
     if (!opts?.refresh) {
       const existing = this.inFlightListTools.get(resolved);

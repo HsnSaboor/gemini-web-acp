@@ -91,6 +91,7 @@ function isTransientNetworkError(err: unknown): boolean {
 export function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
+    promise.catch(() => {});
     return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
   }
   return new Promise<T>((resolve, reject) => {
@@ -276,6 +277,9 @@ export class StreamableHttpMcpClient {
       throw new Error(`MCP HTTP client (${this.url}) is disposed`);
     }
     if (this.initialized) return;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+    }
     if (this.initPromise) return raceWithSignal(this.initPromise, signal);
     const gen = this.generation;
     const promise = (async () => {

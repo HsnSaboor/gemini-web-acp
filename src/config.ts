@@ -309,9 +309,14 @@ export function loadAccounts(accountsPath?: string): AccountEntry[] {
       const profile = typeof entry.profile === "string" ? entry.profile.trim() : "";
       if (!id || !profile || !Number.isInteger(entry.user_index) || entry.user_index < 0) continue;
       const tier: AccountTier = entry.tier === "free" ? "free" : "pro";
+      const filteredModels = Array.isArray(entry.models)
+        ? entry.models
+            .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+            .map((m) => m.trim())
+        : [];
       const models =
-        Array.isArray(entry.models) && entry.models.length > 0
-          ? entry.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+        filteredModels.length > 0
+          ? filteredModels
           : tier === "free"
             ? ["gemini-helium"]
             : ["gemini-neon", "gemini-helium"];

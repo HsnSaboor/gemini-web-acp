@@ -446,6 +446,12 @@ describe("S-Tier accounting engine", () => {
       expect(res2.updated).toBe(2);
       const rows2 = db.getExportRows("acc-1");
       expect(rows2).toEqual(rows1);
+
+      // Wave 8 Track 2: backfillTelemetry preserves persisted account_billing_kind when accountsMap is omitted
+      db.db.exec(`UPDATE turns SET account_billing_kind = 'paid_pro' WHERE turn_uuid = 'bt-1'`);
+      db.backfillTelemetry();
+      const rows3 = db.getExportRows("acc-1");
+      expect(rows3[0]!.account_billing_kind).toBe("paid_pro");
     } finally {
       db.close();
     }
