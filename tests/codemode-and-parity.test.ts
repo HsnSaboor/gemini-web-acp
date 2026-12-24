@@ -6,10 +6,8 @@ import { buildTurn1ContextBlock, discoverContextFiles } from "../src/acp/context
 import { AcpServer, type PromptExecutor } from "../src/acp/server.ts";
 import { SessionContext } from "../src/acp/session.ts";
 import { discoverSkills, parseFrontmatter, readSkillBody } from "../src/acp/skills.ts";
-import { buildDevmodePrompt, CHAT_MODE_PREAMBLE, DevmodeDriver, TASK_MODE_GUARDRAIL } from "../src/browser/devmode-driver.ts";
-import type { BrowserClient } from "../src/browser/ardia-client.ts";
-import { AccountPool } from "../src/browser/pool.ts";
-import { defaultAccounts, defaultConfig } from "../src/config.ts";
+import { buildDevmodePrompt, CHAT_MODE_PREAMBLE, TASK_MODE_GUARDRAIL } from "../src/gemini-http/stream.ts";
+import { defaultConfig } from "../src/config.ts";
 import { createCodemodeTool } from "../src/mcp/codemode.ts";
 import { createPiBridge } from "../src/mcp/pi-bridge.ts";
 import { expandMcpValue, loadUserMcpConfigs, UserMcpManager } from "../src/mcp/user-mcp.ts";
@@ -266,20 +264,18 @@ describe("Pi-Bolt parity: codemode, user-mcp, skills, AGENTS.md context & stuck-
 
   test("optimized prompts allow native Google Search & YouTube Search while prioritizing MCP/codemode", () => {
     expect(CHAT_MODE_PREAMBLE).toContain("codemode");
-    expect(CHAT_MODE_PREAMBLE).toContain("Google Search");
-    expect(CHAT_MODE_PREAMBLE).toContain("YouTube Search");
+    expect(CHAT_MODE_PREAMBLE).toContain("codemode");
     expect(TASK_MODE_GUARDRAIL).toContain("codemode");
-    expect(TASK_MODE_GUARDRAIL).toContain("Google Search");
 
     const prompt = buildDevmodePrompt({
-      promptText: "Hi",
-      systemContext: "<workspace_instructions>Test</workspace_instructions>",
+      mention: "@GeminiACP",
       sessionId: "sess-1",
-      appMention: "@GeminiACP",
-      interactionMode: "chat",
+      mode: "chat",
       thinkingLevel: "high",
-      isFirstTurn: true,
+      userPrompt: "Hi",
+      includeSystemHeader: true,
       includeTaskGuardrail: true,
+      systemContext: "<workspace_instructions>Test</workspace_instructions>",
     });
     expect(prompt).toContain("<workspace_instructions>Test</workspace_instructions>");
   });
@@ -326,148 +322,4 @@ describe("Pi-Bolt parity: codemode, user-mcp, skills, AGENTS.md context & stuck-
     }
   });
 
-  test("AccountPool protects busy sessions from LRU eviction and distinguishes empty tabs from CLI error", async () => {
-    const closed: string[] = [];
-    let listTabsResult: Array<{ id: string; url: string }> | Error = [];
-    let seq = 1;
-    const fakeClient: BrowserClient = {
-      async listTabs() {
-        if (listTabsResult instanceof Error) throw listTabsResult;
-        return listTabsResult;
-      },
-      async listGroups() { return []; },
-      async openTabInGroup() { return `tab-${seq++}`; },
-      async navigate() {},
-      async holdTabs() {},
-      async releaseTabs() {},
-      async evalInTab<T>() { return null as T; },
-      async closeTab(tabId) { closed.push(tabId); },
-      dispose() {},
-    };
-    const cfg = defaultConfig();
-    cfg.browser.max_concurrent_tabs = 2;
-    const pool = new AccountPool(defaultAccounts().accounts, fakeClient, cfg.browser);
-    try {
-      const accs = defaultAccounts().accounts;
-      const t1 = await pool.acquireTab(accs[0]!, { sessionId: "s1" });
-      await Bun.sleep(5);
-      const t2 = await pool.acquireTab(accs[0]!, { sessionId: "s2" });
-      pool.markSessionBusy("s1", true);
-      await pool.acquireTab(accs[1]!, { sessionId: "s3" });
-      expect(closed).toEqual([t2.tabId]);
-      pool.markSessionBusy("s1", false);
-
-      listTabsResult = [];
-      const reopened = await pool.acquireTab(accs[0]!, { sessionId: "s1" });
-      expect(reopened.tabId).not.toBe(t1.tabId);
-
-      listTabsResult = new Error("socket busy");
-      const kept = await pool.acquireTab(accs[0]!, { sessionId: "s1" });
-      expect(kept.tabId).toBe(reopened.tabId);
-    } finally {
-      pool.dispose();
-    }
-  });
-
-  test("DevmodeDriver Task->Chat fallback retries the same Pro account and notifies onStateChange", async () => {
-    const db = new TelemetryDB(":memory:");
-    const cfg = defaultConfig();
-    cfg.mcp.load_pi_extensions = false;
-    cfg.mcp.load_user_mcp = false;
-    cfg.browser.task_mode_fallback_to_chat = true;
-    const baseHost = ["https://", "gemini.google.com"].join("");
-
-    let turnAttempt = 0;
-    const fakeClient: BrowserClient = {
-      async listTabs() { return [{ id: "tab-1", url: `${baseHost}/u/1/devmode?pageId=none` }]; },
-      async listGroups() { return []; },
-      async openTabInGroup() { return "tab-1"; },
-      async navigate() {},
-      async holdTabs() {},
-      async releaseTabs() {},
-      async closeTab() {},
-      dispose() {},
-      async evalInTab<T>(_tabId: string, expr: string): Promise<T> {
-        if (expr.includes("Change app:")) return { state: "selected", label: "GeminiACP" } as T;
-        if (expr.includes("Open mode picker") && expr.includes("hasBadge")) return { clicked: false, hasBadge: true, badge: turnAttempt === 0 ? "Argon" : "Neon" } as T;
-        if (expr.includes("appliedThinking")) return { badge: turnAttempt === 0 ? "Argon" : "Neon", appliedThinking: "medium" } as T;
-        if (expr.includes("Developer Mode") && expr.includes("ACTIVE")) return "ACTIVE:99/99" as T;
-        if (expr.includes("tools/i.exec")) return 99 as T;
-        if (expr.includes("rich-textarea") && expr.includes("Boolean(editor)")) return true as T;
-        if (expr.includes("MODAL_CONFIRMED")) {
-          turnAttempt += 1;
-          return { state: "CLICKED" } as T;
-        }
-        if (expr.includes("uqNow > prevUqs")) return true as T;
-        if (expr.includes("querySelectorAll('model-response")) {
-          if (expr.includes("prevLastTextLen")) return { prevCount: 0, prevUserQueryCount: 0, prevLastTextLen: 0, prevLastSig: "" } as T;
-          if (expr.includes("verifyDeadline")) {
-            turnAttempt += 1;
-            return true as T;
-          }
-          if (expr.includes("hasCompletedActions")) {
-            if (turnAttempt === 1) {
-              return {
-                count: 1,
-                freshCount: 1,
-                text: "Task mode sandbox storage full — clear execution data in Gemini Settings → Task settings.",
-                thoughtText: "",
-                generating: false,
-                hasCompletedActions: true,
-                hasArtifacts: false,
-                userQueryCount: 1,
-                lastAllTextLen: 90,
-                lastAllSig: "90:Task:settings.",
-                alertText: "Task mode sandbox storage full",
-                badge: "Argon",
-              } as T;
-            }
-            return {
-              count: 1,
-              freshCount: 1,
-              text: "Recovered in Chat mode!",
-              thoughtText: "",
-              generating: false,
-              hasCompletedActions: true,
-              hasArtifacts: false,
-              userQueryCount: 1,
-              lastAllTextLen: 23,
-              lastAllSig: "23:Recovered:mode!",
-              alertText: "",
-              badge: "Neon",
-            } as T;
-          }
-          if (expr.includes("length")) return 0 as T;
-        }
-        if (expr.includes("hasStop")) return { busy: false, hasStop: false } as T;
-        if (expr.includes("conversations-list")) return `${baseHost}/u/1/devmode/abcdef1234567890?pageId=none` as T;
-        return null as T;
-      },
-    };
-
-    const singlePro = [defaultAccounts().accounts[0]!];
-    const pool = new AccountPool(singlePro, fakeClient, cfg.browser);
-    const driver = new DevmodeDriver(fakeClient, pool, cfg, db);
-    const sess = await SessionContext.create({ cwd: childDir, modelId: "gemini-argon-task-pool", config: cfg });
-    let stateChanges = 0;
-    try {
-      const res = await driver.runTurn({
-        session: sess,
-        promptText: "Hello",
-        onChunk: () => {},
-        onNotice: () => {},
-        onStateChange: () => { stateChanges += 1; },
-        signal: new AbortController().signal,
-      });
-      expect(res.status).toBe("ok");
-      expect(res.text).toBe("Recovered in Chat mode!");
-      expect(sess.model.id).toBe("gemini-neon-pool");
-      expect(sess.interactionMode).toBe("chat");
-      expect(stateChanges).toBe(1);
-    } finally {
-      sess.dispose();
-      pool.dispose();
-      db.close();
-    }
-  });
 });

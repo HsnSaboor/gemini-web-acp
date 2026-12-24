@@ -133,9 +133,10 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(init.agentCapabilities.sessionCapabilities).toHaveProperty("fork");
     expect(init.agentCapabilities.mcpCapabilities).toEqual({ http: true, sse: false, acp: false });
     expect(init.availableModels.map((m) => m.modelId)).toEqual([
-      "gemini-neon-pool",
-      "gemini-neon-jio",
-      "gemini-helium-pool",
+      "gemini-neon-high-pool",
+      "gemini-neon-high-jio",
+      "gemini-task-pro-pool",
+      "gemini-helium-high-pool",
     ]);
 
     await acp.handleMessage({
@@ -144,7 +145,7 @@ describe("ACP v1 server & T3 proxy", () => {
       method: "session/new",
       params: {
         cwd,
-        model: "gemini-neon-pool",
+        model: "gemini-neon-high-pool",
         mcpServers: [{ name: "t3-code", url: `http://127.0.0.1:${mockT3.port}/mcp` }],
       },
     });
@@ -160,7 +161,7 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(cmdUpdate.update.sessionUpdate).toBe("available_commands_update");
     expect(cmdUpdate.update.availableCommands.map((c) => c.name)).toContain("thinking");
     expect(newRes.modes.currentModeId).toBe("chat");
-    expect(newRes.models.currentModelId).toBe("gemini-neon-pool");
+    expect(newRes.models.currentModelId).toBe("gemini-neon-high-pool");
     expect(newRes.models.availableModels[0]?._meta?.reasoningEfforts?.length).toBe(3);
     // Both Chat and Task modes expose mode + model + thinking config options.
     expect(newRes.configOptions.map((c) => c.id)).toEqual(["mode", "model", "thinking"]);
@@ -171,7 +172,7 @@ describe("ACP v1 server & T3 proxy", () => {
       method: "session/set_mode",
       params: { sessionId: newRes.sessionId, modeId: "task" },
     });
-    expect(acp.getSession(newRes.sessionId)!.model.id).toBe("gemini-neon-pool");
+    expect(acp.getSession(newRes.sessionId)!.model.id).toBe("gemini-neon-high-pool");
     expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
     expect(
       out.some(
@@ -187,7 +188,7 @@ describe("ACP v1 server & T3 proxy", () => {
       jsonrpc: "2.0",
       id: 22,
       method: "session/set_model",
-      params: { sessionId: newRes.sessionId, modelId: "gemini-neon-jio" },
+      params: { sessionId: newRes.sessionId, modelId: "gemini-neon-high-jio" },
     });
     expect(acp.getSession(newRes.sessionId)!.interactionMode).toBe("task");
 
@@ -279,7 +280,7 @@ describe("ACP v1 server & T3 proxy", () => {
     expect(forked.conversationUrl).toBeNull();
     expect(forked.hasSentFirstTurn).toBe(true);
     expect(db.getSessionMessages(forkRes.sessionId, 10).length).toBeGreaterThanOrEqual(2);
-    expect(forked.model.id).toBe("gemini-neon-jio");
+    expect(forked.model.id).toBe("gemini-neon-high-jio");
     expect(forked.interactionMode).toBe("task");
     expect(forked.thinkingLevel).toBe("high");
     expect(forked.title).toBe("Persisted Test");
@@ -876,7 +877,7 @@ describe("ACP v1 server & T3 proxy", () => {
     const cfg = defaultConfig();
     cfg.mcp.load_pi_extensions = false;
     cfg.mcp.load_user_mcp = false;
-    const sess = await SessionContext.create({ cwd, modelId: "gemini-neon-pool", interactionMode: "task", thinkingLevel: "high", config: cfg });
+    const sess = await SessionContext.create({ cwd, modelId: "gemini-neon-high-pool", interactionMode: "task", thinkingLevel: "high", config: cfg });
     try {
       const opts = sess.toConfigOptions();
       const thinkingOpt = opts.find((o) => o.id === "thinking");

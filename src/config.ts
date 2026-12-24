@@ -1,22 +1,25 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 export type InteractionMode = "chat" | "task";
 export type ThinkingLevel = "low" | "medium" | "high";
 export type AccountTier = "pro" | "free";
+export type DriverMode = "http_utls" | "ardia_fallback";
+
 export type LogicalModelId =
-  | "gemini-neon-pool"
-  | "gemini-neon-jio"
-  | "gemini-helium-pool";
+  | "gemini-neon-high-pool"
+  | "gemini-neon-high-jio"
+  | "gemini-task-pro-pool"
+  | "gemini-helium-high-pool";
 
 export const THINKING_LEVELS: readonly ThinkingLevel[] = ["low", "medium", "high"] as const;
 
-export function resolveThinkingLevel(value?: string): ThinkingLevel {
+export function resolveThinkingLevel(value?: string, fallback: ThinkingLevel = "high"): ThinkingLevel {
   const norm = (value ?? "").trim().toLowerCase();
   if (norm === "low" || norm === "medium" || norm === "high") return norm;
-  return "medium";
+  return fallback;
 }
 
 export interface ModelSpec {
@@ -24,38 +27,51 @@ export interface ModelSpec {
   name: string;
   description: string;
   interactionMode: InteractionMode;
+  defaultThinking: ThinkingLevel;
   accountModel: "gemini-neon" | "gemini-helium";
   observedBadge: "Neon" | "Helium";
   tier: AccountTier;
   pinnedAccountId?: string;
 }
 
-/** Single source of truth for advertised ACP models and routing rules. */
 export const MODEL_SPECS: readonly ModelSpec[] = [
   {
-    id: "gemini-neon-pool",
-    name: "Gemini Neon (Pro Pool)",
-    description: "Deeper analysis (Pro accounts); supports Chat and Task modes, auto-rotates across AI Pro pool.",
+    id: "gemini-neon-high-pool",
+    name: "Gemini Neon High (Pro Pool)",
+    description: "Chat mode with High thinking; rotates across AI Pro accounts by lowest 5h usage.",
     interactionMode: "chat",
+    defaultThinking: "high",
     accountModel: "gemini-neon",
     observedBadge: "Neon",
     tier: "pro",
   },
   {
-    id: "gemini-neon-jio",
-    name: "Gemini Neon (Primary Pro Pinned)",
-    description: "Deeper analysis pinned to /u/1 mualim-pro for clean daily benchmarking; supports Chat and Task modes.",
+    id: "gemini-neon-high-jio",
+    name: "Gemini Neon High (Primary Pro Pinned)",
+    description: "Chat mode with High thinking pinned to primary Pro account for clean benchmarking.",
     interactionMode: "chat",
+    defaultThinking: "high",
     accountModel: "gemini-neon",
     observedBadge: "Neon",
     tier: "pro",
     pinnedAccountId: "mualim-pro",
   },
   {
-    id: "gemini-helium-pool",
-    name: "Gemini Helium (Free Pool)",
-    description: "Everyday help (Helium only on Free accounts); supports Chat and Task modes, auto-rotates across Free pool.",
+    id: "gemini-task-pro-pool",
+    name: "Gemini Task High (Pro Pool)",
+    description: "Opt-in Task mode with Turn-1 split-brain guardrail; rotates across AI Pro pool.",
+    interactionMode: "task",
+    defaultThinking: "high",
+    accountModel: "gemini-neon",
+    observedBadge: "Neon",
+    tier: "pro",
+  },
+  {
+    id: "gemini-helium-high-pool",
+    name: "Gemini Helium High (Free Pool)",
+    description: "Chat mode with High thinking; rotates across Free accounts (Helium).",
     interactionMode: "chat",
+    defaultThinking: "high",
     accountModel: "gemini-helium",
     observedBadge: "Helium",
     tier: "free",
@@ -70,10 +86,6 @@ export function resolveModelSpec(modelId?: string): ModelSpec {
   if (modelId) {
     const exact = MODEL_SPEC_BY_ID.get(modelId);
     if (exact) return exact;
-    // Legacy alias compatibility for persisted sessions created before Argon removal.
-    if (modelId === "gemini-argon-task-pool") {
-      return MODEL_SPEC_BY_ID.get("gemini-neon-pool") ?? MODEL_SPECS[0]!;
-    }
   }
   return MODEL_SPECS[0]!;
 }
@@ -91,26 +103,31 @@ export interface McpConfig {
   max_delegation_depth: number;
 }
 
-export interface BrowserConfig {
-  engine: "ardia";
+export interface GeminiHttpConfig {
+  driver: DriverMode;
   default_mode: InteractionMode;
+  default_thinking: ThinkingLevel;
+  cookie_keepalive_sec: number;
   task_mode_system_guardrail: boolean;
-  task_mode_fallback_to_chat: boolean;
-  max_concurrent_tabs: number;
-  keepalive_interval_sec: number;
+  auto_allow_devmode_tools: boolean;
+  fallback_engine: "ardia";
+  fallback_enabled: boolean;
+  ardia_socket_path?: string;
   artifact_dir: string;
-  relay_tool_images: boolean;
-  socket_path?: string;
+  cookies_dir: string;
+  calibration_path: string;
+  request_timeout_ms: number;
 }
 
 export interface TelemetryConfig {
   db_path: string;
+  capture_usage_on_session_start: boolean;
   capture_usage_on_session_end: boolean;
 }
 
 export interface AppConfig {
   mcp: McpConfig;
-  browser: BrowserConfig;
+  gemini_http: GeminiHttpConfig;
   telemetry: TelemetryConfig;
 }
 
@@ -130,6 +147,8 @@ export interface AccountsFile {
 export const CONFIG_DIR = join(homedir(), ".config", "gemini-web-acp");
 export const CONFIG_PATH = join(CONFIG_DIR, "config.json");
 export const ACCOUNTS_PATH = join(CONFIG_DIR, "accounts.json");
+export const COOKIES_DIR = join(CONFIG_DIR, "cookies");
+export const CALIBRATION_PATH = join(CONFIG_DIR, "devmode-calibration.json");
 export const DEFAULT_DB_PATH = join(
   homedir(),
   ".local",
@@ -149,11 +168,7 @@ export function resolveFsPath(p: string, cwd?: string): string {
   return cwd ? resolve(cwd, expanded) : resolve(expanded);
 }
 
-/**
- * Memory-safe SHA-256 content key for deduplicating local attachments.
- * Files larger than `maxBytes` (default 16 MiB, e.g. large videos) fall back
- * to a fast metadata key (`meta:<size>:<mtimeMs>`) instead of loading into RAM.
- */
+// Large files fall back to size+mtime metadata so hashing never buffers huge media into RAM.
 export function hashFileContent(filePath: string, maxBytes = 16 * 1024 * 1024): string | null {
   try {
     const st = statSync(filePath);
@@ -167,7 +182,7 @@ export function hashFileContent(filePath: string, maxBytes = 16 * 1024 * 1024): 
   }
 }
 
-/** Diagnostic log writer — ALWAYS writes to stderr so ACP stdout stays pure JSON-RPC. */
+// Always write diagnostics to stderr so ACP stdout remains pure JSON-RPC.
 export function logStderr(scope: string, message: string, extra?: unknown): void {
   const ts = new Date().toISOString();
   const suffix = extra !== undefined ? ` ${JSON.stringify(extra)}` : "";
@@ -188,18 +203,23 @@ export function defaultConfig(secret = randomBytes(24).toString("hex")): AppConf
       enable_codemode: true,
       max_delegation_depth: 2,
     },
-    browser: {
-      engine: "ardia",
+    gemini_http: {
+      driver: "http_utls",
       default_mode: "chat",
+      default_thinking: "high",
+      cookie_keepalive_sec: 600,
       task_mode_system_guardrail: true,
-      task_mode_fallback_to_chat: false,
-      max_concurrent_tabs: 5,
-      keepalive_interval_sec: 600,
+      auto_allow_devmode_tools: true,
+      fallback_engine: "ardia",
+      fallback_enabled: false,
       artifact_dir: ".gemini-artifacts",
-      relay_tool_images: true,
+      cookies_dir: COOKIES_DIR,
+      calibration_path: CALIBRATION_PATH,
+      request_timeout_ms: 120_000,
     },
     telemetry: {
       db_path: DEFAULT_DB_PATH,
+      capture_usage_on_session_start: true,
       capture_usage_on_session_end: true,
     },
   };
@@ -231,12 +251,13 @@ export function loadConfig(configPath = CONFIG_PATH): AppConfig {
   const raw = readJsonFile<AppConfig>(configPath);
   if (!raw) return base;
   const mcp: McpConfig = { ...base.mcp, ...(raw.mcp ?? {}) };
-  const browser: BrowserConfig = { ...base.browser, ...(raw.browser ?? {}) };
+  const gemini_http: GeminiHttpConfig = { ...base.gemini_http, ...(raw.gemini_http ?? {}) };
   const telemetry: TelemetryConfig = { ...base.telemetry, ...(raw.telemetry ?? {}) };
-  // Enforce Ardia hard cap of 5 concurrent active Gemini tabs.
-  browser.max_concurrent_tabs = Math.max(1, Math.min(5, browser.max_concurrent_tabs));
+  gemini_http.cookie_keepalive_sec = Math.max(60, gemini_http.cookie_keepalive_sec);
+  gemini_http.cookies_dir = expandHome(gemini_http.cookies_dir);
+  gemini_http.calibration_path = expandHome(gemini_http.calibration_path);
   telemetry.db_path = expandHome(telemetry.db_path);
-  return { mcp, browser, telemetry };
+  return { mcp, gemini_http, telemetry };
 }
 
 export function loadAccounts(accountsPath = ACCOUNTS_PATH): AccountEntry[] {

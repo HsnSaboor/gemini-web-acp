@@ -255,7 +255,7 @@ export class SessionContext implements McpSessionLike {
   readonly permissionMode: string;
   model: ModelSpec;
   interactionMode: InteractionMode;
-  thinkingLevel: ThinkingLevel = "medium";
+  thinkingLevel: ThinkingLevel = "high";
   title: string | null = null;
   titleLockedByClient = false;
   hasUpgradedTitleFromGemini = false;
@@ -318,10 +318,10 @@ export class SessionContext implements McpSessionLike {
       process.env.GEMINI_ACP_PERMISSION_MODE ??
       (this.explicitMcpServers ? "client-boundary" : "full-access");
     this.model = resolveModelSpec(opts.modelId);
-    this.interactionMode =
-      opts.interactionMode ??
-      (opts.modelId === "gemini-argon-task-pool" ? "task" : this.model.interactionMode);
-    this.thinkingLevel = opts.thinkingLevel ? resolveThinkingLevel(opts.thinkingLevel) : "medium";
+    this.interactionMode = opts.interactionMode ?? this.model.interactionMode;
+    this.thinkingLevel = opts.thinkingLevel
+      ? resolveThinkingLevel(opts.thinkingLevel, opts.config.gemini_http.default_thinking)
+      : opts.config.gemini_http.default_thinking;
     this.title = opts.title ?? null;
     this.titleLockedByClient = Boolean(opts.titleLockedByClient);
     this.assignedAccountId = opts.assignedAccountId ?? null;
@@ -443,9 +443,7 @@ export class SessionContext implements McpSessionLike {
     const prevMode = this.interactionMode;
     const prevModelId = this.model.id;
     this.model = resolveModelSpec(modelId);
-    // All models (Neon & Helium) support both Chat and Task modes; preserve the
-    // active interactionMode unless a legacy Argon-task ID explicitly requested Task mode.
-    if (modelId === "gemini-argon-task-pool") {
+    if (this.model.interactionMode === "task") {
       this.interactionMode = "task";
     }
     if (this.model.id !== prevModelId || this.interactionMode !== prevMode) {

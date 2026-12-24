@@ -1,0 +1,360 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { COOKIES_DIR, logStderr } from "../config.ts";
+
+export interface StoredCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path?: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+  expires?: number;
+}
+
+export interface CookieFilePayload {
+  profile: string;
+  updatedAt: string;
+  cookies: StoredCookie[];
+}
+
+export const CHROME_UA =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+const BASE_CHROME_HEADERS: Record<string, string> = {
+  "User-Agent": CHROME_UA,
+  "Accept-Language": "en-US,en;q=0.9",
+  "Sec-CH-UA": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
+  "Sec-CH-UA-Mobile": "?0",
+  "Sec-CH-UA-Platform": '"Linux"',
+};
+
+export function cookieMatchesHost(cookieDomain: string, host: string): boolean {
+  const cleanDomain = cookieDomain.toLowerCase().replace(/^\./, "");
+  const cleanHost = host.toLowerCase();
+  return cleanHost === cleanDomain || cleanHost.endsWith(`.${cleanDomain}`);
+}
+
+export function buildCookieHeader(cookies: StoredCookie[], host: string): string {
+  const byName = new Map<string, string>();
+  const nowSec = Date.now() / 1000;
+  for (const c of cookies) {
+    if (!c.name || !c.domain) continue;
+    if (typeof c.expires === "number" && c.expires > 0 && c.expires < nowSec) continue;
+    if (cookieMatchesHost(c.domain, host)) {
+      byName.set(c.name, c.value);
+    }
+  }
+  return [...byName.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+const ROTATE_COOKIES_PAGE_URL =
+  "https://accounts.google.com/RotateCookiesPage?og_pid=658&rot=3&origin=https%3A%2F%2Fgemini.google.com&exp_id=0";
+const ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies";
+const ROTATE_INIT_RE = /init\('(-?\d+)',\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)/;
+
+export function parseRotateCookiesInit(html: string): { body: string; intervalSec: number } | null {
+  const m = ROTATE_INIT_RE.exec(html);
+  if (!m) return null;
+  const fields: Array<string | number | null> = [null, m[1]!, null, null];
+  const slots: Array<[number, number]> = [
+    [0, 2],
+    [2, 3],
+    [3, 4],
+  ];
+  for (const [slot, group] of slots) {
+    const num = Number(m[group]);
+    if (Number.isFinite(num) && num !== 0) fields[slot] = Math.trunc(num);
+  }
+  while (fields.length > 0 && fields[fields.length - 1] === null) fields.pop();
+  const intervalRaw = Number(m[5]);
+  const intervalSec = Number.isFinite(intervalRaw) ? Math.max(60, Math.trunc(intervalRaw)) : 600;
+  return { body: JSON.stringify(fields), intervalSec };
+}
+
+export function parseRotateCookiesInterval(rawBody: string): number | null {
+  const cleaned = rawBody.trim().replace(/^\)\]\}'\s*/, "");
+  try {
+    const entries = JSON.parse(cleaned) as unknown;
+    if (!Array.isArray(entries)) return null;
+    for (const entry of entries) {
+      if (Array.isArray(entry) && entry[0] === "identity.hfcr" && typeof entry[1] === "number") {
+        return Math.max(60, Math.trunc(entry[1]));
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function computeSapisidHash(sapisid: string, origin = "https://gemini.google.com", timestampSec?: number): string {
+  const ts = timestampSec ?? Math.floor(Date.now() / 1000);
+  const digest = createHash("sha1").update(`${ts} ${sapisid} ${origin}`).digest("hex");
+  return `SAPISIDHASH ${ts}_${digest}`;
+}
+
+export function computeMultiSapisidAuth(
+  cookies: StoredCookie[],
+  origin = "https://gemini.google.com",
+  timestampSec?: number,
+): string | null {
+  const ts = timestampSec ?? Math.floor(Date.now() / 1000);
+  const findVal = (name: string) => cookies.find((c) => c.name === name)?.value;
+  const hashOf = (val: string) => `${ts}_${createHash("sha1").update(`${ts} ${val} ${origin}`).digest("hex")}`;
+  const parts: string[] = [];
+  const sapisid = findVal("SAPISID");
+  const p1 = findVal("__Secure-1PAPISID");
+  const p3 = findVal("__Secure-3PAPISID");
+  if (sapisid) parts.push(`SAPISIDHASH ${hashOf(sapisid)}`);
+  if (p1) parts.push(`SAPISID1PHASH ${hashOf(p1)}`);
+  if (p3) parts.push(`SAPISID3PHASH ${hashOf(p3)}`);
+  if (parts.length === 0) return null;
+  return parts.join(" ");
+}
+
+export function parseSetCookieHeader(raw: string, fallbackHost: string): StoredCookie | null {
+  const parts = raw.split(";").map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) return null;
+  const eqIdx = parts[0]!.indexOf("=");
+  if (eqIdx <= 0) return null;
+  const name = parts[0]!.slice(0, eqIdx).trim();
+  const value = parts[0]!.slice(eqIdx + 1).trim();
+  let domain = fallbackHost;
+  let path = "/";
+  let secure = false;
+  let httpOnly = false;
+  let expires: number | undefined;
+  for (const attr of parts.slice(1)) {
+    const [kRaw, ...vRest] = attr.split("=");
+    const k = (kRaw ?? "").trim().toLowerCase();
+    const v = vRest.join("=").trim();
+    if (k === "domain" && v) domain = v;
+    else if (k === "path" && v) path = v;
+    else if (k === "secure") secure = true;
+    else if (k === "httponly") httpOnly = true;
+    else if (k === "max-age" && v) {
+      const secs = Number(v);
+      if (Number.isFinite(secs)) expires = Math.floor(Date.now() / 1000) + secs;
+    } else if (k === "expires" && v) {
+      const ms = Date.parse(v);
+      if (Number.isFinite(ms)) expires = Math.floor(ms / 1000);
+    }
+  }
+  return { name, value, domain, path, secure, httpOnly, ...(expires !== undefined ? { expires } : {}) };
+}
+
+export function buildBrowserHeaders(extra?: Record<string, string>): Record<string, string> {
+  return { ...BASE_CHROME_HEADERS, ...(extra ?? {}) };
+}
+
+export interface HttpFetchLike {
+  (input: string, init?: RequestInit): Promise<Response>;
+}
+
+export class GeminiHttpClient {
+  private readonly jars = new Map<string, StoredCookie[]>();
+  private readonly cookiesDir: string;
+  private readonly fetchImpl: HttpFetchLike;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(opts?: { cookiesDir?: string; fetchImpl?: HttpFetchLike }) {
+    this.cookiesDir = opts?.cookiesDir ?? COOKIES_DIR;
+    this.fetchImpl = opts?.fetchImpl ?? ((url, init) => fetch(url, init));
+  }
+
+  cookieFilePath(profile: string): string {
+    return join(this.cookiesDir, `${profile}.json`);
+  }
+
+  setProfileCookies(profile: string, cookies: StoredCookie[], persist = false): void {
+    this.jars.set(profile, cookies);
+    if (persist) this.saveProfileCookies(profile, cookies);
+  }
+
+  saveProfileCookies(profile: string, cookies?: StoredCookie[]): string {
+    const list = cookies ?? this.jars.get(profile) ?? [];
+    this.jars.set(profile, list);
+    mkdirSync(this.cookiesDir, { recursive: true });
+    const file = this.cookieFilePath(profile);
+    const payload: CookieFilePayload = {
+      profile,
+      updatedAt: new Date().toISOString(),
+      cookies: list,
+    };
+    writeFileSync(file, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+    return file;
+  }
+
+  loadProfileCookies(profile: string): StoredCookie[] {
+    const cached = this.jars.get(profile);
+    if (cached && cached.length > 0) return cached;
+    const candidates = [this.cookieFilePath(profile), this.cookieFilePath("default")];
+    for (const file of candidates) {
+      if (!existsSync(file)) continue;
+      try {
+        const raw = JSON.parse(readFileSync(file, "utf8")) as CookieFilePayload | StoredCookie[];
+        const list = Array.isArray(raw) ? raw : Array.isArray(raw.cookies) ? raw.cookies : [];
+        if (list.length > 0) {
+          this.jars.set(profile, list);
+          return list;
+        }
+      } catch (err) {
+        logStderr("gemini-http", `Failed reading cookies ${file}: ${String(err)}`);
+      }
+    }
+    return [];
+  }
+
+  hasAuthCookies(profile: string): boolean {
+    const list = this.loadProfileCookies(profile);
+    return list.some((c) => c.name === "__Secure-1PSID" || c.name === "SID" || c.name === "SAPISID");
+  }
+
+  getSapisid(profile: string): string | null {
+    const list = this.loadProfileCookies(profile);
+    const found =
+      list.find((c) => c.name === "SAPISID") ??
+      list.find((c) => c.name === "__Secure-3PAPISID") ??
+      list.find((c) => c.name === "__Secure-1PAPISID");
+    return found?.value ?? null;
+  }
+
+  mergeSetCookies(profile: string, setCookies: string[], host: string, persist = true): number {
+    if (setCookies.length === 0) return 0;
+    const current = [...this.loadProfileCookies(profile)];
+    let updated = 0;
+    for (const raw of setCookies) {
+      const parsed = parseSetCookieHeader(raw, host);
+      if (!parsed || !parsed.value) continue;
+      const idx = current.findIndex(
+        (c) => c.name === parsed.name && c.domain.replace(/^\./, "") === parsed.domain.replace(/^\./, ""),
+      );
+      if (idx >= 0) current[idx] = parsed;
+      else current.push(parsed);
+      updated += 1;
+    }
+    if (updated > 0) {
+      this.jars.set(profile, current);
+      if (persist && existsSync(this.cookieFilePath(profile))) {
+        this.saveProfileCookies(profile, current);
+      }
+    }
+    return updated;
+  }
+
+  async request(
+    profile: string,
+    url: string,
+    init?: RequestInit & { extraHeaders?: Record<string, string>; includeSapisidAuth?: boolean },
+  ): Promise<Response> {
+    const parsedUrl = new URL(url);
+    const cookies = this.loadProfileCookies(profile);
+    const cookieHeader = buildCookieHeader(cookies, parsedUrl.hostname);
+    const headers = buildBrowserHeaders({
+      ...(init?.extraHeaders ?? {}),
+      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+    });
+    if (init?.includeSapisidAuth) {
+      const auth = computeMultiSapisidAuth(cookies, "https://gemini.google.com");
+      if (auth) {
+        headers.Authorization = auth;
+      }
+    }
+    if (init?.headers) {
+      const incoming = new Headers(init.headers);
+      incoming.forEach((v, k) => {
+        headers[k] = v;
+      });
+    }
+    const res = await this.fetchImpl(url, {
+      ...init,
+      headers,
+    });
+    const setCookies =
+      typeof (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === "function"
+        ? (res.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+        : res.headers.get("set-cookie")
+          ? [res.headers.get("set-cookie")!]
+          : [];
+    if (setCookies.length > 0) {
+      this.mergeSetCookies(profile, setCookies, parsedUrl.hostname, true);
+    }
+    return res;
+  }
+
+  async rotateCookies(profile: string): Promise<{ ok: boolean; updated: number; status: number; nextIntervalSec?: number }> {
+    let rotateBody = '[658,"-0000000000000000000"]';
+    let nextIntervalSec = 600;
+    try {
+      const pageRes = await this.request(profile, ROTATE_COOKIES_PAGE_URL, {
+        method: "GET",
+        extraHeaders: {
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          Referer: "https://gemini.google.com/",
+          "Sec-Fetch-Site": "same-site",
+          "Sec-Fetch-Mode": "navigate",
+          "Sec-Fetch-Dest": "iframe",
+        },
+      });
+      if (pageRes.ok) {
+        const parsed = parseRotateCookiesInit(await pageRes.text());
+        if (parsed) {
+          rotateBody = parsed.body;
+          nextIntervalSec = parsed.intervalSec;
+        }
+      }
+    } catch {
+      // Fall back to default payload if RotateCookiesPage is unreachable.
+    }
+
+    const res = await this.request(profile, ROTATE_COOKIES_URL, {
+      method: "POST",
+      extraHeaders: {
+        "Content-Type": "application/json",
+        Origin: "https://accounts.google.com",
+        Referer: ROTATE_COOKIES_PAGE_URL,
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "same-origin",
+        "Sec-Fetch-Dest": "empty",
+      },
+      body: rotateBody,
+    });
+    const setCookies =
+      typeof (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === "function"
+        ? (res.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+        : [];
+    const bodyText = await res.text().catch(() => "");
+    const hfcr = parseRotateCookiesInterval(bodyText);
+    if (hfcr !== null) nextIntervalSec = hfcr;
+    return { ok: res.ok, updated: setCookies.length, status: res.status, nextIntervalSec };
+  }
+
+  startKeepalive(profiles: string[], intervalSec = 600): void {
+    this.stopKeepalive();
+    const unique = [...new Set(profiles)].filter(Boolean);
+    if (unique.length === 0) return;
+    const ms = Math.max(60, intervalSec) * 1000;
+    this.keepaliveTimer = setInterval(() => {
+      for (const profile of unique) {
+        if (!this.hasAuthCookies(profile)) continue;
+        void this.rotateCookies(profile).catch((err) => {
+          logStderr("gemini-http", `RotateCookies failed for ${profile}: ${String(err)}`);
+        });
+      }
+    }, ms);
+    this.keepaliveTimer.unref?.();
+  }
+
+  stopKeepalive(): void {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+  }
+
+  dispose(): void {
+    this.stopKeepalive();
+  }
+}

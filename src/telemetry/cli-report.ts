@@ -25,19 +25,26 @@ function csvEscape(value: unknown): string {
 export function formatDailyStats(rows: DailyStatsRow[]): string {
   if (rows.length === 0) return "No turns recorded yet.";
   return formatTable(
-    ["date", "mode", "turns", "prompt_tok", "mcp_tok", "input_tok", "output_tok", "total_tok", "peak_%", "429s"],
-    rows.map((r) => [
-      r.day,
-      r.interaction_mode,
-      String(r.turns),
-      String(r.prompt_tokens),
-      String(r.mcp_result_tokens),
-      String(r.total_input_tokens),
-      String(r.total_output_tokens),
-      String(r.total_tokens),
-      r.peak_usage_pct !== null ? r.peak_usage_pct.toFixed(1) : "-",
-      String(r.rate_limit_hits),
-    ]),
+    ["date", "mode", "turns", "input_tok", "output_tok", "total_tok", "5h_delta", "pct/1M", "peak_%", "429s"],
+    rows.map((r) => {
+      const delta = r.usage_5h_delta_sum;
+      const pctPerM =
+        delta !== null && delta !== undefined && r.total_tokens > 0
+          ? ((delta / r.total_tokens) * 1_000_000).toFixed(2)
+          : "-";
+      return [
+        r.day,
+        r.interaction_mode,
+        String(r.turns),
+        String(r.total_input_tokens),
+        String(r.total_output_tokens),
+        String(r.total_tokens),
+        delta !== null && delta !== undefined ? `${delta.toFixed(2)}%` : "-",
+        pctPerM,
+        r.peak_usage_pct !== null ? r.peak_usage_pct.toFixed(1) : "-",
+        String(r.rate_limit_hits),
+      ];
+    }),
     new Set([2, 3, 4, 5, 6, 7, 8, 9]),
   );
 }
@@ -143,7 +150,9 @@ export function formatExport(rows: ExportRow[], format: "csv" | "json"): string 
     "created_at",
     "account_id",
     "account_tier",
+    "driver",
     "interaction_mode",
+    "thinking_level",
     "requested_model",
     "observed_model",
     "prompt_tokens",
@@ -154,6 +163,7 @@ export function formatExport(rows: ExportRow[], format: "csv" | "json"): string 
     "total_output_tokens",
     "mcp_call_count",
     "latency_ms",
+    "usage_5h_delta_pct",
     "status",
     "latest_5h_used_pct",
   ];

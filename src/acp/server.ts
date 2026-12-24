@@ -1,6 +1,14 @@
 import { isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
-import { loadAccounts, MODEL_SPEC_BY_ID, MODEL_SPECS, THINKING_LEVELS, logStderr, type AppConfig } from "../config.ts";
+import {
+  loadAccounts,
+  MODEL_SPEC_BY_ID,
+  MODEL_SPECS,
+  THINKING_LEVELS,
+  logStderr,
+  type AppConfig,
+  type DriverMode,
+} from "../config.ts";
 import type { TurnStatus, TelemetryDB } from "../telemetry/db.ts";
 import { countTokens } from "../telemetry/tokenizer.ts";
 import { describeToolCall, SessionContext, type PermissionDecision } from "./session.ts";
@@ -32,11 +40,12 @@ export interface PromptTurnResult {
   accountId: string;
   accountTier: "pro" | "free";
   status: TurnStatus;
+  driver?: DriverMode;
+  usage5hDeltaPct?: number | null;
   conversationUrl?: string | null;
   conversationTitle?: string | null;
   artifacts?: string[];
   errorMessage?: string;
-  /** True when the prompt was actually submitted to Gemini Web (even if later cancelled). */
   submittedToGemini?: boolean;
 }
 
@@ -311,7 +320,7 @@ export class AcpServer {
           id,
           result: {
             protocolVersion: negotiatedVersion,
-            agentInfo: { name: "gemini-web-acp", title: "Gemini Web ACP", version: "0.1.0" },
+            agentInfo: { name: "gemini-web-acp", title: "Gemini Web ACP", version: "2.0.0" },
             agentCapabilities: {
               loadSession: true,
               promptCapabilities: { embeddedContext: true, image: true, audio: false },
@@ -931,7 +940,7 @@ export class AcpServer {
           `### Per-Account Gemini Usage${wantsLive ? " (live refreshed)" : " (cached SQLite)"}\n\n` +
           formatAccountUsage(rows, "md") +
           (rows.every((r) => r.five_hour_remaining_pct === null)
-            ? "\n\n_No live quota snapshots yet. Run `/usage live` or `gemini-web-acp usage --live` while Ardia is open._"
+            ? "\n\n_No live quota snapshots yet. Run `/usage live` or `gemini-web-acp usage --live` (direct `jSf9Qc` RPC, no browser required)._"
             : "");
       } else {
         reply = `Current: model=\`${session.model.id}\`, mode=\`${session.interactionMode}\`, thinking=\`${session.thinkingLevel}\`.`;
@@ -1119,7 +1128,9 @@ export class AcpServer {
           thread_id: session.threadId,
           account_id: result.accountId,
           account_tier: result.accountTier,
+          driver: result.driver ?? this.config.gemini_http.driver,
           interaction_mode: session.interactionMode,
+          thinking_level: session.thinkingLevel,
           requested_model: session.model.accountModel,
           observed_model: result.observedModel ?? null,
           prompt_tokens: turn.promptTokens,
@@ -1130,6 +1141,7 @@ export class AcpServer {
           total_output_tokens: totalOutputTokens,
           mcp_call_count: turn.mcpCallCount,
           latency_ms: latencyMs,
+          usage_5h_delta_pct: result.usage5hDeltaPct ?? null,
           status: result.status,
         });
       } catch (err) {
@@ -1379,12 +1391,14 @@ export class AcpServer {
     this.emitSessionUpdate(session.sessionId, {
       sessionUpdate: "usage_update",
       used: Math.floor(session.cumulativeContextTokens),
-      size: 1_048_576,
+      size: session.model.tier === "free" ? 32_768 : 1_048_576,
       cost: { amount: 0, currency: "USD" },
     });
   }
 
   private emitNotice(sessionId: string, notice: string | NoticePayload): void {
+    const sessionCaps = this.clientCapabilities?.session as Record<string, unknown> | undefined;
+    if (sessionCaps && sessionCaps.notices === false) return;
     const payload: NoticePayload = typeof notice === "string" ? { severity: "info", title: notice } : notice;
     const title = payload.title.trim();
     if (!title) return;

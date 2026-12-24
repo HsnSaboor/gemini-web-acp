@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { defaultAccounts, defaultConfig } from "../src/config.ts";
-import { AccountPool } from "../src/browser/pool.ts";
+import { BootstrapCache } from "../src/gemini-http/bootstrap.ts";
+import { GeminiHttpClient } from "../src/gemini-http/client.ts";
+import { GeminiHttpPool } from "../src/gemini-http/pool.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
 import {
   formatAccountsList,
@@ -107,7 +109,7 @@ describe("telemetry & rust wasm tokenizer", () => {
         thread_id: "thread-abc",
         account_id: "pro-2",
         conversation_url: "https://gemini.google.com/u/1/devmode/454438828f81b023?pageId=none",
-        model_id: "gemini-neon-pool",
+        model_id: "gemini-neon-high-pool",
         interaction_mode: "chat",
         thinking_level: "high",
         cwd: "/tmp/proj",
@@ -144,7 +146,7 @@ describe("telemetry & rust wasm tokenizer", () => {
         thread_id: "th-fmt",
         account_id: "mualim-pro",
         conversation_url: "https://gemini.google.com/u/1/devmode/abcdef1234567890?pageId=none",
-        model_id: "gemini-neon-pool",
+        model_id: "gemini-neon-high-pool",
         interaction_mode: "chat",
         thinking_level: "high",
         cwd: "/tmp/proj",
@@ -166,21 +168,12 @@ describe("telemetry & rust wasm tokenizer", () => {
       });
       const exhausted = db.getRecentExhaustedAccounts();
       expect(exhausted.map((e) => e.account_id)).toEqual(["mualim-pro"]);
-      const fakeBrowser = {
-        listTabs: async () => [],
-        listGroups: async () => [],
-        openTabInGroup: async () => "t",
-        navigate: async () => {},
-        holdTabs: async () => {},
-        releaseTabs: async () => {},
-        evalInTab: async <T>() => null as T,
-        closeTab: async () => {},
-        dispose() {},
-      };
-      const pool = new AccountPool(defaultAccounts().accounts, fakeBrowser, defaultConfig().browser);
-      expect(pool.hydrateCooldowns(exhausted)).toBe(1);
-      expect(pool.isCoolingDown("mualim-pro")).toBe(true);
-      expect(pool.isCoolingDown("alsaboor1-pro")).toBe(false);
+      const httpClient = new GeminiHttpClient();
+      const bootstrap = new BootstrapCache(httpClient);
+      const pool = new GeminiHttpPool(defaultAccounts().accounts, httpClient, bootstrap, defaultConfig().gemini_http);
+      pool.hydrateCooldowns(exhausted);
+      expect(pool.isCooledDown("mualim-pro")).toBe(true);
+      expect(pool.isCooledDown("alsaboor1-pro")).toBe(false);
       pool.dispose();
     } finally {
       db.close();

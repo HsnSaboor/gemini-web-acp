@@ -1,5 +1,8 @@
-import { statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
+import { AcpServer } from "./acp/server.ts";
+import { SessionContext } from "./acp/session.ts";
+import { exportArdiaCookies, readArdiaDevtoolsUrl } from "./browser/ardia-fallback.ts";
 import {
   ACCOUNTS_PATH,
   CONFIG_PATH,
@@ -8,12 +11,11 @@ import {
   loadConfig,
   logStderr,
 } from "./config.ts";
-import { AcpServer } from "./acp/server.ts";
-import { SessionContext } from "./acp/session.ts";
-import { ArdiaClient } from "./browser/ardia-client.ts";
-import { DevmodeDriver } from "./browser/devmode-driver.ts";
-import { AccountPool } from "./browser/pool.ts";
-import { parseUsageText } from "./browser/usage-scraper.ts";
+import { BootstrapCache } from "./gemini-http/bootstrap.ts";
+import { loadCalibration, parseCurlCommand, saveCalibration } from "./gemini-http/calibrate.ts";
+import { GeminiHttpClient } from "./gemini-http/client.ts";
+import { GeminiHttpPool } from "./gemini-http/pool.ts";
+import { GeminiHttpDriver } from "./gemini-http/stream.ts";
 import { startMcpServer } from "./mcp/server.ts";
 import { loadUserMcpConfigs } from "./mcp/user-mcp.ts";
 import {
@@ -38,21 +40,22 @@ function hasFlag(args: string[], name: string): boolean {
 }
 
 async function runAcp(): Promise<void> {
-  // Never let an unhandled async rejection tear down the MCP tunnel mid-thread.
   process.on("unhandledRejection", (reason) => {
     logStderr("acp", `Unhandled rejection: ${String(reason)}`);
   });
   process.on("uncaughtException", (err) => {
     logStderr("acp", `Uncaught exception: ${String(err)}`);
   });
+
   const config = loadConfig();
   const accounts = loadAccounts();
   const telemetry = new TelemetryDB(config.telemetry.db_path);
-  const ardia = new ArdiaClient(config.browser.socket_path);
-  const pool = new AccountPool(accounts, ardia, config.browser);
+  const httpClient = new GeminiHttpClient({ cookiesDir: config.gemini_http.cookies_dir });
+  const bootstrap = new BootstrapCache(httpClient);
+  const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
   pool.hydrateCooldowns(telemetry.getRecentExhaustedAccounts());
   pool.startKeepalive();
-  const driver = new DevmodeDriver(ardia, pool, config, telemetry);
+  const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, config, telemetry);
 
   let acpServer: AcpServer | null = null;
   const mcpServer = startMcpServer({
@@ -84,13 +87,10 @@ async function runAcp(): Promise<void> {
     }
     mcpServer.stop();
     pool.dispose();
-    ardia.dispose();
     telemetry.close();
   };
 
-  // When running as the compiled `gemini-web-acp` binary, detect on-disk upgrades
-  // (`bun run install-bin`) and exit cleanly once completely idle so T3 Code respawns
-  // the latest binary instead of keeping a stale primary hub alive across turns.
+  // Detect on-disk binary upgrades and exit cleanly once completely idle.
   const execPath = process.execPath;
   if (basename(execPath).startsWith("gemini-web-acp")) {
     let initialMtimeMs = 0;
@@ -110,14 +110,8 @@ async function runAcp(): Promise<void> {
           const currentMtimeMs = statSync(execPath).mtimeMs;
           if (currentMtimeMs > initialMtimeMs + 500) {
             consecutiveIdleUpgradeTicks += 1;
-            // Require two consecutive idle ticks (~20s) with zero local turns and zero
-            // in-flight MCP/peer HTTP requests so stdout is flushed and T3 Code treats
-            // the idle exit silently (never surfacing a mid-turn Provider error).
             if (consecutiveIdleUpgradeTicks < 2) return;
-            logStderr(
-              "acp",
-              `Detected updated binary at ${execPath}; exiting cleanly after idle grace window so T3 Code respawns latest version`,
-            );
+            logStderr("acp", `Detected updated binary at ${execPath}; exiting cleanly while idle`);
             cleanup();
             process.exit(0);
           } else {
@@ -185,25 +179,55 @@ async function runUsage(args: string[]): Promise<void> {
   const fmt: "table" | "json" | "md" = fmtRaw === "json" ? "json" : fmtRaw === "md" ? "md" : "table";
   try {
     if (live) {
-      const ardia = new ArdiaClient(config.browser.socket_path);
-      if (!ardia.isAvailable()) {
-        console.error("WARN: Ardia socket not available; showing cached SQLite quota snapshots.");
-      } else {
-        const pool = new AccountPool(accounts, ardia, config.browser);
-        const driver = new DevmodeDriver(ardia, pool, config, telemetry);
-        try {
-          const captured = await driver.scrapeUsage(account);
-          logStderr("usage", `Captured ${captured} live quota windows`);
-        } finally {
-          pool.dispose();
-          ardia.dispose();
-        }
+      const httpClient = new GeminiHttpClient({ cookiesDir: config.gemini_http.cookies_dir });
+      const bootstrap = new BootstrapCache(httpClient);
+      const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
+      try {
+        const captured = await pool.refreshUsage(account, "manual");
+        logStderr("usage", `Captured ${captured} live quota windows via jSf9Qc RPC`);
+      } finally {
+        pool.dispose();
       }
     }
     console.log(formatAccountUsage(telemetry.getAccountUsageSummaries(accounts, account), fmt));
   } finally {
     telemetry.close();
   }
+}
+
+async function runImportCookies(args: string[]): Promise<void> {
+  const config = loadConfig();
+  const accounts = loadAccounts();
+  const requestedProfile = parseFlag(args, "--profile");
+  const profiles = requestedProfile
+    ? [requestedProfile]
+    : [...new Set(accounts.map((a) => a.profile))];
+
+  const cookies = await exportArdiaCookies();
+  if (cookies.length === 0) {
+    console.error("No Google/Gemini cookies found in Ardia. Log in to gemini.google.com first.");
+    process.exit(1);
+  }
+  const client = new GeminiHttpClient({ cookiesDir: config.gemini_http.cookies_dir });
+  for (const profile of profiles) {
+    const path = client.saveProfileCookies(profile, cookies);
+    console.log(`Saved ${cookies.length} Google/Gemini cookies for profile "${profile}" -> ${path}`);
+  }
+}
+
+async function runCalibrateDevmode(args: string[]): Promise<void> {
+  const config = loadConfig();
+  const filePath = parseFlag(args, "--file");
+  const raw = filePath
+    ? readFileSync(filePath, "utf8")
+    : await new Response(Bun.stdin.stream()).text();
+  if (!raw.trim()) {
+    console.error("Provide a DevTools 'Copy as cURL' snippet via stdin or --file <path>.");
+    process.exit(1);
+  }
+  const cal = parseCurlCommand(raw);
+  const outPath = saveCalibration(cal, config.gemini_http.calibration_path);
+  console.log(`Calibrated ${cal.kind} (${cal.endpoint}) -> ${outPath}`);
 }
 
 function runAccounts(args: string[]): void {
@@ -266,13 +290,36 @@ function runExport(args: string[]): void {
 
 async function runDoctor(): Promise<void> {
   const checks: Array<{ name: string; ok: boolean; detail: string }> = [];
-  for (const bin of ["rg", "fd", "ardia", "cloudflared"]) {
+  for (const bin of ["rg", "fd", "cloudflared"]) {
     const found = Bun.which(bin);
     checks.push({ name: `bin:${bin}`, ok: Boolean(found), detail: found ?? "missing from PATH" });
   }
   const config = loadConfig();
-  checks.push({ name: "config", ok: true, detail: CONFIG_PATH });
-  checks.push({ name: "accounts", ok: true, detail: `${ACCOUNTS_PATH} (${loadAccounts().length} accounts)` });
+  const accounts = loadAccounts();
+  checks.push({ name: "driver", ok: true, detail: `${config.gemini_http.driver} (browserless HTTP/2)` });
+  checks.push({ name: "config", ok: existsSync(CONFIG_PATH), detail: CONFIG_PATH });
+  checks.push({ name: "accounts", ok: accounts.length > 0, detail: `${ACCOUNTS_PATH} (${accounts.length} accounts)` });
+
+  const client = new GeminiHttpClient({ cookiesDir: config.gemini_http.cookies_dir });
+  const profiles = [...new Set(accounts.map((a) => a.profile))];
+  for (const profile of profiles) {
+    const hasAuth = client.hasAuthCookies(profile);
+    checks.push({
+      name: `cookies:${profile}`,
+      ok: hasAuth,
+      detail: hasAuth
+        ? `${client.cookieFilePath(profile)} (${client.loadProfileCookies(profile).length} cookies)`
+        : `missing — run "gemini-web-acp import-cookies"`,
+    });
+  }
+
+  const cal = loadCalibration(config.gemini_http.calibration_path);
+  checks.push({
+    name: "calibration",
+    ok: true,
+    detail: cal ? `${cal.kind} (${cal.capturedAt})` : "default built-in processSession profile",
+  });
+
   const userMcps = loadUserMcpConfigs(process.cwd());
   checks.push({
     name: "user-mcp",
@@ -284,40 +331,29 @@ async function runDoctor(): Promise<void> {
   });
 
   const t0 = performance.now();
-  const tok = countTokens("gemini-web-acp rust wasm simd tokenizer probe");
+  const tok = countTokens("gemini-web-acp v2 browserless rust wasm simd tokenizer probe");
   checks.push({
     name: "tokenizer",
     ok: tok > 0,
     detail: `o200k_base rust-wasm-simd (${tok} tok in ${(performance.now() - t0).toFixed(1)}ms)`,
   });
 
-  const ardia = new ArdiaClient(config.browser.socket_path);
-  if (ardia.isAvailable()) {
-    try {
-      const st = await ardia.status();
-      checks.push({
-        name: "ardia-socket",
-        ok: true,
-        detail: `v${st.version} (${st.tabs} tabs, ${st.profiles} profiles)`,
-      });
-    } catch (err) {
-      checks.push({ name: "ardia-socket", ok: false, detail: String(err) });
-    } finally {
-      ardia.dispose();
-    }
-  } else {
-    checks.push({ name: "ardia-socket", ok: false, detail: `not found at ${ardia.socketPath}` });
-  }
+  const ardiaUrl = readArdiaDevtoolsUrl();
+  checks.push({
+    name: "ardia-opt",
+    ok: true,
+    detail: ardiaUrl
+      ? `optional CDP available (fallback_enabled=${config.gemini_http.fallback_enabled})`
+      : `not running (not required; fallback_enabled=${config.gemini_http.fallback_enabled})`,
+  });
 
   for (const c of checks) {
-    console.log(`${c.ok ? "OK  " : "WARN"} ${c.name.padEnd(14)} ${c.detail}`);
+    console.log(`${c.ok ? "OK  " : "WARN"} ${c.name.padEnd(16)} ${c.detail}`);
   }
-  // Sanity-check usage parser symbol is retained.
-  if (parseUsageText("5h: 10% used").length === 0) process.exitCode = 1;
 }
 
 function printHelp(): void {
-  console.log(`gemini-web-acp v0.1.0
+  console.log(`gemini-web-acp v2.0.0 (Pure-Browserless HTTP/2 + Bun AOT)
 
 Usage:
   gemini-web-acp [acp]                       Run ACP v1 stdio server + embedded MCP HTTP server
@@ -327,7 +363,9 @@ Usage:
   gemini-web-acp sessions [--cwd DIR] [--format table|json]
   gemini-web-acp stats [--account ID] [--daily | --window 5h] [--format table|json]
   gemini-web-acp export [--account ID] [--format csv|json]
-  gemini-web-acp doctor                      Check host binaries, tokenizer, config, and Ardia socket
+  gemini-web-acp import-cookies [--profile P] Extract live cookies from Ardia CDP into local jar
+  gemini-web-acp calibrate-devmode [--file F] Parse DevTools 'Copy as cURL' into calibration JSON
+  gemini-web-acp doctor                      Check binaries, cookie jars, tokenizer, and config
   gemini-web-acp init-config [--force]       Create ~/.config/gemini-web-acp/{config,accounts}.json`);
 }
 
@@ -344,6 +382,12 @@ async function main(): Promise<void> {
       break;
     case "usage":
       await runUsage(rest);
+      break;
+    case "import-cookies":
+      await runImportCookies(rest);
+      break;
+    case "calibrate-devmode":
+      await runCalibrateDevmode(rest);
       break;
     case "accounts":
       runAccounts(rest);

@@ -2,14 +2,23 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SessionHistoryMessage } from "../acp/handoff.ts";
-import { parseResetTimestampMs } from "../browser/usage-scraper.ts";
-import { DEFAULT_DB_PATH, expandHome, type AccountEntry, type AccountTier, type InteractionMode } from "../config.ts";
+import { parseResetTimestampMs } from "../gemini-http/rpc.ts";
+import {
+  DEFAULT_DB_PATH,
+  expandHome,
+  type AccountEntry,
+  type AccountTier,
+  type DriverMode,
+  type InteractionMode,
+  type ThinkingLevel,
+} from "../config.ts";
 
 export type TurnStatus =
   | "ok"
   | "downgraded"
   | "rate_limited"
   | "sandbox_full"
+  | "schema_drift"
   | "error"
   | "cancelled";
 
@@ -22,7 +31,9 @@ export interface TurnRecord {
   thread_id?: string | null;
   account_id: string;
   account_tier: AccountTier;
+  driver?: DriverMode;
   interaction_mode: InteractionMode;
+  thinking_level?: ThinkingLevel;
   requested_model: string;
   observed_model?: string | null;
   prompt_tokens: number;
@@ -33,6 +44,7 @@ export interface TurnRecord {
   total_output_tokens: number;
   mcp_call_count: number;
   latency_ms: number;
+  usage_5h_delta_pct?: number | null;
   status: TurnStatus;
 }
 
@@ -53,6 +65,7 @@ export interface QuotaSnapshotRecord {
   remaining_percent: number | null;
   resets_at: string | null;
   raw_json?: string | null;
+  source_rpc?: string | null;
   trigger_reason: QuotaTriggerReason;
 }
 
@@ -68,6 +81,7 @@ export interface DailyStatsRow {
   mcp_calls: number;
   rate_limit_hits: number;
   peak_usage_pct: number | null;
+  usage_5h_delta_sum: number | null;
 }
 
 export interface WindowStatsRow {
@@ -106,7 +120,9 @@ export interface ExportRow {
   created_at: string;
   account_id: string;
   account_tier: string;
+  driver: string;
   interaction_mode: string;
+  thinking_level: string;
   requested_model: string;
   observed_model: string | null;
   prompt_tokens: number;
@@ -117,6 +133,7 @@ export interface ExportRow {
   total_output_tokens: number;
   mcp_call_count: number;
   latency_ms: number;
+  usage_5h_delta_pct: number | null;
   status: string;
   latest_5h_used_pct: number | null;
 }
@@ -153,7 +170,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   conversation_url TEXT,
   model_id TEXT NOT NULL,
   interaction_mode TEXT NOT NULL DEFAULT 'chat',
-  thinking_level TEXT NOT NULL DEFAULT 'medium',
+  thinking_level TEXT NOT NULL DEFAULT 'high',
   cwd TEXT NOT NULL,
   title TEXT,
   has_sent_first_turn INTEGER NOT NULL DEFAULT 0,
@@ -171,7 +188,9 @@ CREATE TABLE IF NOT EXISTS turns (
   thread_id TEXT,
   account_id TEXT NOT NULL,
   account_tier TEXT NOT NULL,
+  driver TEXT NOT NULL DEFAULT 'http_utls',
   interaction_mode TEXT NOT NULL DEFAULT 'chat',
+  thinking_level TEXT NOT NULL DEFAULT 'high',
   requested_model TEXT NOT NULL,
   observed_model TEXT,
   prompt_tokens INTEGER NOT NULL,
@@ -182,6 +201,7 @@ CREATE TABLE IF NOT EXISTS turns (
   total_output_tokens INTEGER NOT NULL,
   mcp_call_count INTEGER NOT NULL DEFAULT 0,
   latency_ms INTEGER NOT NULL,
+  usage_5h_delta_pct REAL,
   status TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -212,6 +232,7 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
   remaining_percent REAL,
   resets_at TEXT,
   raw_json TEXT,
+  source_rpc TEXT DEFAULT 'jSf9Qc',
   trigger_reason TEXT NOT NULL,
   captured_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -271,6 +292,7 @@ export class TelemetryDB {
     this.db = new Database(resolved);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
     this.db.exec(SCHEMA_SQL);
+    this.migrateSchema();
 
     this.upsertSessionStmt = this.db.prepare(`
       INSERT INTO sessions (
@@ -316,18 +338,20 @@ export class TelemetryDB {
     this.insertTurnStmt = this.db.prepare(`
       INSERT INTO turns (
         turn_uuid, session_id, thread_id, account_id, account_tier,
-        interaction_mode, requested_model, observed_model,
+        driver, interaction_mode, thinking_level, requested_model, observed_model,
         prompt_tokens, mcp_result_tokens, total_input_tokens,
         text_output_tokens, mcp_call_tokens, total_output_tokens,
-        mcp_call_count, latency_ms, status
+        mcp_call_count, latency_ms, usage_5h_delta_pct, status
       ) VALUES (
         $turn_uuid, $session_id, $thread_id, $account_id, $account_tier,
-        $interaction_mode, $requested_model, $observed_model,
+        $driver, $interaction_mode, $thinking_level, $requested_model, $observed_model,
         $prompt_tokens, $mcp_result_tokens, $total_input_tokens,
         $text_output_tokens, $mcp_call_tokens, $total_output_tokens,
-        $mcp_call_count, $latency_ms, $status
+        $mcp_call_count, $latency_ms, $usage_5h_delta_pct, $status
       )
       ON CONFLICT(turn_uuid) DO UPDATE SET
+        driver = excluded.driver,
+        thinking_level = excluded.thinking_level,
         observed_model = excluded.observed_model,
         mcp_result_tokens = excluded.mcp_result_tokens,
         total_input_tokens = excluded.total_input_tokens,
@@ -336,6 +360,7 @@ export class TelemetryDB {
         total_output_tokens = excluded.total_output_tokens,
         mcp_call_count = excluded.mcp_call_count,
         latency_ms = excluded.latency_ms,
+        usage_5h_delta_pct = excluded.usage_5h_delta_pct,
         status = excluded.status
     `);
 
@@ -349,9 +374,9 @@ export class TelemetryDB {
 
     this.insertQuotaStmt = this.db.prepare(`
       INSERT INTO quota_snapshots (
-        account_id, window_type, used_percent, remaining_percent, resets_at, raw_json, trigger_reason
+        account_id, window_type, used_percent, remaining_percent, resets_at, raw_json, source_rpc, trigger_reason
       ) VALUES (
-        $account_id, $window_type, $used_percent, $remaining_percent, $resets_at, $raw_json, $trigger_reason
+        $account_id, $window_type, $used_percent, $remaining_percent, $resets_at, $raw_json, $source_rpc, $trigger_reason
       )
     `);
 
@@ -398,6 +423,19 @@ export class TelemetryDB {
     this.deleteConversationSlotsStmt = this.db.prepare(`
       DELETE FROM session_conversations WHERE session_id = $session_id
     `);
+  }
+
+  private migrateSchema(): void {
+    const addColIfMissing = (table: string, col: string, ddl: string) => {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === col)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+      }
+    };
+    addColIfMissing("turns", "driver", "TEXT NOT NULL DEFAULT 'http_utls'");
+    addColIfMissing("turns", "thinking_level", "TEXT NOT NULL DEFAULT 'high'");
+    addColIfMissing("turns", "usage_5h_delta_pct", "REAL");
+    addColIfMissing("quota_snapshots", "source_rpc", "TEXT DEFAULT 'jSf9Qc'");
   }
 
   private mapSessionRow(row: Record<string, unknown> | null): SessionRecord | null {
@@ -643,7 +681,9 @@ export class TelemetryDB {
       $thread_id: turn.thread_id ?? null,
       $account_id: turn.account_id,
       $account_tier: turn.account_tier,
+      $driver: turn.driver ?? "http_utls",
       $interaction_mode: turn.interaction_mode,
+      $thinking_level: turn.thinking_level ?? "high",
       $requested_model: turn.requested_model,
       $observed_model: turn.observed_model ?? null,
       $prompt_tokens: turn.prompt_tokens,
@@ -654,6 +694,7 @@ export class TelemetryDB {
       $total_output_tokens: turn.total_output_tokens,
       $mcp_call_count: turn.mcp_call_count,
       $latency_ms: turn.latency_ms,
+      $usage_5h_delta_pct: turn.usage_5h_delta_pct ?? null,
       $status: turn.status,
     });
   }
@@ -678,6 +719,7 @@ export class TelemetryDB {
       $remaining_percent: snap.remaining_percent,
       $resets_at: snap.resets_at,
       $raw_json: snap.raw_json ?? null,
+      $source_rpc: snap.source_rpc ?? "jSf9Qc",
       $trigger_reason: snap.trigger_reason,
     });
   }
@@ -703,7 +745,8 @@ export class TelemetryDB {
         SUM(t.total_input_tokens + t.total_output_tokens) AS total_tokens,
         SUM(t.mcp_call_count) AS mcp_calls,
         SUM(CASE WHEN t.status = 'rate_limited' THEN 1 ELSE 0 END) AS rate_limit_hits,
-        dq.peak_usage_pct
+        dq.peak_usage_pct,
+        SUM(t.usage_5h_delta_pct) AS usage_5h_delta_sum
       FROM turns t
       LEFT JOIN daily_quota dq ON dq.day = substr(t.created_at, 1, 10)
       ${where}
@@ -809,7 +852,9 @@ export class TelemetryDB {
         t.created_at,
         t.account_id,
         t.account_tier,
+        t.driver,
         t.interaction_mode,
+        t.thinking_level,
         t.requested_model,
         t.observed_model,
         t.prompt_tokens,
@@ -820,6 +865,7 @@ export class TelemetryDB {
         t.total_output_tokens,
         t.mcp_call_count,
         t.latency_ms,
+        t.usage_5h_delta_pct,
         t.status,
         (
           SELECT q.used_percent
