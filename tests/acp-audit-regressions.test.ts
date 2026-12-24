@@ -1232,4 +1232,170 @@ describe("Track 2 S-tier audit regressions", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Wave 5 Track 2: /compact summary survives session/load, cancel during rollback releaseTab aborts turn, and slow turn after session/delete does not resurrect session", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-w5-acp-"));
+    const dbPath = join(dir, "telemetry.db");
+    const db = new TelemetryDB(dbPath);
+    try {
+      const cfg = defaultConfig("sec");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      // 1. /compact summary survives session/load across AcpServer restart
+      {
+        const out1: Array<Record<string, unknown>> = [];
+        const acp1 = new AcpServer({
+          config: cfg,
+          telemetry: db,
+          executor: {
+            runTurn: async () => ({
+              text: "COMPACTED_SUMMARY_W5_MARKER: key decisions preserved.",
+              accountId: "mualim-pro",
+              accountTier: "pro",
+              status: "ok",
+              driver: "http_utls",
+            }),
+            releaseTab: async () => {},
+          },
+          writeLine: (line) => out1.push(JSON.parse(line) as Record<string, unknown>),
+        });
+        await acp1.handleMessage({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir } });
+        const sid = ((out1.find((m) => m.id === 1) as { result?: { sessionId?: string } })?.result?.sessionId)!;
+        const s1 = acp1.getSession(sid)!;
+        s1.hasSentFirstTurn = true;
+        s1.conversationUrl = "https://gemini.google.com/u/1/app/pre-compact";
+        await acp1.handleMessage({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "session/prompt",
+          params: { sessionId: sid, prompt: [{ type: "text", text: "/compact" }] },
+        });
+        await acp1.shutdown();
+
+        // New server instance reloads the compacted session
+        const capturedPrompts: string[] = [];
+        const out2: Array<Record<string, unknown>> = [];
+        const acp2 = new AcpServer({
+          config: cfg,
+          telemetry: db,
+          executor: {
+            runTurn: async (p) => {
+              capturedPrompts.push(p.promptText);
+              return {
+                text: "Continued after reload",
+                accountId: "mualim-pro",
+                accountTier: "pro",
+                status: "ok",
+                driver: "http_utls",
+              };
+            },
+          },
+          writeLine: (line) => out2.push(JSON.parse(line) as Record<string, unknown>),
+        });
+        await acp2.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/load", params: { sessionId: sid, cwd: dir } });
+        const reloaded = acp2.getSession(sid)!;
+        expect(reloaded.pendingCompactionSummary).toBe("COMPACTED_SUMMARY_W5_MARKER: key decisions preserved.");
+        expect(reloaded.cumulativeContextTokens).toBeGreaterThan(0);
+        await acp2.handleMessage({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "session/prompt",
+          params: { sessionId: sid, prompt: [{ type: "text", text: "Next question after reload" }] },
+        });
+        expect(capturedPrompts[0]).toContain("COMPACTED_SUMMARY_W5_MARKER: key decisions preserved.");
+        await acp2.shutdown();
+      }
+
+      // 2. session/cancel arriving during rollback releaseTab aborts before runTurn
+      {
+        let releaseResolve!: () => void;
+        const releaseGate = new Promise<void>((r) => {
+          releaseResolve = r;
+        });
+        let runTurnCalls = 0;
+        const out: Array<Record<string, unknown>> = [];
+        const acp = new AcpServer({
+          config: cfg,
+          telemetry: db,
+          executor: {
+            runTurn: async () => {
+              runTurnCalls += 1;
+              return { text: "should not run", accountId: "mualim-pro", accountTier: "pro", status: "ok", driver: "http_utls" };
+            },
+            releaseTab: async () => {
+              await releaseGate;
+            },
+          },
+          writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+        });
+        await acp.handleMessage({ jsonrpc: "2.0", id: 10, method: "session/new", params: { cwd: dir } });
+        const sid = ((out.find((m) => m.id === 10) as { result?: { sessionId?: string } })?.result?.sessionId)!;
+        const promptPromise = acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "session/prompt",
+          params: {
+            sessionId: sid,
+            prompt: [{ type: "text", text: "Context handoff (rollback)\n\nrolled back to turn 1\n\n<user_request>\nNew direction\n</user_request>" }],
+          },
+        });
+        await Bun.sleep(15);
+        await acp.handleMessage({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: sid } });
+        releaseResolve();
+        await promptPromise;
+        const reply = out.find((m) => m.id === 11) as { result?: { stopReason?: string } };
+        expect(reply?.result?.stopReason).toBe("cancelled");
+        expect(runTurnCalls).toBe(0);
+        await acp.shutdown();
+      }
+
+      // 3. Slow-unwinding turn after session/delete must not resurrect the deleted session row in SQLite
+      {
+        let turnUnwindResolve!: () => void;
+        const turnUnwindGate = new Promise<void>((r) => {
+          turnUnwindResolve = r;
+        });
+        const out: Array<Record<string, unknown>> = [];
+        const acp = new AcpServer({
+          config: cfg,
+          telemetry: db,
+          executor: {
+            runTurn: async () => {
+              await turnUnwindGate;
+              return {
+                text: "late unwind",
+                accountId: "mualim-pro",
+                accountTier: "pro",
+                status: "cancelled",
+                driver: "http_utls",
+                conversationUrl: "https://gemini.google.com/u/1/app/deleted-turn",
+              };
+            },
+          },
+          writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+        });
+        await acp.handleMessage({ jsonrpc: "2.0", id: 20, method: "session/new", params: { cwd: dir } });
+        const sid = ((out.find((m) => m.id === 20) as { result?: { sessionId?: string } })?.result?.sessionId)!;
+        const promptPromise = acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 21,
+          method: "session/prompt",
+          params: { sessionId: sid, prompt: [{ type: "text", text: "slow turn" }] },
+        });
+        await Bun.sleep(15);
+        // Delete session while turn is stuck past teardown wait timeout (1500ms)
+        await acp.handleMessage({ jsonrpc: "2.0", id: 22, method: "session/delete", params: { sessionId: sid } });
+        turnUnwindResolve();
+        await promptPromise;
+        expect(db.getSession(sid)).toBeNull();
+        expect(db.getSessionMessages(sid)).toEqual([]);
+        expect(db.getConversationSlots(sid)).toEqual([]);
+        await acp.shutdown();
+      }
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

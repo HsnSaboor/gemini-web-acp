@@ -117,9 +117,12 @@ export function normalizeContentBlocks(raw: unknown): McpToolResult {
         }
         if (type === "resource" && block.resource && typeof block.resource === "object") {
           const r = block.resource as Record<string, unknown>;
+          const redacted: Record<string, unknown> = { ...r };
+          if (typeof r.uri === "string") redacted.uri = redactUriCredentials(r.uri);
+          if (typeof r.text === "string") redacted.text = redactSecrets(r.text);
           return {
             type: "resource",
-            resource: typeof r.text === "string" ? { ...r, text: redactSecrets(r.text) } : r,
+            resource: redacted,
             ...optMeta(block),
           };
         }

@@ -4222,6 +4222,149 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         expect(res6.status).toBe("cancelled");
         expect(res6.submittedToGemini).toBe(false);
       }
+
+      // --- Wave 5 Track 1: Relay 1097 never replays original prompt; relay 429 preserves submittedToGemini/cursor & consumes handoff ---
+      {
+        const imgW5 = join(dir, "w5-relay.png");
+        writeFileSync(imgW5, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+        const appHtmlW5 = appHtml;
+        let roundIdx = 0;
+        const sentPrompts: string[] = [];
+        const clientW5a = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            if (url.includes("/app")) return new Response(appHtmlW5, { status: 200 });
+            if (url.includes("push.clients6.google.com/upload/")) {
+              return new Response("/contrib_service/ttl_1d/w5_relay_img", {
+                status: 200,
+                headers: { "x-guploader-uploadid": "u-w5-a", "x-goog-upload-url": "https://push.clients6.google.com/upload/?upload_id=u-w5-a" },
+              });
+            }
+            if (url.includes("ProcessFile")) {
+              return new Response(
+                `)]}'\n\n${JSON.stringify([["wrb.fr", "ProcessFile", JSON.stringify([null, null, null, ["att_w5_1097"]]), null, null, null, "generic"]])}`,
+                { status: 200 },
+              );
+            }
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              roundIdx += 1;
+              return new Response('[[0,["c","sid_w5a","",8]]]', {
+                status: 200,
+                headers: { "x-http-session-id": `gsid_w5a_${roundIdx}` },
+              });
+            }
+            if (url.includes("processSession") && init?.method === "POST") {
+              sentPrompts.push(String(init.body ?? ""));
+              return new Response("", { status: 200 });
+            }
+            if (url.includes("processSession")) {
+              if (roundIdx === 1) {
+                return new Response(makeChannelFrame("c_w5_1097", "r_w5_1", "rc_w5_1", "Round 1 done"), {
+                  status: 200,
+                });
+              }
+              // Relay round returns Bard error 1097
+              const errFrame = JSON.stringify([[1, { __sm__: { status: [[[null, null, [[null, [1097]]]]]] } }]]);
+              const closeFrame = JSON.stringify([[2, ["close"]]]);
+              return new Response(`${errFrame.length}\n${errFrame}${closeFrame.length}\n${closeFrame}`, { status: 200 });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        for (const acc of accounts) {
+          clientW5a.setProfileCookies(acc.profile, [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+        }
+        const bootstrapW5a = new BootstrapCache(clientW5a);
+        const poolW5a = new GeminiHttpPool(accounts, clientW5a, bootstrapW5a, cfg.gemini_http);
+        const driverW5a = new GeminiHttpDriver(clientW5a, bootstrapW5a, poolW5a, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        const sessionW5a = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+        sessionW5a.queueToolImage(imgW5, "screenshot", "hash-w5-1097");
+        const resW5a = await driverW5a.runTurn({
+          session: sessionW5a,
+          promptText: "UNIQUE_ORIGINAL_PROMPT_W5_1097",
+          onChunk: () => {},
+          onNotice: () => {},
+          signal: new AbortController().signal,
+        });
+        expect(resW5a.status).toBe("error");
+        expect(resW5a.submittedToGemini).toBe(true);
+        expect(resW5a.conversationUrl).toContain("w5_1097");
+        expect(resW5a.cursorRid).toBe("r_w5_1");
+        expect(resW5a.cursorRcid).toBe("rc_w5_1");
+        expect(roundIdx).toBe(2); // Round 1 + 1 relay attempt; NO 1097 fresh-chat replay and NO account rotation
+        expect(sentPrompts.filter((p) => p.includes("UNIQUE_ORIGINAL_PROMPT_W5_1097")).length).toBe(1);
+
+        // Relay round hitting HTTP 429 must still preserve submittedToGemini/cursor and consume pendingModeHandoff
+        const imgW5b = join(dir, "w5-relay-b.png");
+        writeFileSync(imgW5b, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+        let roundIdxB = 0;
+        const clientW5b = new GeminiHttpClient({
+          cookiesDir: dir,
+          fetchImpl: async (url, init) => {
+            if (url.includes("/app")) return new Response(appHtmlW5, { status: 200 });
+            if (url.includes("push.clients6.google.com/upload/")) {
+              return new Response("/contrib_service/ttl_1d/w5_relay_img_b", {
+                status: 200,
+                headers: { "x-guploader-uploadid": "u-w5-b", "x-goog-upload-url": "https://push.clients6.google.com/upload/?upload_id=u-w5-b" },
+              });
+            }
+            if (url.includes("ProcessFile")) {
+              return new Response(
+                `)]}'\n\n${JSON.stringify([["wrb.fr", "ProcessFile", JSON.stringify([null, null, null, ["att_w5_429"]]), null, null, null, "generic"]])}`,
+                { status: 200 },
+              );
+            }
+            if (url.includes("processSession") && url.includes("CVER=22")) {
+              roundIdxB += 1;
+              if (roundIdxB === 2) {
+                return new Response("Too Many Requests", { status: 429 });
+              }
+              return new Response('[[0,["c","sid_w5b","",8]]]', {
+                status: 200,
+                headers: { "x-http-session-id": `gsid_w5b_${roundIdxB}` },
+              });
+            }
+            if (url.includes("processSession") && init?.method === "POST") {
+              return new Response("", { status: 200 });
+            }
+            if (url.includes("processSession")) {
+              return new Response(makeChannelFrame("c_w5_429", "r_w5_2", "rc_w5_2", "Round 1 ok before 429"), {
+                status: 200,
+              });
+            }
+            return new Response(")]}'\n[]", { status: 200 });
+          },
+        });
+        for (const acc of accounts) {
+          clientW5b.setProfileCookies(acc.profile, [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+        }
+        const bootstrapW5b = new BootstrapCache(clientW5b);
+        const poolW5b = new GeminiHttpPool(accounts, clientW5b, bootstrapW5b, cfg.gemini_http);
+        const driverW5b = new GeminiHttpDriver(clientW5b, bootstrapW5b, poolW5b, cfg, undefined, {
+          botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        });
+        const sessionW5b = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+        sessionW5b.pendingModeHandoff = { fromMode: "chat", toMode: "task" };
+        sessionW5b.pendingHandoffReason = "mode_switch";
+        sessionW5b.queueToolImage(imgW5b, "screenshot", "hash-w5-429");
+        const resW5b = await driverW5b.runTurn({
+          session: sessionW5b,
+          promptText: "relay 429 preserves cursor and consumes handoff",
+          onChunk: () => {},
+          onNotice: () => {},
+          signal: new AbortController().signal,
+        });
+        expect(resW5b.status).toBe("rate_limited");
+        expect(resW5b.submittedToGemini).toBe(true);
+        expect(resW5b.conversationUrl).toContain("w5_429");
+        expect(resW5b.cursorRid).toBe("r_w5_2");
+        expect(resW5b.cursorRcid).toBe("rc_w5_2");
+        expect(sessionW5b.pendingModeHandoff).toBeNull();
+        expect(sessionW5b.pendingHandoffReason).toBeNull();
+        expect(roundIdxB).toBe(2);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

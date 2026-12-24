@@ -915,4 +915,51 @@ for await (const chunk of Bun.stdin.stream()) {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Wave 5 Track 3: isProtectedGlob brace/wildcard hardening, quoted/path/env -S bash bypasses, and resource.uri redaction", () => {
+    // 1. Single-item braces before multi-option braces + over-cap brace expansion (fail closed)
+    expect(isProtectedGlob("{src}/{foo,.env}")).toBe(true);
+    expect(isProtectedGlob("{a}/*.{txt,pem}")).toBe(true);
+    expect(isProtectedGlob("{a}/.{x,git}/config")).toBe(true);
+    const manyBranches = `{${Array.from({ length: 65 }, (_, i) => `a${i}`).join(",")},.env}`;
+    expect(isProtectedGlob(manyBranches)).toBe(true);
+
+    // 2. Leading wildcards targeting .env
+    expect(isProtectedGlob("*.env")).toBe(true);
+    expect(isProtectedGlob("**/*.env")).toBe(true);
+    expect(isProtectedGlob("**.env")).toBe(true);
+    expect(isProtectedGlob(".env.example")).toBe(false);
+    expect(isProtectedGlob("src/**/*.ts")).toBe(false);
+
+    // 3. Quoted inline env assignments, path-qualified/quoted wrappers, and env -S / --split-string
+    expect(() => assertSafeBashCommand('FOO="bar baz" rm -rf /')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('env FOO="bar baz" mkfs.ext4 /dev/sda')).toThrow(/mkfs/i);
+    expect(() => assertSafeBashCommand('FOO="a b" dd if=/dev/zero of=/dev/sda')).toThrow(/block device/i);
+    expect(() => assertSafeBashCommand('FOO="a b" chmod -R 777 /')).toThrow(/chmod/i);
+    expect(() => assertSafeBashCommand("/usr/bin/sudo rm -rf /")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('"rm" -rf /')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('env -S "rm -rf /"')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('env --split-string="mkfs.ext4 /dev/sda"')).toThrow(/mkfs/i);
+    expect(() => assertSafeBashCommand('env -S "FOO=1 sudo rm -rf /"')).toThrow(/catastrophic/i);
+    // Safe commands remain allowed
+    expect(() => assertSafeBashCommand('FOO="bar baz" echo hello')).not.toThrow();
+    expect(() => assertSafeBashCommand('env -S "echo safe"')).not.toThrow();
+
+    // 4. normalizeContentBlocks redacts resource.uri credentials
+    const normalized = normalizeContentBlocks({
+      content: [
+        {
+          type: "resource",
+          resource: {
+            uri: "https://alice:supersecret@example.com/data?api_key=sk-live-12345",
+            text: "ok",
+          },
+        },
+      ],
+    });
+    const resBlock = normalized.content[0] as { type: string; resource?: { uri?: string; text?: string } };
+    expect(resBlock.type).toBe("resource");
+    expect(resBlock.resource?.uri).not.toContain("supersecret");
+    expect(resBlock.resource?.uri).not.toContain("sk-live-12345");
+  });
 });

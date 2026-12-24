@@ -559,6 +559,15 @@ export class AcpServer {
                   conversationUrl: saved.conversation_url,
                   lastSyncedMessageId: lastMsgId,
                 });
+              } else if (!created.conversationUrl && !created.hasSentFirstTurn) {
+                const compactedMsg = this.telemetry.getSessionMessages(created.sessionId, 1)[0];
+                if (compactedMsg?.tool_summary === "compacted_summary" && compactedMsg.content.trim()) {
+                  created.pendingCompactionSummary = compactedMsg.content;
+                  created.cumulativeContextTokens = Math.min(
+                    created.getContextWindowLimit(),
+                    countTokens(compactedMsg.content),
+                  );
+                }
               }
               if (created.interactionMode !== saved.interaction_mode) {
                 created.conversationUrl =
@@ -884,7 +893,7 @@ export class AcpServer {
             });
             return;
           }
-          await this.handlePromptTurn(hasId ? id : undefined, session, p);
+          await this.handlePromptTurn(hasId ? id : undefined, session, p, enqueuedEpoch);
         });
         return;
       }
@@ -914,6 +923,7 @@ export class AcpServer {
     id: string | number | null | undefined,
     session: SessionContext,
     p: AcpPromptParams,
+    enqueuedEpoch?: number,
   ): Promise<void> {
     const hasId = id !== undefined;
     const sendReply = (payload: Record<string, unknown>) => {
@@ -1038,6 +1048,15 @@ export class AcpServer {
           logStderr("telemetry", `Failed to record compaction turn ${turn.turnUuid}: ${String(err)}`);
         }
         await this.executor.releaseTab?.(session);
+        if (!this.sessions.has(session.sessionId)) {
+          sendReply({
+            result: {
+              stopReason: "cancelled",
+              usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            },
+          });
+          return;
+        }
         session.resetForCompaction(summary);
         this.telemetry.deleteConversationSlots(session.sessionId);
         try {
@@ -1199,6 +1218,18 @@ export class AcpServer {
       session.inheritedFromThread = false;
       logStderr("acp", `Detected rollback/rewind handoff on ${session.sessionId}; clearing slots for fresh chat`);
       await this.executor.releaseTab?.(session);
+      if (
+        (enqueuedEpoch !== undefined && session.cancelEpoch !== enqueuedEpoch) ||
+        !this.sessions.has(session.sessionId)
+      ) {
+        sendReply({
+          result: {
+            stopReason: "cancelled",
+            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+          },
+        });
+        return;
+      }
       session.clearSlots();
       this.telemetry.deleteConversationSlots(session.sessionId);
       this.telemetry.clearSessionMessages(session.sessionId);
@@ -1441,7 +1472,8 @@ export class AcpServer {
             inboundHandoff.hasHandoff && inboundHandoff.handoffBody
               ? `[Prior harness context (${inboundHandoff.handoffKind ?? "handoff"}): ${inboundHandoff.handoffBody.slice(0, 2500)}]\n\n${cleanUser}`
               : cleanUser;
-          if (recordedUserContent) {
+          const sessionAlive = this.sessions.has(session.sessionId);
+          if (recordedUserContent && sessionAlive) {
             lastMsgId = this.telemetry.recordSessionMessage({
               session_id: session.sessionId,
               turn_uuid: turn.turnUuid,
@@ -1458,7 +1490,7 @@ export class AcpServer {
                 ? `${fullOutputText.trim()}\n\n[Turn stopped by user before completion]`
                 : "[Turn stopped by user before completion]"
               : fullOutputText.trim();
-          if (assistantContent) {
+          if (assistantContent && sessionAlive) {
             const assistantId = this.telemetry.recordSessionMessage({
               session_id: session.sessionId,
               turn_uuid: turn.turnUuid,
@@ -1476,7 +1508,13 @@ export class AcpServer {
         }
 
         const activeUrl = result.conversationUrl ?? session.conversationUrl;
-        if (activeUrl && result.accountId && result.accountId !== "unknown" && result.accountId !== "none") {
+        if (
+          this.sessions.has(session.sessionId) &&
+          activeUrl &&
+          result.accountId &&
+          result.accountId !== "unknown" &&
+          result.accountId !== "none"
+        ) {
           const syncedId =
             lastMsgId > 0
               ? lastMsgId
@@ -1508,6 +1546,7 @@ export class AcpServer {
           }
         }
       } else if (
+        this.sessions.has(session.sessionId) &&
         result.conversationUrl &&
         result.accountId &&
         result.accountId !== "unknown" &&
@@ -1733,6 +1772,7 @@ export class AcpServer {
   }
 
   private persistSession(session: SessionContext): void {
+    if (!this.sessions.has(session.sessionId)) return;
     try {
       this.telemetry.upsertSession(session.toRecord());
     } catch (err) {

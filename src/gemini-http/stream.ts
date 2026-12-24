@@ -1479,8 +1479,20 @@ export class GeminiHttpDriver implements PromptExecutor {
       isRelay: boolean;
     }): Promise<(PromptTurnResult & { nonRetryable?: boolean }) | null> => {
       let currentOpts = roundOpts;
-      const withFollowUpFlag = (res: PromptTurnResult): PromptTurnResult & { nonRetryable?: boolean } =>
-        round1Completed || currentOpts.isRelay ? { ...res, nonRetryable: true } : res;
+      const withFollowUpFlag = (res: PromptTurnResult): PromptTurnResult & { nonRetryable?: boolean } => {
+        if (!round1Completed && !currentOpts.isRelay) return res;
+        const resolvedUrl =
+          res.conversationUrl ??
+          (latestCursor?.cid ? conversationUrlFromCid(account.user_index, latestCursor.cid) : session.conversationUrl);
+        return {
+          ...res,
+          nonRetryable: true,
+          submittedToGemini: true,
+          conversationUrl: resolvedUrl,
+          cursorRid: res.cursorRid ?? latestCursor?.rid ?? null,
+          cursorRcid: res.cursorRcid ?? latestCursor?.rcid ?? null,
+        };
+      };
       while (true) {
         const outcome = await runRound(currentOpts);
         if (!outcome.ok) {
@@ -1555,6 +1567,8 @@ export class GeminiHttpDriver implements PromptExecutor {
           // on the same account with a context handoff instead of failing the turn.
           if (
             !expiredChatRetried &&
+            !round1Completed &&
+            !currentOpts.isRelay &&
             !signal.aborted &&
             currentOpts.startCursor?.cid &&
             /Conversation expired \(1097\)/i.test(errStr)
@@ -1616,14 +1630,14 @@ export class GeminiHttpDriver implements PromptExecutor {
                     this.pool.markAuthFailed(account.id);
                   }
                   const msg = `Attachment upload failed on ${account.id}: ${String(offloadErr)}`;
-                  return {
+                  return withFollowUpFlag({
                     text: msg,
                     accountId: account.id,
                     accountTier: account.tier,
                     status: "error",
                     driver: "http_utls",
                     errorMessage: msg,
-                  };
+                  });
                 } finally {
                   try {
                     unlinkSync(offloaded.tempFilePath);

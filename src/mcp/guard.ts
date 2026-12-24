@@ -75,23 +75,28 @@ const SUDO_VALUE_FLAGS = new Set([
 const ENV_VALUE_FLAGS = new Set([
   "-u",
   "-C",
-  "-S",
   "--unset",
   "--chdir",
-  "--split-string",
 ]);
 
+const SHELL_WORD_RE = /(?:[^\s"']|"[^"]*"|'[^']*')+/g;
+
+function normalizeCmdToken(tok: string): string {
+  return stripQuotes(tok).replace(/^\\/, "").replace(/^\/(?:usr\/)?s?bin\//, "");
+}
+
 function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | null {
-  const tokens = seg.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
+  const tokens = [...(seg.match(SHELL_WORD_RE) ?? [])];
   let idx = 0;
+  let splitExpansions = 0;
   while (idx < tokens.length) {
     const tok = tokens[idx]!;
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
       idx += 1;
       continue;
     }
-    if (tok === "sudo" || tok === "command" || tok === "env" || tok === "nohup" || tok === "time") {
-      const wrapper = tok;
+    const wrapper = normalizeCmdToken(tok);
+    if (wrapper === "sudo" || wrapper === "command" || wrapper === "env" || wrapper === "nohup" || wrapper === "time") {
       idx += 1;
       // Skip wrapper flags/env assignments like `env FOO=1`, `sudo -u root`, or `env -u HOME`
       while (idx < tokens.length) {
@@ -103,6 +108,28 @@ function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | nul
         if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(flag)) {
           idx += 1;
           continue;
+        }
+        if (wrapper === "env" && splitExpansions < 4) {
+          let splitPayload: string | null = null;
+          let consumed = 0;
+          if (flag === "-S" || flag === "--split-string") {
+            if (idx + 1 < tokens.length) {
+              splitPayload = stripQuotes(tokens[idx + 1]!);
+              consumed = 2;
+            }
+          } else if (flag.startsWith("--split-string=")) {
+            splitPayload = stripQuotes(flag.slice("--split-string=".length));
+            consumed = 1;
+          } else if (flag.startsWith("-S") && flag.length > 2) {
+            splitPayload = stripQuotes(flag.slice(2));
+            consumed = 1;
+          }
+          if (splitPayload !== null) {
+            splitExpansions += 1;
+            const expanded = splitPayload.match(SHELL_WORD_RE) ?? [];
+            tokens.splice(idx, consumed, ...expanded);
+            continue;
+          }
         }
         if (flag.startsWith("-")) {
           const takesArg =
@@ -120,7 +147,7 @@ function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | nul
   }
   const cmdTok = tokens[idx];
   if (!cmdTok) return null;
-  const cmd = cmdTok.replace(/^\\/, "").replace(/^\/(?:usr\/)?s?bin\//, "");
+  const cmd = normalizeCmdToken(cmdTok);
   return { cmd, args: tokens.slice(idx + 1) };
 }
 
@@ -277,23 +304,25 @@ const PROTECTED_GLOB_SEGMENT_RE =
 
 const SAFE_ENV_FILENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
 
-function expandSimpleBraces(pattern: string, maxVariants = 64): string[] {
+function expandSimpleBraces(pattern: string, maxVariants = 64): { variants: string[]; truncated: boolean } {
   const results = [pattern];
-  for (let i = 0; i < results.length && results.length < maxVariants; i += 1) {
+  let truncated = false;
+  for (let i = 0; i < results.length; i += 1) {
     const cur = results[i]!;
-    const match = cur.match(/\{([^{}]+)\}/);
+    const match = cur.match(/\{([^{}]*,[^{}]*)\}/);
     if (!match || match.index === undefined) continue;
     const parts = match[1]!.split(",");
-    if (parts.length <= 1) continue;
+    if (results.length - 1 + parts.length > maxVariants) {
+      truncated = true;
+      break;
+    }
     const prefix = cur.slice(0, match.index);
     const suffix = cur.slice(match.index + match[0].length);
-    const expanded = parts
-      .slice(0, maxVariants - results.length + 1)
-      .map((p) => `${prefix}${p}${suffix}`);
+    const expanded = parts.map((p) => `${prefix}${p}${suffix}`);
     results.splice(i, 1, ...expanded);
     i -= 1;
   }
-  return results;
+  return { variants: results, truncated };
 }
 
 function isProtectedGlobVariant(variant: string): boolean {
@@ -304,7 +333,7 @@ function isProtectedGlobVariant(variant: string): boolean {
     const lower = seg.toLowerCase();
     if (!lower) continue;
     if (SAFE_ENV_FILENAMES.has(lower)) continue;
-    if (/^\.env(?:\.|$|\*|\?|\[)/.test(lower)) return true;
+    if (/^(?:\*|\?)*\.env(?:\.|$|\*|\?|\[)/.test(lower)) return true;
   }
   return false;
 }
@@ -312,7 +341,9 @@ function isProtectedGlobVariant(variant: string): boolean {
 export function isProtectedGlob(glob: string): boolean {
   const trimmed = glob.trim();
   if (!trimmed) return false;
-  return expandSimpleBraces(trimmed).some(isProtectedGlobVariant);
+  const { variants, truncated } = expandSimpleBraces(trimmed);
+  if (truncated) return true;
+  return variants.some(isProtectedGlobVariant);
 }
 
 export function redactSecrets(text: string): string {
