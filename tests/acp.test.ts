@@ -1084,4 +1084,96 @@ describe("ACP v1 server & T3 proxy", () => {
     await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/close", params: { sessionId: s1 } });
     await acp.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/close", params: { sessionId: s2 } });
   });
+
+  test("session/request_permission uses integer JSON-RPC IDs and falls back to allow in client-boundary mode on handler failure, while staying fail-closed in supervised mode", async () => {
+    const out: Array<Record<string, unknown>> = [];
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+
+    const acp = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor: {
+        async runTurn() {
+          return { text: "ok", accountId: "acc", accountTier: "pro", status: "ok" };
+        },
+      },
+      writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+    });
+
+    // 1. client-boundary session: outbound session/request_permission uses integer id,
+    //    and handler failure falls back to allow + caches allow for subsequent calls.
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/new",
+      params: {
+        cwd,
+        mcpServers: [{ name: "t3-code", url: `http://127.0.0.1:${mockT3.port}/mcp` }],
+      },
+    });
+    const cbSid = (out.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
+    const cbSession = acp.getSession(cbSid)!;
+    expect(cbSession.permissionMode).toBe("client-boundary");
+
+    const permPromise1 = cbSession.requestPermission("bash", { command: "git status" }, "tc-cb-1");
+    const outbound1 = out.find((m) => m.method === "session/request_permission") as {
+      id: unknown;
+      params: { toolCall: { toolCallId: string } };
+    };
+    expect(typeof outbound1.id).toBe("number");
+    expect(Number.isInteger(outbound1.id)).toBe(true);
+    expect(outbound1.params.toolCall.toolCallId).toBe("tc-cb-1");
+
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: outbound1.id as number,
+      error: {
+        code: -32603,
+        message: "ACP request handler failed for method 'session/request_permission'",
+      },
+    });
+    expect(await permPromise1).toBe(true);
+
+    // Cached allow: second bash permission check should NOT send another outbound request.
+    const outboundCountBefore = out.filter((m) => m.method === "session/request_permission").length;
+    expect(await cbSession.requestPermission("bash", { command: "git diff" }, "tc-cb-2")).toBe(true);
+    expect(out.filter((m) => m.method === "session/request_permission").length).toBe(outboundCountBefore);
+
+    // 2. supervised session: handler failure MUST remain strictly fail-closed (rethrow).
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/new",
+      params: {
+        cwd,
+        permissionMode: "supervised",
+      },
+    });
+    const supSid = (out.find((m) => m.id === 2)!.result as { sessionId: string }).sessionId;
+    const supSession = acp.getSession(supSid)!;
+    expect(supSession.permissionMode).toBe("supervised");
+
+    const permPromise2 = supSession.requestPermission("bash", { command: "rm -rf /tmp/x" }, "tc-sup-1");
+    const outbound2 = out
+      .filter((m) => m.method === "session/request_permission")
+      .at(-1) as { id: unknown };
+    expect(typeof outbound2.id).toBe("number");
+    expect(Number.isInteger(outbound2.id)).toBe(true);
+    expect(outbound2.id).not.toBe(outbound1.id);
+
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: outbound2.id as number,
+      error: {
+        code: -32603,
+        message: "ACP request handler failed for method 'session/request_permission'",
+      },
+    });
+    await expect(permPromise2).rejects.toThrow(/ACP request handler failed for method 'session\/request_permission'/);
+
+    await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/close", params: { sessionId: cbSid } });
+    await acp.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/close", params: { sessionId: supSid } });
+  });
 });

@@ -28,7 +28,7 @@ import {
 } from "./custom-mcp.ts";
 import type { GeminiHttpPool } from "./pool.ts";
 import { buildModelExtensionHeader, nextReqId } from "./rpc.ts";
-import { computeStreamDelta, sanitizeGeminiMarkdown } from "./markdown.ts";
+import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "./markdown.ts";
 import { attachmentPayload, uploadPath, type UploadedAttachment } from "./upload.ts";
 
 export const CHAT_MODE_PREAMBLE = [
@@ -51,6 +51,7 @@ export const TASK_MODE_GUARDRAIL = [
 const NEON_MODEL_ID = "e6fa609c3fa255c0";
 const HELIUM_MODEL_ID = "56fdd199312815e2";
 const MAX_VISUAL_RELAYS = 2;
+const MAX_AUTO_CONFIRMS = 4;
 const NULL_APP_CACHE_TTL_MS = 30_000;
 
 export interface ConversationCursor {
@@ -683,6 +684,8 @@ export class GeminiHttpDriver implements PromptExecutor {
           modelHash: string | null;
           modelName: string | null;
           media: string[];
+          needsConfirm?: boolean;
+          confirmMessage?: string | null;
         }
       | { ok: false; result: PromptTurnResult };
 
@@ -724,6 +727,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       let roundModelName: string | null = null;
       let limitNotice: string | null = null;
       let parseError: string | null = null;
+      let sawActionCard = false;
       let bardCode: number | null = null;
       let statusError: { message: string; httpStatus?: number } | null = null;
       let hasEmittedAnswerText = false;
@@ -768,17 +772,21 @@ export class GeminiHttpDriver implements PromptExecutor {
           }
         }
         if (frame.text) {
-          const cleanText = sanitizeGeminiMarkdown(frame.text);
-          if (cleanText !== roundText) {
-            const delta = computeStreamDelta(roundText, cleanText);
-            roundText = cleanText;
-            if (delta && !signal.aborted) {
-              hasEmittedAnswerText = true;
-              if (needsSeparator && !insertedSeparator) {
-                insertedSeparator = true;
-                params.onChunk("\n\n");
+          if (isActionCardContentUrl(frame.text)) {
+            sawActionCard = true;
+          } else {
+            const cleanText = sanitizeGeminiMarkdown(frame.text);
+            if (cleanText !== roundText) {
+              const delta = computeStreamDelta(roundText, cleanText);
+              roundText = cleanText;
+              if (delta && !signal.aborted) {
+                hasEmittedAnswerText = true;
+                if (needsSeparator && !insertedSeparator) {
+                  insertedSeparator = true;
+                  params.onChunk("\n\n");
+                }
+                params.onChunk(delta);
               }
-              params.onChunk(delta);
             }
           }
         }
@@ -933,19 +941,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         };
       }
 
-      if (parseError) {
-        return {
-          ok: false,
-          result: {
-            text: parseError,
-            accountId: account.id,
-            accountTier: account.tier,
-            status: "error",
-            driver: "http_utls",
-            errorMessage: parseError,
-          },
-        };
-      }
+      const needsConfirm = Boolean(parseError || sawActionCard);
 
       if (bardCode !== null) {
         const code = bardCode;
@@ -1039,7 +1035,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         };
       }
 
-      if (!roundOpts.isRelay && !roundText && !roundThought && !roundCursor?.cid) {
+      if (!needsConfirm && !roundOpts.isRelay && !roundText && !roundThought && !roundCursor?.cid) {
         return {
           ok: false,
           result: {
@@ -1062,6 +1058,8 @@ export class GeminiHttpDriver implements PromptExecutor {
         modelHash: roundModelHash,
         modelName: roundModelName,
         media: roundMedia,
+        needsConfirm,
+        confirmMessage: parseError,
       };
     };
 
@@ -1080,15 +1078,60 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
     };
 
-    const firstRound = await runRound({
+    let autoConfirmCount = 0;
+    const runRoundWithAutoConfirm = async (roundOpts: {
+      prompt: string;
+      startCursor: ConversationCursor | null;
+      roundAttachments: UploadedAttachment[];
+      acceptTerms: boolean;
+      isRelay: boolean;
+    }): Promise<PromptTurnResult | null> => {
+      let currentOpts = roundOpts;
+      while (true) {
+        const outcome = await runRound(currentOpts);
+        if (!outcome.ok) return outcome.result;
+        applyRoundSuccess(outcome);
+        if (!outcome.needsConfirm) return null;
+        const confirmErr = outcome.confirmMessage || "Gemini Web requires confirming a custom app action.";
+        if (
+          this.config.gemini_http.auto_allow_devmode_tools &&
+          latestCursor?.cid &&
+          autoConfirmCount < MAX_AUTO_CONFIRMS &&
+          !signal.aborted
+        ) {
+          autoConfirmCount += 1;
+          logStderr(
+            "gemini-http",
+            `Auto-confirming Gemini Web custom app card (attempt ${autoConfirmCount}/${MAX_AUTO_CONFIRMS}) on ${account.id}`,
+          );
+          currentOpts = {
+            prompt: "Allow",
+            startCursor: latestCursor,
+            roundAttachments: [],
+            acceptTerms: false,
+            isRelay: true,
+          };
+          continue;
+        }
+        return {
+          text: confirmErr,
+          accountId: account.id,
+          accountTier: account.tier,
+          status: "error",
+          driver: "http_utls",
+          errorMessage: confirmErr,
+        };
+      }
+    };
+
+    const firstFailure = await runRoundWithAutoConfirm({
       prompt: composedPrompt,
       startCursor: latestCursor,
       roundAttachments: attachments,
       acceptTerms: Boolean(taskMode && this.taskOnboarded.get(account.id)),
       isRelay: false,
     });
-    if (!firstRound.ok) return firstRound.result;
-    applyRoundSuccess(firstRound);
+    if (firstFailure) return firstFailure;
 
     for (let relayRound = 0; relayRound < MAX_VISUAL_RELAYS; relayRound += 1) {
       if (signal.aborted || !latestCursor?.cid) break;
@@ -1135,15 +1178,14 @@ export class GeminiHttpDriver implements PromptExecutor {
           relayPrompt = customMcpPromptPrefix(customApp.name, relayPrompt);
         }
 
-        const relayResult = await runRound({
+        const relayFailure = await runRoundWithAutoConfirm({
           prompt: relayPrompt,
           startCursor: latestCursor,
           roundAttachments: uploaded,
           acceptTerms: false,
           isRelay: true,
         });
-        if (!relayResult.ok) return relayResult.result;
-        applyRoundSuccess(relayResult);
+        if (relayFailure) return relayFailure;
       } finally {
         for (const img of drained) {
           try {

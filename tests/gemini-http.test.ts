@@ -38,7 +38,7 @@ import {
 import { TelemetryDB } from "../src/telemetry/db.ts";
 import { encodeJSPBBase64 } from "../src/gemini-http/jspb.ts";
 import { drainChannelFrames, parseChannelFrameItems, ProcessSessionChannel } from "../src/gemini-http/channel.ts";
-import { sanitizeGeminiMarkdown } from "../src/gemini-http/markdown.ts";
+import { isActionCardContentUrl, sanitizeGeminiMarkdown } from "../src/gemini-http/markdown.ts";
 import { attachmentTypeFor, mimeForFile } from "../src/gemini-http/upload.ts";
 import { computeStreamDelta, stableMarkdownPrefix } from "../src/gemini-http/markdown.ts";
 import {
@@ -1062,6 +1062,178 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(chunks.join("")).toBe("Part 1 [Link](t3-thread://v2/e/t1) Part 2.");
       expect(notices.filter((n) => n.startsWith("MCP tool:"))).toEqual([]);
       session.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("isActionCardContentUrl and sanitizeGeminiMarkdown strip action_card_content URLs", () => {
+    expect(isActionCardContentUrl("http://googleusercontent.com/action_card_content/abc_123-XYZ")).toBe(true);
+    expect(isActionCardContentUrl("  https://googleusercontent.com/action_card_content/uuid-1234  ")).toBe(true);
+    expect(isActionCardContentUrl("Check http://googleusercontent.com/action_card_content/uuid-1234")).toBe(false);
+    expect(isActionCardContentUrl("https://example.com/action_card_content/uuid-1234")).toBe(false);
+
+    expect(sanitizeGeminiMarkdown("http://googleusercontent.com/action_card_content/abc_123")).toBe("");
+    expect(
+      sanitizeGeminiMarkdown("Before http://googleusercontent.com/action_card_content/abc_123 after."),
+    ).toBe("Before after.");
+    expect(
+      sanitizeGeminiMarkdown("Line 1\n\nhttps://googleusercontent.com/action_card_content/xyz-99\n\nLine 2"),
+    ).toBe("Line 1\n\nLine 2");
+  });
+
+  test("GeminiHttpDriver auto-confirms card 154 / action_card_content without leaking URL when auto_allow_devmode_tools is enabled, and fails cleanly when disabled", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemini-action-card-"));
+    try {
+      const makeCardPayload = (cid: string, rid: string, rcid: string) => {
+        const payload = new Array(43).fill(null);
+        payload[1] = [cid, rid];
+        const candidate = new Array(38).fill(null);
+        candidate[0] = rcid;
+        candidate[1] = ["http://googleusercontent.com/action_card_content/f9a8b7c6-1234"];
+        candidate[8] = [2];
+        const rich = new Array(35).fill(null);
+        rich[34] = [[null, { "154": [null, "GeminiACP", "Let Gemini share info to complete your task?"] }]];
+        candidate[12] = rich;
+        payload[4] = [candidate];
+        payload[39] = "e6fa609c3fa255c0";
+        payload[42] = "Neon";
+        return [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+      };
+
+      const makeAnswerPayload = (cid: string, rid: string, rcid: string, text: string) => {
+        const payload = new Array(43).fill(null);
+        payload[1] = [cid, rid];
+        const candidate = new Array(38).fill(null);
+        candidate[0] = rcid;
+        candidate[1] = [text];
+        candidate[8] = [2];
+        payload[4] = [candidate];
+        payload[39] = "e6fa609c3fa255c0";
+        payload[42] = "Neon";
+        return [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+      };
+
+      // Case 1: auto_allow_devmode_tools = true -> auto-sends "Allow" on same cursor and finishes cleanly
+      const sentBodies: string[] = [];
+      let streamRound = 0;
+      const fakeFetchAllow = async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-ac-${streamRound + 1}"]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gsid-ac-${streamRound + 1}` },
+          });
+        }
+        if (url.includes("processSession") && init?.method === "POST" && typeof init.body === "string") {
+          sentBodies.push(decodeURIComponent(init.body));
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          streamRound += 1;
+          const frame =
+            streamRound === 1
+              ? makeCardPayload("c_cardtest", "r_1", "rc_1")
+              : makeAnswerPayload("c_cardtest", "r_2", "rc_2", "Committed and pushed successfully.");
+          const f1 = JSON.stringify([[1, frame]]);
+          const f2 = JSON.stringify([[2, ["close"]]]);
+          return new Response(`${f1.length}\n${f1}${f2.length}\n${f2}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfgAllow = defaultConfig("sec");
+      cfgAllow.gemini_http.cookies_dir = dir;
+      cfgAllow.gemini_http.calibration_path = join(dir, "none.json");
+      cfgAllow.gemini_http.auto_allow_devmode_tools = true;
+      cfgAllow.mcp.load_pi_extensions = false;
+      cfgAllow.mcp.load_user_mcp = false;
+
+      const clientAllow = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: fakeFetchAllow });
+      clientAllow.setProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        { name: "SAPISID", value: "s", domain: ".google.com" },
+      ]);
+      const bootstrapAllow = new BootstrapCache(clientAllow);
+      const poolAllow = new GeminiHttpPool(defaultAccounts().accounts, clientAllow, bootstrapAllow, cfgAllow.gemini_http);
+      const driverAllow = new GeminiHttpDriver(clientAllow, bootstrapAllow, poolAllow, cfgAllow);
+      const sessionAllow = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfgAllow });
+
+      const chunksAllow: string[] = [];
+      const resAllow = await driverAllow.runTurn({
+        session: sessionAllow,
+        promptText: "Run git push",
+        onChunk: (d) => chunksAllow.push(d),
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+
+      expect(resAllow.status).toBe("ok");
+      expect(resAllow.text).toBe("Committed and pushed successfully.");
+      expect(chunksAllow.join("")).toBe("Committed and pushed successfully.");
+      expect(chunksAllow.join("")).not.toContain("action_card_content");
+      expect(streamRound).toBe(2);
+      expect(sentBodies.some((b) => b.includes('"Allow"') && b.includes('"c_cardtest"') && b.includes('"r_1"') && b.includes('"rc_1"'))).toBe(true);
+      sessionAllow.dispose();
+
+      // Case 2: auto_allow_devmode_tools = false -> fails cleanly without leaking action_card_content URL
+      let denyRound = 0;
+      const fakeFetchDeny = async (url: string): Promise<Response> => {
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-deny"]]`, { status: 200, headers: { "x-http-session-id": "gsid-deny" } });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          denyRound += 1;
+          const f1 = JSON.stringify([[1, makeCardPayload("c_carddeny", "r_d1", "rc_d1")]]);
+          const f2 = JSON.stringify([[2, ["close"]]]);
+          return new Response(`${f1.length}\n${f1}${f2.length}\n${f2}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfgDeny = defaultConfig("sec");
+      cfgDeny.gemini_http.cookies_dir = dir;
+      cfgDeny.gemini_http.calibration_path = join(dir, "none.json");
+      cfgDeny.gemini_http.auto_allow_devmode_tools = false;
+      cfgDeny.mcp.load_pi_extensions = false;
+      cfgDeny.mcp.load_user_mcp = false;
+
+      const clientDeny = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: fakeFetchDeny });
+      clientDeny.setProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        { name: "SAPISID", value: "s", domain: ".google.com" },
+      ]);
+      const bootstrapDeny = new BootstrapCache(clientDeny);
+      const poolDeny = new GeminiHttpPool(defaultAccounts().accounts, clientDeny, bootstrapDeny, cfgDeny.gemini_http);
+      const driverDeny = new GeminiHttpDriver(clientDeny, bootstrapDeny, poolDeny, cfgDeny);
+      const sessionDeny = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-jio", config: cfgDeny });
+
+      const chunksDeny: string[] = [];
+      const resDeny = await driverDeny.runTurn({
+        session: sessionDeny,
+        promptText: "Run git push",
+        onChunk: (d) => chunksDeny.push(d),
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+
+      expect(resDeny.status).toBe("error");
+      expect(resDeny.text).toContain("Gemini Web requires confirming a custom app action");
+      expect(resDeny.text).not.toContain("action_card_content");
+      expect(chunksDeny).toEqual([]);
+      expect(denyRound).toBe(1);
+      sessionDeny.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

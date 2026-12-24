@@ -209,8 +209,8 @@ export class AcpServer {
     signal?: AbortSignal,
   ): Promise<PermissionDecision> {
     if (signal?.aborted) return "reject_once";
-    const id = `perm-${this.nextOutboundId++}`;
-    const correlatedId = toolCallId ?? id;
+    const id = this.nextOutboundId++;
+    const correlatedId = toolCallId ?? `perm-${id}`;
     const session = this.sessions.get(sessionId);
     const desc = describeToolCall(toolName, args, session?.cwd ?? process.cwd());
     const response = await new Promise<Record<string, unknown>>((resolve, reject) => {

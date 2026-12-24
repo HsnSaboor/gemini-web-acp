@@ -1,15 +1,35 @@
 /**
+ * Returns true if the entire text is a Gemini Web safety confirmation action-card
+ * placeholder URL (`http://googleusercontent.com/action_card_content/<id>`).
+ */
+export function isActionCardContentUrl(text: string): boolean {
+  return /^https?:\/\/googleusercontent\.com\/action_card_content\/[a-z0-9_-]+$/i.test(text.trim());
+}
+
+/**
  * Unwraps Gemini Web's server-side link sanitizer which rewrites custom schemes
  * like `t3-thread://v2/...` into `https://www.google.com/search?q=t3-thread://...`
- * (and sometimes double-encodes `%3A` as `%253A`).
+ * (and sometimes double-encodes `%3A` as `%253A`), and strips any leaked
+ * `action_card_content` placeholder URLs.
  */
 export function sanitizeGeminiMarkdown(text: string): string {
   if (!text) return text;
-  if (!text.includes("google.com/search?q=")) return text;
-  return text.replace(
-    /https?:\/\/(?:www\.)?google\.com\/search\?q=(t3-thread:\/\/[^\s)>\]]+)/gi,
-    (_match, rawTarget: string) => rawTarget.replace(/%25([0-9A-Fa-f]{2})/g, "%$1"),
-  );
+  let result = text;
+  if (result.includes("google.com/search?q=")) {
+    result = result.replace(
+      /https?:\/\/(?:www\.)?google\.com\/search\?q=(t3-thread:\/\/[^\s)>\]]+)/gi,
+      (_match, rawTarget: string) => rawTarget.replace(/%25([0-9A-Fa-f]{2})/g, "%$1"),
+    );
+  }
+  if (/googleusercontent\.com\/action_card_content\//i.test(result)) {
+    result = result
+      .replace(/[ \t]*https?:\/\/googleusercontent\.com\/action_card_content\/[a-z0-9_-]+[ \t]*/gi, (match) =>
+        match.startsWith(" ") && match.endsWith(" ") ? " " : "",
+      )
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+  return result;
 }
 
 /**

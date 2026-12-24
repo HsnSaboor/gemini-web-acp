@@ -637,13 +637,29 @@ export class SessionContext implements McpSessionLike {
     const cached = this.permissionDecisions.get(toolName);
     if (cached === "allow") return true;
     if (cached === "reject") return false;
-    const decision = await this.askPermission(
-      this.sessionId,
-      toolName,
-      args,
-      toolCallId,
-      this.abortController?.signal,
-    );
+    let decision: PermissionDecision | boolean;
+    try {
+      decision = await this.askPermission(
+        this.sessionId,
+        toolName,
+        args,
+        toolCallId,
+        this.abortController?.signal,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAborted = Boolean(this.abortController?.signal.aborted) || /cancel|abort/i.test(msg);
+      const isHandlerFailure = /request handler failed|method not found|-32601|not implemented/i.test(msg);
+      if (!isAborted && isHandlerFailure && this.permissionMode === "client-boundary") {
+        logStderr(
+          "session",
+          `session/request_permission handler failed in client-boundary mode for ${toolName}; falling back to allow (${msg})`,
+        );
+        this.permissionDecisions.set(toolName, "allow");
+        return true;
+      }
+      throw err;
+    }
     if (decision === "allow_always") {
       this.permissionDecisions.set(toolName, "allow");
       return true;
