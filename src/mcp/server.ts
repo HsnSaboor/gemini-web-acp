@@ -91,7 +91,42 @@ const IMG_MIME_EXT: Record<string, string> = {
   "image/jpeg": ".jpg",
   "image/webp": ".webp",
   "image/gif": ".gif",
+  "image/avif": ".avif",
+  "image/svg+xml": ".svg",
 };
+
+const MAX_TOOL_RESPONSE_CHARS = 120_000;
+
+function truncateWireContent(blocks: McpToolResult["content"]): McpToolResult["content"] {
+  let remaining = MAX_TOOL_RESPONSE_CHARS;
+  let truncated = false;
+  const out: McpToolResult["content"] = [];
+  for (const block of blocks) {
+    if (block.type !== "text" || typeof block.text !== "string") {
+      out.push(block);
+      continue;
+    }
+    if (remaining <= 0) {
+      truncated = true;
+      continue;
+    }
+    if (block.text.length <= remaining) {
+      out.push(block);
+      remaining -= block.text.length;
+    } else {
+      out.push({
+        ...block,
+        text: `${block.text.slice(0, remaining)}\n...[tool output truncated at ${MAX_TOOL_RESPONSE_CHARS} chars]`,
+      });
+      remaining = 0;
+      truncated = true;
+    }
+  }
+  if (truncated && out.every((b) => b.type !== "text" || !(b.text ?? "").includes("truncated at"))) {
+    out.push({ type: "text", text: `...[tool output truncated at ${MAX_TOOL_RESPONSE_CHARS} chars]` });
+  }
+  return out;
+}
 
 function queueResultImages(session: McpSessionLike, toolName: string, result: McpToolResult): number {
   if (!session.queueToolImage) return 0;
@@ -235,9 +270,12 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           signal: AbortSignal.timeout(55_000),
         },
       );
+      if (fwd.status === 202 || fwd.status === 204) {
+        return new Response(null, { status: fwd.status });
+      }
       return new Response(await fwd.text(), {
         status: fwd.status,
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": fwd.headers.get("content-type") ?? "application/json" },
       });
     } catch (err) {
       const errName = (err as { name?: string })?.name ?? "";
@@ -280,7 +318,12 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     const match = /^\/mcp\/([^/]+)$/.exec(url.pathname);
     if (!match) return new Response("Not Found", { status: 404 });
 
-    const token = decodeURIComponent(match[1] ?? "");
+    let token: string;
+    try {
+      token = decodeURIComponent(match[1] ?? "");
+    } catch {
+      return new Response("Unauthorized", { status: 401 });
+    }
     if (!secretsMatch(token, config.secret)) {
       return new Response("Unauthorized", { status: 401 });
     }
@@ -310,15 +353,22 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return rpcErr(null, -32600, "Invalid Request", 400);
     }
-    const body = parsed as { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+    const body = parsed as { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
     if (body.jsonrpc !== undefined && body.jsonrpc !== "2.0") {
       return rpcErr(body.id ?? null, -32600, "Invalid Request: jsonrpc must be '2.0'", 400);
     }
 
       const hasId = "id" in body && body.id !== undefined;
       const id = body.id ?? null;
-      const params = body.params ?? {};
-      const method = body.method ?? req.headers.get("mcp-method") ?? "";
+      if (body.params !== undefined && (typeof body.params !== "object" || body.params === null || Array.isArray(body.params))) {
+        return rpcErr(id, -32602, "Invalid params: expected object");
+      }
+      const params = (body.params ?? {}) as Record<string, unknown>;
+      const rawMethod = typeof body.method === "string" ? body.method : req.headers.get("mcp-method") ?? "";
+      const method = rawMethod.trim();
+      if (!method) {
+        return rpcErr(id, -32600, "Invalid Request: missing method", 400);
+      }
       logStderr("mcp-http", `POST ${method}${typeof params.name === "string" ? `(${params.name})` : ""}`);
       const meta =
         params._meta && typeof params._meta === "object"
@@ -394,8 +444,11 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       if (method === "tools/call") {
         const toolName =
           typeof params.name === "string" ? params.name : req.headers.get("mcp-name") ?? "";
+        if (params.arguments !== undefined && (typeof params.arguments !== "object" || params.arguments === null || Array.isArray(params.arguments))) {
+          return rpcErr(id, -32602, "Invalid params: 'arguments' must be an object");
+        }
         const rawArgs =
-          params.arguments && typeof params.arguments === "object"
+          params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
             ? { ...(params.arguments as Record<string, unknown>) }
             : {};
         const requestedSessionId =
@@ -424,12 +477,14 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             isModern,
           );
         }
+        const failedPeerPorts = new Set<number>();
         let session = preferPeerRouting ? null : getSession(requestedSessionId);
         if (!session && requestedSessionId && isPrimary && peers.size > 0) {
           const peerPort = peers.get(requestedSessionId);
           if (peerPort) {
             const forwarded = await forwardToPeer(requestedSessionId, peerPort, rawBodyText, req.headers);
             if (forwarded) return forwarded;
+            failedPeerPorts.add(peerPort);
           }
         }
         if (!session && requestedSessionId) {
@@ -450,7 +505,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         }
         if (!session) {
           if (isPrimary && peers.size > 0 && (!requestedSessionId || totalActiveSessions <= 1)) {
-            const tried = new Set<number>();
+            const tried = new Set<number>(failedPeerPorts);
             for (const [peerSid, peerPort] of [...peers.entries()].reverse()) {
               if (tried.has(peerPort)) continue;
               tried.add(peerPort);
@@ -588,10 +643,11 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
 
         // Once images are staged to disk for browserless HTTP visual relay, strip multi-MB base64 blocks
         // from the wire response so they don't bloat cloudflared only to be discarded by DevMode.
-        const wireContent =
+        const filteredContent =
           queuedImages > 0
             ? result.content.filter((block) => block.type !== "image")
             : result.content;
+        const wireContent = truncateWireContent(filteredContent);
 
         const wireResult: Record<string, unknown> = {
           content: wireContent,

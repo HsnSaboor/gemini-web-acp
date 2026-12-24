@@ -18,6 +18,7 @@ import {
 import { GeminiHttpPool } from "../src/gemini-http/pool.ts";
 import {
   buildModelExtensionHeader,
+  callBatchExecute,
   parseAccountPrefsPayload,
   parseBatchexecuteResponse,
   parseModelCatalogFull,
@@ -51,6 +52,7 @@ import {
   parseCustomMcpPermissions,
   selectCustomMcpApp,
 } from "../src/gemini-http/custom-mcp.ts";
+import { ArdiaFallbackDriver } from "../src/browser/ardia-fallback.ts";
 
 describe("gemini-http v2.0 browserless protocol & driver", () => {
   test("parses WIZ_global_data tokens and detects auth redirects", () => {
@@ -1565,6 +1567,448 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(sentPayloads.some((p) => p.includes("c_deadbeef1234") && p.includes("r_saved_99") && p.includes("rc_saved_88"))).toBe(true);
       session.dispose();
       db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("pool round-robins new threads, preserves strict sticky pinning, and cools down auth-failed accounts", () => {
+    const cfg = defaultConfig("sec");
+    const accounts = defaultAccounts().accounts;
+    const client = new GeminiHttpClient();
+    const bootstrap = new BootstrapCache(client);
+    const pool = new GeminiHttpPool(accounts, client, bootstrap, cfg.gemini_http);
+    const model = resolveModelSpec("gemini-neon-high-pool");
+
+    // Cold-start round-robin across all 3 Pro accounts for brand-new threads.
+    const t1 = pool.selectCandidates(model).map((a) => a.id);
+    const t2 = pool.selectCandidates(model).map((a) => a.id);
+    const t3 = pool.selectCandidates(model).map((a) => a.id);
+    expect([t1[0], t2[0], t3[0]]).toEqual(["mualim-pro", "alsaboor1-pro", "mughalistian-pro"]);
+
+    // Strict sticky pinning always keeps preferredAccountId first regardless of round-robin cursor.
+    expect(pool.selectCandidates(model, "alsaboor1-pro")[0]?.id).toBe("alsaboor1-pro");
+    expect(pool.selectCandidates(model, "alsaboor1-pro")[0]?.id).toBe("alsaboor1-pro");
+
+    // Once mualim-pro has 5% usage, unprobed accounts (0%) are preferred for new threads.
+    pool.updateQuotaCache("mualim-pro", {
+      tierCode: 2,
+      isLimited: false,
+      rawJson: "[]",
+      windows: [{ windowType: "5h", windowCode: 1, usedPercent: 5, remainingPercent: 95, remainingUnits: 2280, totalUnits: 2400, resetsAt: null }],
+    });
+    const afterUsage = pool.selectCandidates(model);
+    expect(afterUsage[0]?.id).not.toBe("mualim-pro");
+
+    // markAuthFailed puts broken account into cooldown.
+    pool.markAuthFailed("alsaboor1-pro");
+    expect(pool.isCooledDown("alsaboor1-pro")).toBe(true);
+    expect(pool.selectCandidates(model).some((a) => a.id === "alsaboor1-pro")).toBe(false);
+    pool.dispose();
+  });
+
+  test("sanitizeGeminiMarkdown unwraps local paths, tilde paths, t3-context, strips authuser, and protects code spans", () => {
+    const input = [
+      "See [server.ts](https://www.google.com/search?q=/home/saboor/code/gemini-web-acp/src/acp/server.ts&authuser=1)",
+      "and [cfg](https://www.google.com/url?q=%7E%2F.config%2Fgemini-web-acp%2Fconfig.json&sa=D&usg=AOv123)",
+      "and [file](https://www.google.com/search?q=file:///home/saboor/test.ts:42&authuser=0)",
+      "and [ctx](https://www.google.com/search?q=t3-context://v1/file/file_abc&authuser=1)",
+      "and [Confirm](http://googleusercontent.com/action_card_content/abc_123)",
+      "Inline code: `https://www.google.com/search?q=t3-thread://v2/keep-me`",
+      "```md",
+      "[Keep](https://www.google.com/search?q=/abs/inside/fence&authuser=1)",
+      "http://googleusercontent.com/action_card_content/keep_in_code",
+      "```",
+    ].join("\n");
+
+    const out = sanitizeGeminiMarkdown(input);
+    expect(out).toContain("[server.ts](/home/saboor/code/gemini-web-acp/src/acp/server.ts)");
+    expect(out).toContain("[cfg](~/.config/gemini-web-acp/config.json)");
+    expect(out).toContain("[file](file:///home/saboor/test.ts:42)");
+    expect(out).toContain("[ctx](t3-context://v1/file/file_abc)");
+    expect(out).not.toContain("[Confirm]()");
+    expect(out).not.toContain("abc_123");
+    // Code spans and fenced blocks must remain untouched.
+    expect(out).toContain("`https://www.google.com/search?q=t3-thread://v2/keep-me`");
+    expect(out).toContain("[Keep](https://www.google.com/search?q=/abs/inside/fence&authuser=1)");
+    expect(out).toContain("http://googleusercontent.com/action_card_content/keep_in_code");
+  });
+
+  test("401/403 rotates cookies and refreshes WIZ once on same pinned account, and callBatchExecute retries 401/503", async () => {
+    // Verify AuthExpiredError messages trigger pinned-account failover if refresh also fails.
+    expect(shouldFailoverFromPinnedAccount({
+      text: 'Google session expired for mualim-pro (/u/1). Run "gemini-web-acp import-cookies".',
+      accountId: "mualim-pro",
+      accountTier: "pro",
+      status: "error",
+      driver: "http_utls",
+    })).toBe(true);
+    expect(shouldFailoverFromPinnedAccount({
+      text: "Account trust verification failed (1033)",
+      accountId: "mualim-pro",
+      accountTier: "pro",
+      status: "error",
+      driver: "http_utls",
+    })).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), "gwa-auth-refresh-"));
+    try {
+      let wizVersion = 0;
+      let rotateCalls = 0;
+      let openCalls = 0;
+      let rpc401Calls = 0;
+      let rpc503Calls = 0;
+      const fetchImpl = async (url: string): Promise<Response> => {
+        if (url.includes("RotateCookiesPage")) {
+          return new Response("init('-1', 658, 0, 0, 300)", { status: 200 });
+        }
+        if (url.includes("RotateCookies")) {
+          rotateCalls += 1;
+          return new Response(`)]}'\n[["identity.hfcr",300]]`, {
+            status: 200,
+            headers: { "set-cookie": "__Secure-1PSIDTS=fresh_ts; Domain=.google.com; Path=/; Secure" },
+          });
+        }
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          wizVersion += 1;
+          return new Response(
+            `{"SNlM0e":"tok_v${wizVersion}","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"srv_v${wizVersion}"}`,
+            { status: 200 },
+          );
+        }
+        if (url.includes("rpcids=jSf9Qc")) {
+          rpc401Calls += 1;
+          if (rpc401Calls === 1) return new Response("Unauthorized", { status: 401 });
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "jSf9Qc", "[2,[],false]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("rpcids=otAQ7b")) {
+          rpc503Calls += 1;
+          if (rpc503Calls === 1) return new Response("Service Unavailable", { status: 503 });
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "otAQ7b", "[]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          openCalls += 1;
+          if (openCalls === 1) return new Response("Unauthorized", { status: 401 });
+          return new Response(`[["c","sid-refreshed"]]`, { status: 200, headers: { "x-http-session-id": "gsid-refreshed" } });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          const payload: unknown[] = new Array(25).fill(null);
+          payload[1] = ["c_same_acc", "r_refreshed_1"];
+          payload[4] = [["rc_refreshed_1", ["Recovered after 401 refresh!"], null, null, null, null, null, null, [2]]];
+          const f1 = JSON.stringify([[1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]]]]);
+          const f2 = JSON.stringify([[2, ["close"]]]);
+          return new Response(`${f1.length}\n${f1}${f2.length}\n${f2}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfg = defaultConfig("sec");
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+      const accounts = [
+        { id: "mualim-pro", label: "Mualim", tier: "pro" as const, profile: "pro", user_index: 1, priority: 1, models: ["gemini-neon"] },
+        { id: "alsaboor1-pro", label: "Saboor", tier: "pro" as const, profile: "pro", user_index: 2, priority: 2, models: ["gemini-neon"] },
+      ];
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl });
+      client.setProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        { name: "SAPISID", value: "s", domain: ".google.com" },
+      ]);
+      const bootstrap = new BootstrapCache(client);
+      const pool = new GeminiHttpPool(accounts, client, bootstrap, cfg.gemini_http);
+
+      // Verify callBatchExecute refreshes WIZ on 401 and retries once on transient 503.
+      const rpcFrame1 = await callBatchExecute({ client, bootstrap, account: accounts[0]!, rpcId: "jSf9Qc" });
+      expect(rpcFrame1.rpcId).toBe("jSf9Qc");
+      expect(rpc401Calls).toBe(2);
+      const rpcFrame2 = await callBatchExecute({ client, bootstrap, account: accounts[0]!, rpcId: "otAQ7b" });
+      expect(rpcFrame2.rpcId).toBe("otAQ7b");
+      expect(rpc503Calls).toBe(2);
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg);
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      session.assignedAccountId = "mualim-pro";
+      session.hasSentFirstTurn = true;
+
+      const res = await driver.runTurn({
+        session,
+        promptText: "still on mualim-pro?",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("ok");
+      expect(res.accountId).toBe("mualim-pro");
+      expect(res.text).toBe("Recovered after 401 refresh!");
+      expect(rotateCalls).toBeGreaterThanOrEqual(1);
+      expect(openCalls).toBe(2);
+      session.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("bardCode 1097 expired conversation auto-recovers on same account with context handoff", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-1097-"));
+    try {
+      let xmlhttpCalls = 0;
+      const sentPayloads: string[] = [];
+      const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-1097"]]`, { status: 200, headers: { "x-http-session-id": "gsid-1097" } });
+        }
+        if (url.includes("processSession") && body.includes("req0___data__")) {
+          sentPayloads.push(decodeURIComponent(body));
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          xmlhttpCalls += 1;
+          if (xmlhttpCalls === 1) {
+            const errFrame = JSON.stringify([[1, { __sm__: { status: [[[null, null, [[null, [1097]]]]]] } }]]);
+            const closeFrame = JSON.stringify([[2, ["close"]]]);
+            return new Response(`${errFrame.length}\n${errFrame}${closeFrame.length}\n${closeFrame}`, { status: 200 });
+          }
+          const payload: unknown[] = new Array(25).fill(null);
+          payload[1] = ["c_fresh_after_1097", "r_new_1"];
+          payload[4] = [["rc_new_1", ["Recovered with handoff!"], null, null, null, null, null, null, [2]]];
+          const f1 = JSON.stringify([[1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]]]]);
+          const f2 = JSON.stringify([[2, ["close"]]]);
+          return new Response(`${f1.length}\n${f1}${f2.length}\n${f2}`, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfg = defaultConfig("sec");
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+      const accounts = [
+        { id: "mualim-pro", label: "Mualim", tier: "pro" as const, profile: "pro", user_index: 1, priority: 1, models: ["gemini-neon"] },
+      ];
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl });
+      client.setProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        { name: "SAPISID", value: "s", domain: ".google.com" },
+      ]);
+      const bootstrap = new BootstrapCache(client);
+      const pool = new GeminiHttpPool(accounts, client, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg);
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      session.assignedAccountId = "mualim-pro";
+      session.loadSlots([{
+        session_id: session.sessionId,
+        account_id: "mualim-pro",
+        interaction_mode: "chat",
+        conversation_url: "https://gemini.google.com/u/1/app/expired12345",
+        last_synced_message_id: 2,
+        cursor_rid: "r_old",
+        cursor_rcid: "rc_old",
+      }]);
+
+      const res = await driver.runTurn({
+        session,
+        promptText: "continue please",
+        getHandoffContext: () => [
+          { id: 1, session_id: session.sessionId, role: "user", content: "remember secret ALPHA-99" },
+          { id: 2, session_id: session.sessionId, role: "assistant", content: "Noted ALPHA-99" },
+        ],
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("ok");
+      expect(res.accountId).toBe("mualim-pro");
+      expect(res.conversationUrl).toContain("fresh_after_1097");
+      expect(sentPayloads.length).toBe(2);
+      expect(sentPayloads[1]).toContain("ALPHA-99");
+      session.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("suppresses prefix-flicker duplicate chunks and preserves cursor on mid-stream error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-flicker-"));
+    try {
+      let mode: "flicker" | "stall" = "flicker";
+      const fetchImpl = async (url: string): Promise<Response> => {
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-flk"]]`, { status: 200, headers: { "x-http-session-id": "gsid-flk" } });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          if (mode === "flicker") {
+            const makeP = (txt: string, rcid: string) => {
+              const p: unknown[] = new Array(25).fill(null);
+              p[1] = ["c_flk_1", "r_flk_1"];
+              p[4] = [[rcid, [txt], null, null, null, null, null, null, [1]]];
+              return [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, p]]]]]];
+            };
+            const f1 = JSON.stringify([[1, makeP("Hello world", "rc_1")]]);
+            const f2 = JSON.stringify([[2, makeP("Hello", "rc_1")]]); // shorter prefix flicker!
+            const f3 = JSON.stringify([[3, makeP("Hello world!", "rc_1")]]);
+            const f4 = JSON.stringify([[4, ["close"]]]);
+            return new Response(`${f1.length}\n${f1}${f2.length}\n${f2}${f3.length}\n${f3}${f4.length}\n${f4}`, { status: 200 });
+          }
+          // Mid-stream failure after receiving cid/rid/rcid
+          const encoder = new TextEncoder();
+          const p: unknown[] = new Array(25).fill(null);
+          p[1] = ["c_stall_keep", "r_stall_7"];
+          p[4] = [["rc_stall_9", ["Partial"], null, null, null, null, null, null, [1]]];
+          const f1 = JSON.stringify([[1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, p]]]]]]]]);
+          let pulled = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (pulled === 0) {
+                pulled += 1;
+                controller.enqueue(encoder.encode(`${f1.length}\n${f1}`));
+              } else {
+                controller.error(new Error("ECONNRESET"));
+              }
+            },
+          });
+          return new Response(stream, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfg = defaultConfig("sec");
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+      const accounts = [
+        { id: "mualim-pro", label: "Mualim", tier: "pro" as const, profile: "pro", user_index: 1, priority: 1, models: ["gemini-neon"] },
+      ];
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl });
+      client.setProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        { name: "SAPISID", value: "s", domain: ".google.com" },
+      ]);
+      const bootstrap = new BootstrapCache(client);
+      const pool = new GeminiHttpPool(accounts, client, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg);
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+
+      const chunks: string[] = [];
+      const r1 = await driver.runTurn({
+        session,
+        promptText: "hi",
+        onChunk: (d) => chunks.push(d),
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+      expect(r1.status).toBe("ok");
+      expect(chunks.join("")).toBe("Hello world!");
+
+      mode = "stall";
+      const r2 = await driver.runTurn({
+        session,
+        promptText: "next",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+      expect(r2.status).toBe("error");
+      expect(r2.conversationUrl).toContain("stall_keep");
+      expect(r2.cursorRid).toBe("r_stall_7");
+      expect(r2.cursorRcid).toBe("rc_stall_9");
+      session.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("channel handles post-commit EOF/idle cleanly, skips non-frame lines, expands MIME types, and ArdiaFallbackDriver honors abort", async () => {
+    // 1. drainChannelFrames skips unexpected non-frame lines without wedging.
+    const framed = `garbage_header_line\n12\n[[1,["noop"]]]`;
+    const drained = drainChannelFrames(framed);
+    expect(drained.items.length).toBe(1);
+    expect(drained.rest).toBe("");
+
+    // 2. Expanded code/image MIME types in upload.ts.
+    expect(mimeForFile("Cargo.toml")).toBe("text/plain");
+    expect(mimeForFile("App.svelte")).toBe("text/plain");
+    expect(mimeForFile("main.cpp")).toBe("text/plain");
+    expect(mimeForFile("photo.heic")).toBe("image/heic");
+
+    // 3. Post-commit idle timeout returns cleanly instead of throwing stall error.
+    const dir = mkdtempSync(join(tmpdir(), "gwa-post-commit-"));
+    try {
+      let pollCount = 0;
+      const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.includes("CVER=22")) {
+          return new Response(`[["c","sid-pc"]]`, { status: 200, headers: { "x-http-session-id": "gsid-pc" } });
+        }
+        if (url.includes("TYPE=xmlhttp")) {
+          pollCount += 1;
+          if (pollCount === 1) {
+            const payload: unknown[] = new Array(26).fill(null);
+            payload[1] = ["c_pc", "r_pc"];
+            payload[4] = [["rc_pc", ["Done!"], null, null, null, null, null, null, [2]]];
+            payload[25] = "response_committed";
+            const f1 = JSON.stringify([[1, [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]]]]);
+            return new Response(`${f1.length}\n${f1}`, { status: 200 });
+          }
+          // Second poll goes silent after commit — should exit cleanly, not throw!
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+          });
+        }
+        return new Response("", { status: 200 });
+      };
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl });
+      client.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      const bootstrap = new BootstrapCache(client);
+      const ch = new ProcessSessionChannel(
+        client,
+        bootstrap,
+        { snlm0e: "t", cfb2h: "b", fdrfje: "1", hl: "en", userIndex: 1, fetchedAtMs: Date.now() },
+        { id: "mualim-pro", profile: "pro", user_index: 1, tier: "pro" },
+        { modelHash: "e6fa609c3fa255c0", modelMode: 3, thinkingLevel: "high", requestId: "req-pc", idleTimeoutMs: 40, maxConsecutiveIdleTimeouts: 2 },
+      );
+      await ch.open();
+      const kinds: string[] = [];
+      await ch.readRecords((r) => { kinds.push(r.kind); });
+      expect(kinds).toContain("payload");
+      expect(kinds).toContain("end");
+
+      // 4. ArdiaFallbackDriver honors pre-aborted signal immediately.
+      const cfg = defaultConfig("sec");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      const ac = new AbortController();
+      ac.abort();
+      const fallback = new ArdiaFallbackDriver();
+      const fbRes = await fallback.runTurn({
+        session,
+        promptText: "hi",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: ac.signal,
+      });
+      expect(fbRes.status).toBe("cancelled");
+      session.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

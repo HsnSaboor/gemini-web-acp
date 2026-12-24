@@ -6,22 +6,44 @@ export function isActionCardContentUrl(text: string): boolean {
   return /^https?:\/\/googleusercontent\.com\/action_card_content\/[a-z0-9_-]+$/i.test(text.trim());
 }
 
-/**
- * Unwraps Gemini Web's server-side link sanitizer which rewrites custom schemes
- * like `t3-thread://v2/...` into `https://www.google.com/search?q=t3-thread://...`
- * (and sometimes double-encodes `%3A` as `%253A`), and strips any leaked
- * `action_card_content` placeholder URLs.
- */
-export function sanitizeGeminiMarkdown(text: string): string {
-  if (!text) return text;
-  let result = text;
-  if (result.includes("google.com/search?q=")) {
-    result = result.replace(
-      /https?:\/\/(?:www\.)?google\.com\/search\?q=(t3-thread:\/\/[^\s)>\]]+)/gi,
-      (_match, rawTarget: string) => rawTarget.replace(/%25([0-9A-Fa-f]{2})/g, "%$1"),
-    );
+const GOOGLE_WRAPPER_RE =
+  /https?:\/\/(?:www\.)?google\.com\/(?:search|url)\?(?:[^)\s\]>]*&)?(?:q|url)=([^\s)>\]]+)/gi;
+
+function unwrapSingleGoogleHref(match: string, rawEncodedTarget: string): string {
+  // Strip Google-injected trailing query params (e.g. &authuser=1, &sa=D, &usg=...)
+  const cleaned = rawEncodedTarget.replace(/&(?:authuser|sa|source|ust|usg|ved|ei|oq|gs_lcrp)=[^&\s)>\]]*/gi, "");
+  let target = cleaned.replace(/%25([0-9A-Fa-f]{2})/g, "%$1");
+  // Check if the wrapped target is a local/custom scheme that Gemini Web mangled.
+  const decodedCheck = (() => {
+    try {
+      return decodeURIComponent(target);
+    } catch {
+      return target;
+    }
+  })();
+  if (/^(?:t3-thread|t3-context):\/\//i.test(target)) {
+    return target;
+  }
+  if (/^(?:t3-thread|t3-context):\/\//i.test(decodedCheck)) {
+    return decodedCheck;
+  }
+  if (/^(?:file:\/\/\/|~\/|\/[^\s/])/.test(decodedCheck)) {
+    return decodedCheck;
+  }
+  return match;
+}
+
+function sanitizeOutsideCode(segment: string): string {
+  let result = segment;
+  if (/google\.com\/(?:search|url)\?/i.test(result)) {
+    result = result.replace(GOOGLE_WRAPPER_RE, unwrapSingleGoogleHref);
   }
   if (/googleusercontent\.com\/action_card_content\//i.test(result)) {
+    // Strip markdown links whose href is an action_card_content placeholder (prevents `[label]()`).
+    result = result.replace(
+      /\[[^\]]*\]\(\s*https?:\/\/googleusercontent\.com\/action_card_content\/[a-z0-9_-]+\s*\)/gi,
+      "",
+    );
     result = result
       .replace(/[ \t]*https?:\/\/googleusercontent\.com\/action_card_content\/[a-z0-9_-]+[ \t]*/gi, (match) =>
         match.startsWith(" ") && match.endsWith(" ") ? " " : "",
@@ -30,6 +52,26 @@ export function sanitizeGeminiMarkdown(text: string): string {
       .trim();
   }
   return result;
+}
+
+/**
+ * Unwraps Gemini Web's server-side link sanitizer which rewrites custom schemes
+ * (`t3-thread://`, `t3-context://`) and local paths (`/abs/path`, `~/...`, `file:///...`)
+ * into `https://www.google.com/search?q=...` or `google.com/url?q=...` redirects,
+ * and strips any leaked `action_card_content` placeholder URLs while preserving
+ * fenced code blocks and inline code spans verbatim.
+ */
+export function sanitizeGeminiMarkdown(text: string): string {
+  if (!text) return text;
+  if (!/google\.com\/(?:search|url)\?|googleusercontent\.com\/action_card_content\//i.test(text)) {
+    return text;
+  }
+  // Split around fenced code blocks (```...```) and inline code spans (`...`) so code is never mutated.
+  const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  for (let i = 0; i < parts.length; i += 2) {
+    parts[i] = sanitizeOutsideCode(parts[i]!);
+  }
+  return parts.join("");
 }
 
 /**

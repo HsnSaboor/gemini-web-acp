@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { resolveFsPath } from "../config.ts";
 
 const PROTECTED_BASENAMES = new Set([
@@ -23,8 +23,29 @@ const SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/\b((?:Set-)?Cookie:\s+)[A-Za-z0-9_.-]+=[^\r\n]+/gi, "$1[REDACTED]"],
   [/\b(SAPISID|__Secure-[13]PSID(?:TS)?|SSID|HSID|APISID)(=)[^;\s"']+/gi, "$1$2[REDACTED]"],
   [/\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password)\s*[:=]\s*["']?)[^\s"',;}{]{8,}/gi, "$1[REDACTED]"],
-  [/\b(?:sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{15,})\b/g, "[REDACTED_TOKEN]"],
+  [/\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{15,}|npm_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED_TOKEN]"],
 ];
+
+const CATASTROPHIC_BASH_PATTERNS: readonly [RegExp, string][] = [
+  // rm with recursive+force targeting root (/ or /*) or home (~ or $HOME)
+  [/(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive)\s+(?:--no-preserve-root\s+)?(?:\/(?:\*|\s|$|[;&|])|~(?:\/\*|\/|\s|$|[;&|])|\$HOME(?:\/\*|\/|\s|$|[;&|]))/, "destructive rm targeting root or home directory"],
+  // Classic bash fork bomb
+  [/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, "fork bomb"],
+  // Filesystem format or raw block-device overwrite
+  [/(?:^|[;&|]\s*)(?:sudo\s+)?mkfs(?:\.[a-z0-9]+)?\b/, "mkfs filesystem format"],
+  [/(?:^|[;&|]\s*)(?:sudo\s+)?dd\b[^;&|]*\bof=\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|mmcblk\d+|disk\d+)/, "raw block device overwrite via dd"],
+  [/>\s*\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|mmcblk\d+)/, "raw block device redirect"],
+  // Recursive world-writable chmod on root
+  [/(?:^|[;&|]\s*)(?:sudo\s+)?chmod\s+(?:-R|--recursive)\s+777\s+\/(?:\s|$|[;&|])/, "recursive chmod 777 on /"],
+];
+
+export function assertSafeBashCommand(command: string): void {
+  for (const [re, reason] of CATASTROPHIC_BASH_PATTERNS) {
+    if (re.test(command)) {
+      throw new Error(`Blocked catastrophic bash command (${reason})`);
+    }
+  }
+}
 
 function resolveCanonicalPath(filePath: string, cwd?: string): string {
   const abs = resolveFsPath(filePath, cwd);
@@ -72,6 +93,9 @@ export function isProtectedPath(filePath: string, cwd?: string, allowlist: strin
 }
 
 export function assertPathAllowed(filePath: string, cwd: string, allowlist: string[] = []): void {
+  if (filePath.includes("\0")) {
+    throw new Error("Access blocked for invalid path containing null byte");
+  }
   if (isProtectedPath(filePath, cwd, allowlist)) {
     throw new Error(`Access blocked for protected path: ${filePath}`);
   }
@@ -96,7 +120,7 @@ export function snapshotBeforeMutation(cwd: string, targetPath: string, maxSnaps
   const abs = resolveFsPath(targetPath, cwd);
   if (!existsSync(abs)) return null;
   const rel = relative(cwd, abs);
-  const safeName = (rel.startsWith("..") ? basename(abs) : rel).replaceAll(sep, "__");
+  const safeName = (rel.startsWith("..") ? basename(abs) : rel).replace(/[/\\]/g, "__");
   const snapDir = join(cwd, SNAPSHOT_DIR);
   mkdirSync(snapDir, { recursive: true });
   const dest = join(snapDir, `${Date.now()}-${randomBytes(3).toString("hex")}-${safeName}`);

@@ -63,6 +63,7 @@ export interface PromptExecutor {
     session: SessionContext;
     promptText: string;
     systemContext?: string;
+    getSystemContext?: () => string;
     imagePaths?: string[];
     docPaths?: string[];
     getHandoffContext?: () => SessionHistoryMessage[];
@@ -178,6 +179,16 @@ export class AcpServer {
         this.sessionPromptQueues.delete(sessionId);
       }
     }
+  }
+
+  async shutdown(timeoutMs = 2000): Promise<void> {
+    this.rejectPendingPermissions(undefined, "ACP server shutting down");
+    const sids = [...this.sessions.keys()];
+    if (sids.length === 0) return;
+    await Promise.race([
+      Promise.allSettled(sids.map((sid) => this.teardownSession(sid))),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
   }
 
   private async teardownSession(sid: string, opts?: { deleteTelemetry?: boolean }): Promise<void> {
@@ -587,6 +598,9 @@ export class AcpServer {
             logStderr("acp", `Failed to copy fork history ${sid} -> ${forked.sessionId}: ${String(err)}`);
           }
         }
+        forked.cumulativeContextTokens =
+          source?.cumulativeContextTokens ??
+          this.telemetry.getSessionContextTokens(sid, forked.getContextWindowLimit());
         this.sessions.set(forked.sessionId, forked);
         this.lastSessionId = forked.sessionId;
         this.persistSession(forked);
@@ -685,6 +699,9 @@ export class AcpServer {
           session.title = nextTitle || null;
           session.titleLockedByClient = Boolean(session.title);
           this.persistSession(session);
+          if (session.title === null) {
+            this.telemetry.updateSessionTitle(session.sessionId, null);
+          }
           this.emitSessionUpdate(session.sessionId, {
             sessionUpdate: "session_info_update",
             title: session.title,
@@ -778,10 +795,21 @@ export class AcpServer {
   ): Promise<void> {
     const extracted = extractPromptPayload(p.prompt ?? []);
     const rawPrompt = extracted.text;
+    const cleanupExtractedTempFiles = () => {
+      for (const f of extracted.tempFiles) {
+        try {
+          unlinkSync(f);
+        } catch {
+          // Ignore temp cleanup failure.
+        }
+      }
+      extracted.tempFiles.length = 0;
+    };
 
     // Handle /compact (T3 Code compactViaAdvertisedCommand) by summarizing and resetting to a fresh chat.
     const compactMatch = /^\/compact(?:\s+([\s\S]+))?$/i.exec(rawPrompt.trim());
     if (compactMatch) {
+      cleanupExtractedTempFiles();
       const focus = (compactMatch[1] ?? "").trim();
       const compactionId = `cmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       this.emitSessionUpdate(session.sessionId, {
@@ -911,25 +939,43 @@ export class AcpServer {
     // Handle local instant slash commands without burning Gemini Web quota.
     const slashMatch = /^\/(model|mode|thinking|stats|usage|sessions|handoff)(?:\s+([^\n]+))?\s*$/i.exec(rawPrompt.trim());
     if (slashMatch) {
+      cleanupExtractedTempFiles();
       const cmd = slashMatch[1]!.toLowerCase();
       const args = (slashMatch[2] ?? "").trim().split(/\s+/).filter(Boolean);
       const arg = args[0] ?? "";
       let reply = "";
       if (cmd === "model" && arg) {
-        const m = session.setModel(arg);
-        this.persistSession(session);
-        this.emitSessionStateUpdates(session);
-        reply = `Switched model to \`${m.id}\` (mode: \`${m.interactionMode}\`).`;
+        if (!MODEL_SPEC_BY_ID.has(arg)) {
+          reply = `Unknown model \`${arg}\`. Valid models: ${MODEL_SPECS.map((m) => `\`${m.id}\``).join(", ")}.`;
+        } else {
+          const prevMode = session.interactionMode;
+          const m = session.setModel(arg);
+          this.persistSession(session);
+          this.emitSessionStateUpdates(session, prevMode);
+          reply = `Switched model to \`${m.id}\` (mode: \`${m.interactionMode}\`).`;
+        }
       } else if (cmd === "mode" && arg) {
-        const mode = session.setMode(arg);
-        this.persistSession(session);
-        this.emitSessionStateUpdates(session);
-        reply = `Switched mode to \`${mode}\`.`;
+        const normMode = arg.toLowerCase();
+        if (normMode !== "chat" && normMode !== "task") {
+          reply = `Invalid mode \`${arg}\`. Valid modes: \`chat\`, \`task\`.`;
+        } else {
+          const prevMode = session.interactionMode;
+          const mode = session.setMode(normMode);
+          this.persistSession(session);
+          this.emitSessionStateUpdates(session, prevMode);
+          reply = `Switched mode to \`${mode}\`.`;
+        }
       } else if (cmd === "thinking" && arg) {
-        const level = session.setThinkingLevel(arg);
-        this.persistSession(session);
-        this.emitSessionStateUpdates(session);
-        reply = `Set thinking level to \`${level}\`.`;
+        const normLevel = arg.toLowerCase();
+        if (!(THINKING_LEVELS as readonly string[]).includes(normLevel)) {
+          reply = `Invalid thinking level \`${arg}\`. Valid levels: ${THINKING_LEVELS.map((l) => `\`${l}\``).join(", ")}.`;
+        } else {
+          const prevMode = session.interactionMode;
+          const level = session.setThinkingLevel(normLevel);
+          this.persistSession(session);
+          this.emitSessionStateUpdates(session, prevMode);
+          reply = `Set thinking level to \`${level}\`.`;
+        }
       } else if (cmd === "stats") {
         reply = "```text\n" + formatDailyStats(this.telemetry.getDailyStats(arg || undefined)) + "\n```";
       } else if (cmd === "sessions") {
@@ -1040,13 +1086,18 @@ export class AcpServer {
     }
     promptParts.push(effectiveRawPrompt);
     const promptText = promptParts.join("\n\n");
-    const systemContext = !session.hasSentFirstTurn
-      ? buildTurn1ContextBlock({
-          cwd: session.cwd,
-          userMcpConfigs: session.getUserMcpConfigs(),
-          skills: discoveredSkills,
-        })
-      : undefined;
+    const buildSystemContext = () =>
+      buildTurn1ContextBlock({
+        cwd: session.cwd,
+        userMcpConfigs: session.getUserMcpConfigs(),
+        skills: discoveredSkills,
+      });
+    const willOpenNewChat =
+      !session.hasSentFirstTurn ||
+      !session.conversationUrl ||
+      Boolean(session.pendingModeHandoff) ||
+      Boolean(session.pendingHandoffReason);
+    const systemContext = willOpenNewChat ? buildSystemContext() : undefined;
 
     // If T3 Code sent an inbound cross-harness/rollback handoff, the thread already has its own
     // title in T3 Code — lock it so we never overwrite it with "Context handoff (...)".
@@ -1078,6 +1129,7 @@ export class AcpServer {
           session,
           promptText,
           systemContext,
+          getSystemContext: buildSystemContext,
           imagePaths: extracted.imagePaths,
           docPaths,
           getHandoffContext: () => this.telemetry.getSessionMessages(session.sessionId, 60),
@@ -1115,13 +1167,7 @@ export class AcpServer {
           errorMessage: aborted ? undefined : cleanErr,
         };
       } finally {
-        for (const f of extracted.tempFiles) {
-          try {
-            unlinkSync(f);
-          } catch {
-            // Ignore temp cleanup failure.
-          }
-        }
+        cleanupExtractedTempFiles();
       }
 
       // Normalize any repeated leading "Error: Error:" prefix in executor-returned result.text.
@@ -1288,6 +1334,39 @@ export class AcpServer {
             logStderr("telemetry", `Failed to persist conversation slot for ${session.sessionId}: ${String(err)}`);
           }
         }
+      } else if (
+        result.conversationUrl &&
+        result.accountId &&
+        result.accountId !== "unknown" &&
+        result.accountId !== "none"
+      ) {
+        // Mid-stream stall / canned error returned a live cursor: persist (cid, rid, rcid)
+        // so restarts still resume the exact same Gemini conversation on this account.
+        const prevSlot = session.getSlot(result.accountId, session.interactionMode);
+        const syncedId = prevSlot?.lastSyncedMessageId ?? 0;
+        const cursorRid = result.cursorRid ?? prevSlot?.cursorRid ?? null;
+        const cursorRcid = result.cursorRcid ?? prevSlot?.cursorRcid ?? null;
+        session.setSlot({
+          accountId: result.accountId,
+          interactionMode: session.interactionMode,
+          conversationUrl: result.conversationUrl,
+          lastSyncedMessageId: syncedId,
+          cursorRid,
+          cursorRcid,
+        });
+        try {
+          this.telemetry.upsertConversationSlot({
+            session_id: session.sessionId,
+            account_id: result.accountId,
+            interaction_mode: session.interactionMode,
+            conversation_url: result.conversationUrl,
+            last_synced_message_id: syncedId,
+            cursor_rid: cursorRid,
+            cursor_rcid: cursorRcid,
+          });
+        } catch (err) {
+          logStderr("telemetry", `Failed to persist error-turn conversation slot for ${session.sessionId}: ${String(err)}`);
+        }
       }
 
       // Upgrade session title ONCE when Gemini Web generates a meaningful conversation title
@@ -1312,6 +1391,20 @@ export class AcpServer {
 
       this.persistSession(session);
 
+      if (failedWithoutStream) {
+        const rawErrMsg = result.errorMessage || result.text.trim() || `Turn failed (${result.status})`;
+        const cleanErrMsg = stripLeadingErrorPrefix(rawErrMsg) || `Turn failed (${result.status})`;
+        this.send({
+          id,
+          error: {
+            code: result.status === "rate_limited" ? -32003 : -32603,
+            message: cleanErrMsg,
+            data: { status: result.status, accountId: result.accountId },
+          },
+        });
+        return;
+      }
+
       session.cumulativeContextTokens = Math.min(
         session.getContextWindowLimit(),
         session.cumulativeContextTokens + totalInputTokens + totalOutputTokens,
@@ -1326,20 +1419,6 @@ export class AcpServer {
           totalTokens: totalInputTokens + totalOutputTokens,
           ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
         });
-      }
-
-      if (failedWithoutStream) {
-        const rawErrMsg = result.errorMessage || result.text.trim() || `Turn failed (${result.status})`;
-        const cleanErrMsg = stripLeadingErrorPrefix(rawErrMsg) || `Turn failed (${result.status})`;
-        this.send({
-          id,
-          error: {
-            code: result.status === "rate_limited" ? -32003 : -32603,
-            message: cleanErrMsg,
-            data: { status: result.status, accountId: result.accountId },
-          },
-        });
-        return;
       }
 
       const stopReason = result.status === "cancelled" ? "cancelled" : "end_turn";
@@ -1431,10 +1510,25 @@ export class AcpServer {
       if (slotsToLoad.length > 0 || idMap.size > 0) {
         target.inheritedFromThread = true;
         target.titleLockedByClient = true;
-        target.assignedAccountId = prior.account_id ?? slotsToLoad[0]?.accountId ?? null;
+        const inheritedAccount = prior.account_id ?? slotsToLoad[0]?.accountId ?? null;
+        target.assignedAccountId =
+          target.model.pinnedAccountId && inheritedAccount && inheritedAccount !== target.model.pinnedAccountId
+            ? target.model.pinnedAccountId
+            : inheritedAccount;
         target.hasSentFirstTurn = prior.has_sent_first_turn || slotsToLoad.length > 0 || idMap.size > 0;
         const matchingSlot = target.getSlot(target.assignedAccountId, target.interactionMode);
         target.conversationUrl = matchingSlot?.conversationUrl ?? null;
+        target.cumulativeContextTokens = this.telemetry.getSessionContextTokens(
+          priorSessionId,
+          target.getContextWindowLimit(),
+        );
+        if (!matchingSlot && idMap.size > 0) {
+          if (prior.interaction_mode !== target.interactionMode) {
+            target.pendingModeHandoff = { fromMode: prior.interaction_mode, toMode: target.interactionMode };
+          } else {
+            target.pendingHandoffReason = "session_resume";
+          }
+        }
         logStderr(
           "acp",
           `Inherited ${slotsToLoad.length} conversation slot(s) and ${idMap.size} message(s) from prior thread session ${priorSessionId} -> ${target.sessionId}`,

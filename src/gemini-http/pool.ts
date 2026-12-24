@@ -20,6 +20,7 @@ const DEFAULT_COOLDOWN_MS = 30 * 60 * 1000;
 export class GeminiHttpPool {
   private readonly cooldowns = new Map<string, number>();
   private readonly quotaCache = new Map<string, CachedAccountQuota>();
+  private readonly rrCursor = new Map<string, number>();
 
   constructor(
     readonly accounts: AccountEntry[],
@@ -56,6 +57,12 @@ export class GeminiHttpPool {
   }
 
   markDowngraded(accountId: string, cooldownMs = 15 * 60 * 1000): number {
+    const until = Date.now() + cooldownMs;
+    this.cooldowns.set(accountId, until);
+    return until;
+  }
+
+  markAuthFailed(accountId: string, cooldownMs = 10 * 60 * 1000): number {
     const until = Date.now() + cooldownMs;
     this.cooldowns.set(accountId, until);
     return until;
@@ -118,6 +125,14 @@ export class GeminiHttpPool {
         !this.isCooledDown(a.id),
     );
 
+    const rrKey = `${modelSpec.tier}:${modelSpec.accountModel}`;
+    const baseOrder = [...eligible].sort((a, b) => a.priority - b.priority);
+    const rrOffset = !preferredAccountId && baseOrder.length > 1 ? (this.rrCursor.get(rrKey) ?? 0) % baseOrder.length : 0;
+    const rrRank = new Map<string, number>();
+    for (let i = 0; i < baseOrder.length; i += 1) {
+      rrRank.set(baseOrder[(i + rrOffset) % baseOrder.length]!.id, i);
+    }
+
     eligible.sort((a, b) => {
       if (preferredAccountId) {
         if (a.id === preferredAccountId) return -1;
@@ -125,13 +140,20 @@ export class GeminiHttpPool {
       }
       const qa = this.quotaCache.get(a.id)?.fiveHourUsedPct;
       const qb = this.quotaCache.get(b.id)?.fiveHourUsedPct;
-      if (typeof qa === "number" && typeof qb === "number" && qa !== qb) {
-        return qa - qb;
+      // Treat unprobed accounts as 0% used so new threads spread across fresh accounts
+      // instead of piling onto whichever account happened to be probed first.
+      const effA = typeof qa === "number" ? qa : 0;
+      const effB = typeof qb === "number" ? qb : 0;
+      if (effA !== effB) return effA - effB;
+      if (!preferredAccountId) {
+        return (rrRank.get(a.id) ?? 0) - (rrRank.get(b.id) ?? 0);
       }
-      if (typeof qa === "number" && qb === undefined) return -1;
-      if (qa === undefined && typeof qb === "number") return 1;
       return a.priority - b.priority;
     });
+
+    if (!preferredAccountId && eligible.length > 1) {
+      this.rrCursor.set(rrKey, (rrOffset + 1) % baseOrder.length);
+    }
 
     return eligible;
   }

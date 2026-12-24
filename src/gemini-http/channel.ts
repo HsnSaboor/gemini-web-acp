@@ -190,6 +190,13 @@ export function drainChannelFrames(buffer: string): ChannelFrameResult {
       else break;
     }
     if (pos === numStart) {
+      // If a complete non-frame line is present (not a partial ")]}'" prefix), skip it
+      // so unexpected server chatter cannot wedge the frame parser permanently.
+      const nl = buffer.indexOf("\n", numStart);
+      if (nl >= 0 && !")]}\'".startsWith(buffer.slice(numStart, nl).trim())) {
+        pos = nl + 1;
+        continue;
+      }
       pos = numStart;
       break;
     }
@@ -299,36 +306,27 @@ export class ProcessSessionChannel {
   private channelAuthHeaders(): string {
     const cookies: StoredCookie[] = this.client.loadProfileCookies(this.account.profile);
     const auth = computeMultiSapisidAuth(cookies, "https://gemini.google.com");
-    const modelHeaderJson = this.params.calibrationHeader
-      ? JSON.stringify([
-          1,
-          null,
-          null,
-          null,
-          this.params.modelHash,
-          null,
-          this.wiz.hl || "en",
-          0,
-          [4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41, 43, 52],
-          null,
-          null,
-          this.account.tier === "pro" ? 2 : 1,
-          null,
-          null,
-          this.params.modelMode,
-          { low: 1, medium: 4, high: 2 }[this.params.thinkingLevel] ?? 2,
-          null,
-          this.wiz.cfb2h ? [this.wiz.cfb2h] : null,
-        ])
-      : buildModelExtensionHeader({
-          modelHash: this.params.modelHash,
-          thinkingLevel: this.params.thinkingLevel,
-          tierCode: this.account.tier === "pro" ? 2 : 1,
-          language: this.wiz.hl || "en",
-          buildLabel: this.wiz.cfb2h,
-          modelMode: this.params.modelMode,
-        });
-    const modelHeader = Array.isArray(JSON.parse(modelHeaderJson)) ? (JSON.parse(modelHeaderJson) as unknown[]) : [];
+    let modelHeader: unknown[] | null = null;
+    if (this.params.calibrationHeader) {
+      try {
+        const parsed = JSON.parse(this.params.calibrationHeader) as unknown;
+        if (Array.isArray(parsed)) modelHeader = parsed;
+      } catch {
+        // Fall through to synthesized header.
+      }
+    }
+    if (!modelHeader) {
+      const modelHeaderJson = buildModelExtensionHeader({
+        modelHash: this.params.modelHash,
+        thinkingLevel: this.params.thinkingLevel,
+        tierCode: this.account.tier === "pro" ? 2 : 1,
+        language: this.wiz.hl || "en",
+        buildLabel: this.wiz.cfb2h,
+        modelMode: this.params.modelMode,
+      });
+      const parsed = JSON.parse(modelHeaderJson) as unknown;
+      modelHeader = Array.isArray(parsed) ? parsed : [];
+    }
     const lines: string[] = [];
     if (auth) lines.push(`Authorization:${auth}`);
     lines.push(`X-Goog-AuthUser:${this.account.user_index}`);
@@ -438,15 +436,18 @@ export class ProcessSessionChannel {
   }
 
   async terminate(): Promise<void> {
+    const combined = combineSignalWithTimeout(undefined, 5_000);
     try {
       const query =
         `VER=8&gsessionid=${encodeURIComponent(this.gsessionid)}&SID=${encodeURIComponent(this.sid)}` +
         `&RID=${this.rid}&TYPE=terminate&zx=${zx()}`;
       this.rid += 1;
-      const res = await this.request("POST", query, "", true);
+      const res = await this.request("POST", query, "", true, combined.signal);
       await res.body?.cancel().catch(() => {});
     } catch {
       // best effort
+    } finally {
+      combined.cleanup();
     }
   }
 
@@ -564,6 +565,7 @@ export class ProcessSessionChannel {
         throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
       }
       if (timedOut) {
+        if (this.ended) return;
         consecutiveIdleTimeouts += 1;
         if (consecutiveIdleTimeouts >= maxIdleTimeouts) {
           const totalSec = Math.round((idleTimeoutMs * consecutiveIdleTimeouts) / 1000);
@@ -578,6 +580,7 @@ export class ProcessSessionChannel {
       if (receivedAnyFrame || receivedAnyBytes) {
         consecutiveEmptyEofs = 0;
       } else {
+        if (this.ended) return;
         consecutiveEmptyEofs += 1;
         if (consecutiveEmptyEofs >= MAX_CONSECUTIVE_EMPTY_EOFS) {
           throw new Error(

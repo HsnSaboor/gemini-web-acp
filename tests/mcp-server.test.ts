@@ -653,4 +653,84 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("handles malformed percent-encoding, invalid method/params/arguments, and truncates oversized tool responses", async () => {
+    // Malformed percent-encoding -> 401 (never unhandled URIError 500)
+    const badPct = await fetch(`http://127.0.0.1:${server.port}/mcp/%E0%A4%A`, { method: "POST" });
+    expect(badPct.status).toBe(401);
+
+    // Non-string method -> 400 / -32600
+    const badMethod = await fetch(server.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: 12345 }),
+    });
+    expect(badMethod.status).toBe(400);
+    const badMethodJson = (await badMethod.json()) as { error: { code: number } };
+    expect(badMethodJson.error.code).toBe(-32600);
+
+    // Array params -> -32602
+    const badParams = await fetch(server.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping", params: [1, 2] }),
+    });
+    const badParamsJson = (await badParams.json()) as { error: { code: number } };
+    expect(badParamsJson.error.code).toBe(-32602);
+
+    // Array arguments in tools/call -> -32602
+    const badArgs = await fetch(server.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "read", arguments: ["note.txt"] },
+      }),
+    });
+    const badArgsJson = (await badArgs.json()) as { error: { code: number } };
+    expect(badArgsJson.error.code).toBe(-32602);
+
+    // Oversized tool response (>120,000 chars) is cleanly truncated on the wire
+    const cfg = defaultConfig("trunc-secret-0123456789");
+    cfg.mcp.port = 0;
+    const hugeSess = {
+      sessionId: "sess-huge",
+      cwd,
+      delegationDepth: 0,
+      activeTurnUuid: null,
+      getTools: () => [
+        {
+          name: "huge_tool",
+          description: "Returns 150k chars",
+          inputSchema: { type: "object", properties: {} },
+          target: "pi_sdk" as const,
+          destructive: false,
+          async execute() {
+            return { content: [{ type: "text" as const, text: "A".repeat(150_000) }] };
+          },
+        },
+      ],
+    };
+    const hugeSrv = startMcpServer({ config: cfg.mcp, getSession: () => hugeSess });
+    try {
+      const res = await fetch(hugeSrv.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "huge_tool", arguments: {} },
+        }),
+      });
+      const json = (await res.json()) as { result: { content: Array<{ text?: string }> } };
+      const text = json.result.content[0]?.text ?? "";
+      expect(text.length).toBeLessThan(121_000);
+      expect(text).toContain("tool output truncated at 120000 chars");
+    } finally {
+      hugeSrv.stop();
+    }
+  });
 });

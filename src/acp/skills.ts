@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { MODEL_SPECS } from "../config.ts";
 
 export interface DiscoveredSkill {
   name: string;
@@ -183,8 +184,9 @@ export function discoverSkills(cwd: string): DiscoveredSkill[] {
  * skills tagged for T3 Code's `$` Skills picker (`$name` + `cognition.ai/category: Skills`).
  */
 export function buildAvailableCommands(skills: DiscoveredSkill[]): AcpAvailableCommand[] {
+  const modelIds = MODEL_SPECS.map((m) => m.id).join(", ");
   return [
-    { name: "model", description: "Switch Gemini Web model (gemini-neon-high-pool, gemini-neon-high-jio, gemini-task-pro-pool, gemini-helium-high-pool)", input: { hint: "model-id" } },
+    { name: "model", description: `Switch Gemini Web model (${modelIds})`, input: { hint: "model-id" } },
     { name: "mode", description: "Switch Gemini Web mode (chat | task)", input: { hint: "chat | task" } },
     { name: "thinking", description: "Set Gemini Web thinking level (low | medium | high)", input: { hint: "low | medium | high" } },
     { name: "stats", description: "Show today's SQLite token telemetry summary" },
@@ -200,7 +202,7 @@ export function buildAvailableCommands(skills: DiscoveredSkill[]): AcpAvailableC
   ];
 }
 
-const SKILL_REF_RE = /(?:\/skill:|\$)([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
+const SKILL_REF_RE = /(?<![a-zA-Z0-9_])(?:\/skill:|\$)([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
 
 /** Finds skills referenced via `/skill:<name>` or `$<name>` in a user prompt. */
 export function matchReferencedSkills(promptText: string, skills: DiscoveredSkill[]): DiscoveredSkill[] {

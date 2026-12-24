@@ -34,7 +34,8 @@ function adaptExtensionTool(raw: PiExtensionToolShape): McpToolEntry | null {
       if (out && typeof out === "object" && "content" in out && Array.isArray((out as { content: unknown }).content)) {
         return normalizeContentBlocks(out);
       }
-      return textResult(redactSecrets(typeof out === "string" ? out : JSON.stringify(out)));
+      const serialized = typeof out === "string" ? out : (JSON.stringify(out) ?? "null");
+      return textResult(redactSecrets(serialized));
     },
   };
 }

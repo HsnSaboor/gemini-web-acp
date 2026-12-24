@@ -128,10 +128,21 @@ export class BootstrapCache {
     };
     let { res, html } = await loadPage();
     if (detectAuthRedirect(res.url || url, res.status, html)) {
-      throw new AuthExpiredError(
-        account.id,
-        `Google session expired for ${account.id} (/u/${account.user_index}). Run "gemini-web-acp import-cookies".`,
-      );
+      // Attempt one cookie rotation before giving up — stale __Secure-1PSIDTS can cause 401/403 or signin redirect.
+      try {
+        const rotated = await this.client.rotateCookies(account.profile);
+        if (rotated.ok && rotated.updated > 0) {
+          ({ res, html } = await loadPage());
+        }
+      } catch {
+        // best effort
+      }
+      if (detectAuthRedirect(res.url || url, res.status, html)) {
+        throw new AuthExpiredError(
+          account.id,
+          `Google session expired for ${account.id} (/u/${account.user_index}). Run "gemini-web-acp import-cookies".`,
+        );
+      }
     }
     let parsed = parseWizGlobalData(html, account.user_index);
     if (!parsed) {

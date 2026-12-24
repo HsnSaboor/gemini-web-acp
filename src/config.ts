@@ -244,25 +244,73 @@ function readJsonFile<T>(path: string): Partial<T> | null {
   }
 }
 
-export function loadConfig(configPath = CONFIG_PATH): AppConfig {
+export function loadConfig(configPath?: string): AppConfig {
+  const effectivePath = configPath ?? (process.env.GEMINI_WEB_ACP_CONFIG ? expandHome(process.env.GEMINI_WEB_ACP_CONFIG) : CONFIG_PATH);
   const base = defaultConfig();
-  const raw = readJsonFile<AppConfig>(configPath);
-  if (!raw) return base;
-  const mcp: McpConfig = { ...base.mcp, ...(raw.mcp ?? {}) };
-  const gemini_http: GeminiHttpConfig = { ...base.gemini_http, ...(raw.gemini_http ?? {}) };
-  const telemetry: TelemetryConfig = { ...base.telemetry, ...(raw.telemetry ?? {}) };
-  gemini_http.cookie_keepalive_sec = Math.max(60, gemini_http.cookie_keepalive_sec);
+  const raw = readJsonFile<AppConfig>(effectivePath);
+  const mcp: McpConfig = { ...base.mcp, ...(raw?.mcp ?? {}) };
+  const gemini_http: GeminiHttpConfig = { ...base.gemini_http, ...(raw?.gemini_http ?? {}) };
+  const telemetry: TelemetryConfig = { ...base.telemetry, ...(raw?.telemetry ?? {}) };
+
+  if (process.env.GEMINI_WEB_ACP_PORT) {
+    const envPort = Number(process.env.GEMINI_WEB_ACP_PORT);
+    if (Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535) {
+      mcp.port = envPort;
+    }
+  }
+  if (process.env.GEMINI_WEB_ACP_DB_PATH) {
+    telemetry.db_path = process.env.GEMINI_WEB_ACP_DB_PATH;
+  }
+
+  mcp.port = Number.isInteger(mcp.port) && mcp.port >= 1 && mcp.port <= 65535 ? mcp.port : base.mcp.port;
+  mcp.bash_soft_timeout_sec =
+    Number.isFinite(mcp.bash_soft_timeout_sec) && mcp.bash_soft_timeout_sec >= 1
+      ? Math.floor(mcp.bash_soft_timeout_sec)
+      : base.mcp.bash_soft_timeout_sec;
+  mcp.max_delegation_depth =
+    Number.isFinite(mcp.max_delegation_depth) && mcp.max_delegation_depth >= 0
+      ? Math.floor(mcp.max_delegation_depth)
+      : base.mcp.max_delegation_depth;
+  gemini_http.driver = gemini_http.driver === "ardia_fallback" ? "ardia_fallback" : "http_utls";
+  gemini_http.default_mode = gemini_http.default_mode === "task" ? "task" : "chat";
+  gemini_http.default_thinking = resolveThinkingLevel(gemini_http.default_thinking, base.gemini_http.default_thinking);
+  gemini_http.cookie_keepalive_sec = Number.isFinite(gemini_http.cookie_keepalive_sec)
+    ? Math.max(60, Math.floor(gemini_http.cookie_keepalive_sec))
+    : base.gemini_http.cookie_keepalive_sec;
   gemini_http.cookies_dir = expandHome(gemini_http.cookies_dir);
   gemini_http.calibration_path = expandHome(gemini_http.calibration_path);
   telemetry.db_path = expandHome(telemetry.db_path);
   return { mcp, gemini_http, telemetry };
 }
 
-export function loadAccounts(accountsPath = ACCOUNTS_PATH): AccountEntry[] {
-  const raw = readJsonFile<AccountsFile>(accountsPath);
-  const list = raw?.accounts && Array.isArray(raw.accounts) && raw.accounts.length > 0
-    ? raw.accounts
-    : defaultAccounts().accounts;
+export function loadAccounts(accountsPath?: string): AccountEntry[] {
+  const effectivePath = accountsPath ?? (process.env.GEMINI_WEB_ACP_ACCOUNTS ? expandHome(process.env.GEMINI_WEB_ACP_ACCOUNTS) : ACCOUNTS_PATH);
+  const raw = readJsonFile<AccountsFile>(effectivePath);
+  const validEntries: AccountEntry[] = [];
+  if (raw?.accounts && Array.isArray(raw.accounts)) {
+    for (const entry of raw.accounts) {
+      if (!entry || typeof entry !== "object") continue;
+      const id = typeof entry.id === "string" ? entry.id.trim() : "";
+      const profile = typeof entry.profile === "string" ? entry.profile.trim() : "";
+      if (!id || !profile || !Number.isInteger(entry.user_index) || entry.user_index < 0) continue;
+      const tier: AccountTier = entry.tier === "free" ? "free" : "pro";
+      const models =
+        Array.isArray(entry.models) && entry.models.length > 0
+          ? entry.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+          : tier === "free"
+            ? ["gemini-helium"]
+            : ["gemini-neon", "gemini-helium"];
+      validEntries.push({
+        id,
+        profile,
+        user_index: entry.user_index,
+        tier,
+        models,
+        priority: Number.isFinite(entry.priority) ? entry.priority : 100,
+      });
+    }
+  }
+  const list = validEntries.length > 0 ? validEntries : defaultAccounts().accounts;
   return [...list].sort((a, b) => a.priority - b.priority);
 }
 

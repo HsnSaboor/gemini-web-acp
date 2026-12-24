@@ -153,6 +153,8 @@ export interface HttpFetchLike {
   (input: string, init?: RequestInit): Promise<Response>;
 }
 
+const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+
 export class GeminiHttpClient {
   private readonly jars = new Map<string, StoredCookie[]>();
   private readonly cookieSourcePaths = new Map<string, string>();
@@ -272,9 +274,15 @@ export class GeminiHttpClient {
         headers[k] = v;
       });
     }
+    const signal =
+      init?.signal ??
+      (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS)
+        : undefined);
     const res = await this.fetchImpl(url, {
       ...init,
       headers,
+      ...(signal ? { signal } : {}),
     });
     const setCookies =
       typeof (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === "function"

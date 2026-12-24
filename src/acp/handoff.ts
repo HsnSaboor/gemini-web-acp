@@ -44,7 +44,7 @@ function unwrapForHandoffDetection(rawPrompt: string): string {
     .replace(/<pull_request_linking>[\s\S]*?<\/pull_request_linking>/gi, "")
     .trim();
   const userReqMatch =
-    /^\s*<(?:user_request|user_message|latest_user_request)\b[^>]*>([\s\S]*?)<\/(?:user_request|user_message|latest_user_request)>\s*$/i.exec(
+    /^\s*<(?:user_request|user_message|latest_user_request)\b[^>]*>([\s\S]*?)<\/(?:user_request|user_message|latest_user_request)>(?:\s*(?:\[Attached [^\]]+\]\s*)*)$/i.exec(
       stripped,
     );
   return userReqMatch ? userReqMatch[1]!.trim() : stripped;
@@ -209,7 +209,7 @@ export function isRollbackOrRewindHandoff(rawPrompt: string): boolean {
   if (
     parsed.hasHandoff &&
     parsed.handoffBody &&
-    /^\s*(?:rolled\s+back|rewound\s+to|reverted\s+to\s+turn)\b/i.test(parsed.handoffBody)
+    /(?:^|\n)\s*(?:rolled\s+back|rewound\s+to|reverted\s+to\s+turn)\b/i.test(parsed.handoffBody)
   ) {
     return true;
   }
@@ -289,7 +289,7 @@ export function buildContextHandoffBlock(params: BuildHandoffParams): string {
 
   const footer = "</context_handoff>";
   const header = headerLines.join("\n") + "\n\nConversation history (oldest -> newest):\n";
-  const budget = Math.max(1_000, maxChars - header.length - footer.length - 64);
+  const budget = Math.max(200, maxChars - header.length - footer.length - 64);
 
   // Format each message, giving the most recent 4 messages more budget than older ones.
   const formattedEntries: string[] = [];
@@ -297,7 +297,7 @@ export function buildContextHandoffBlock(params: BuildHandoffParams): string {
   for (let i = 0; i < total; i++) {
     const msg = history[i]!;
     const fromEnd = total - 1 - i;
-    const perMsgCap = fromEnd < 4 ? 1_800 : 500;
+    const perMsgCap = Math.min(fromEnd < 4 ? 1_800 : 500, Math.max(120, budget - 64));
     const roleLabel = msg.role === "user" ? "USER" : "ASSISTANT";
     const body = clipMiddle(msg.content.trim(), perMsgCap);
     const toolsLine = msg.tool_summary ? `\n[Tools used: ${clipMiddle(msg.tool_summary, 400)}]` : "";

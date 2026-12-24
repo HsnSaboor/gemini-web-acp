@@ -38,7 +38,11 @@ export class T3McpProxy {
     this.url = config.url;
     this.authorization = config.authorization;
     this.maxDelegationDepth = config.maxDelegationDepth ?? 2;
-    const headers: Record<string, string> = { ...(config.headers ?? {}) };
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(config.headers ?? {})) {
+      if (this.authorization && k.toLowerCase() === "authorization") continue;
+      headers[k] = v;
+    }
     if (this.authorization) {
       headers.authorization = this.authorization.startsWith("Bearer ")
         ? this.authorization
@@ -102,7 +106,11 @@ export class T3McpProxy {
       await this.listTools(true).catch(() => {});
     }
     const callArgs = { ...args };
-    if (name === "t3_thread_wait" || (name === "delegate_task" && callArgs.mode === "wait")) {
+    if (
+      name === "t3_thread_wait" ||
+      name === "t3_background_wait" ||
+      (name === "delegate_task" && callArgs.mode === "wait")
+    ) {
       const requested = typeof callArgs.timeoutMs === "number" && Number.isFinite(callArgs.timeoutMs)
         ? callArgs.timeoutMs
         : MAX_DEVMODE_WAIT_MS;
@@ -121,6 +129,7 @@ export class T3McpProxy {
       );
       const normalized = normalizeContentBlocks(res);
       let content = normalized.content;
+      let structuredContent = normalized.structuredContent;
 
       // Compact orchestrator_capabilities to save Gemini quota:
       // - Always prune disabled providers with no runnable models (`!canRunChildTask && models.length === 0`)
@@ -142,33 +151,24 @@ export class T3McpProxy {
               (p) => p.canRunChildTask !== false || (p.models?.length ?? 0) > 0,
             );
             if (!args.search && content[0].text.length > 2000) {
-              content = [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    note: "Compacted summary (disabled providers omitted). Call orchestrator_capabilities with {search:'<provider>'} for full model options.",
-                    providerCount: activeProviders.length,
-                    providers: activeProviders.map((p) => ({
-                      id: p.providerInstanceId,
-                      driver: p.driverKind,
-                      name: p.displayName,
-                      canRunChildTask: p.canRunChildTask,
-                      modelCount: p.models?.length ?? 0,
-                      sampleModels: (p.models ?? []).slice(0, 3).map((m) => m.id),
-                    })),
-                  }),
-                },
-              ];
+              const compacted = {
+                note: "Compacted summary (disabled providers omitted). Call orchestrator_capabilities with {search:'<provider>'} for full model options.",
+                providerCount: activeProviders.length,
+                providers: activeProviders.map((p) => ({
+                  id: p.providerInstanceId,
+                  driver: p.driverKind,
+                  name: p.displayName,
+                  canRunChildTask: p.canRunChildTask,
+                  modelCount: p.models?.length ?? 0,
+                  sampleModels: (p.models ?? []).slice(0, 3).map((m) => m.id),
+                })),
+              };
+              content = [{ type: "text", text: JSON.stringify(compacted) }];
+              if (structuredContent) structuredContent = compacted;
             } else if (activeProviders.length < parsed.providers.length) {
-              content = [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    ...parsed,
-                    providers: activeProviders,
-                  }),
-                },
-              ];
+              const filtered = { ...parsed, providers: activeProviders };
+              content = [{ type: "text", text: JSON.stringify(filtered) }];
+              if (structuredContent) structuredContent = filtered;
             }
           }
         } catch {
@@ -178,7 +178,7 @@ export class T3McpProxy {
       return {
         content,
         isError: Boolean(res.isError),
-        ...(normalized.structuredContent ? { structuredContent: normalized.structuredContent } : {}),
+        ...(structuredContent ? { structuredContent } : {}),
       };
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);

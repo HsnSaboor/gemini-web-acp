@@ -50,6 +50,7 @@ export async function exportArdiaCookies(devtoolsPath?: string): Promise<StoredC
       }
       reject(new Error("Timed out reading cookies from Ardia CDP."));
     }, 10_000);
+    timer.unref?.();
 
     const fail = (err: Error) => {
       clearTimeout(timer);
@@ -151,11 +152,64 @@ export class ArdiaFallbackDriver implements PromptExecutor {
       };
     }
 
+    if (params.signal.aborted) {
+      return {
+        text: "",
+        accountId: params.session.assignedAccountId ?? "ardia-fallback",
+        accountTier: params.session.model.tier,
+        status: "cancelled",
+        driver: "ardia_fallback",
+      };
+    }
+
     const args = ["browse", "open", "https://gemini.google.com/app", "--read"];
     if (this.socketPath) args.unshift("--socket", this.socketPath);
     const proc = Bun.spawn([ardiaBin, ...args], { stdout: "pipe", stderr: "pipe" });
-    const exitCode = await proc.exited;
-    const stderr = await new Response(proc.stderr).text();
+    let timedOut = false;
+    const onAbort = () => {
+      try {
+        proc.kill();
+      } catch {
+        // Ignore kill error.
+      }
+    };
+    params.signal.addEventListener("abort", onAbort, { once: true });
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      onAbort();
+    }, 30_000);
+    timeout.unref?.();
+
+    let exitCode: number;
+    let stderr: string;
+    try {
+      exitCode = await proc.exited;
+      stderr = await new Response(proc.stderr).text();
+    } finally {
+      clearTimeout(timeout);
+      params.signal.removeEventListener("abort", onAbort);
+    }
+
+    if (params.signal.aborted) {
+      return {
+        text: "",
+        accountId: params.session.assignedAccountId ?? "ardia-fallback",
+        accountTier: params.session.model.tier,
+        status: "cancelled",
+        driver: "ardia_fallback",
+      };
+    }
+
+    if (timedOut) {
+      return {
+        text: "Ardia fallback timed out after 30s.",
+        accountId: params.session.assignedAccountId ?? "ardia-fallback",
+        accountTier: params.session.model.tier,
+        status: "error",
+        driver: "ardia_fallback",
+        errorMessage: "ardia fallback timeout",
+      };
+    }
 
     if (exitCode !== 0) {
       return {

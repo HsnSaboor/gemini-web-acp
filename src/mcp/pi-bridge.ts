@@ -7,7 +7,7 @@ import {
 
 type PiTool = ReturnType<typeof createCodingTools>[number];
 import type { McpToolTarget } from "../telemetry/db.ts";
-import { assertPathAllowed, redactSecrets, snapshotBeforeMutation } from "./guard.ts";
+import { assertPathAllowed, assertSafeBashCommand, redactSecrets, snapshotBeforeMutation } from "./guard.ts";
 
 export interface McpContentBlock {
   type: "text" | "image" | "audio" | "resource" | "resource_link";
@@ -209,6 +209,10 @@ export class JobRegistry {
 
   async wait(job: BashJob, timeoutSec: number, signal?: AbortSignal): Promise<boolean> {
     if (job.done) return true;
+    if (signal?.aborted) {
+      this.kill(job.id);
+      return job.done;
+    }
     const ms = Math.max(0, timeoutSec) * 1000;
     if (ms === 0) return false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -356,7 +360,7 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
         command: { type: "string", description: "Shell command to run via bash -lc" },
         timeout: {
           type: "number",
-          description: `Optional hard wait cap in seconds before detaching (default ${softTimeoutSec})`,
+          description: `Optional hard wait cap in seconds before detaching (default ${softTimeoutSec}, max ${softTimeoutSec})`,
         },
       },
       required: ["command"],
@@ -364,8 +368,10 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
     target: "pi_sdk",
     destructive: true,
     async execute(args, ctx) {
+      if (ctx.signal?.aborted) return textResult("Error: bash command aborted", true);
       const command = String(args.command ?? "").trim();
       if (!command) return textResult("Error: command is required", true);
+      assertSafeBashCommand(command);
       const waitSec =
         typeof args.timeout === "number" && Number.isFinite(args.timeout)
           ? Math.min(Math.max(1, args.timeout), softTimeoutSec)

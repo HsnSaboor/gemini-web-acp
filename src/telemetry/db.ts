@@ -336,6 +336,7 @@ export class TelemetryDB {
       SELECT COALESCE(SUM(total_input_tokens + total_output_tokens), 0) AS used
       FROM turns
       WHERE session_id = $session_id
+        AND status IN ('ok', 'downgraded', 'cancelled')
     `);
 
     this.insertTurnStmt = this.db.prepare(`
@@ -662,11 +663,11 @@ export class TelemetryDB {
       SELECT q.account_id, q.resets_at, q.captured_at, q.remaining_percent, q.trigger_reason
       FROM quota_snapshots q
       INNER JOIN (
-        SELECT account_id, MAX(captured_at) AS max_cap
+        SELECT account_id, MAX(id) AS max_id
         FROM quota_snapshots
         WHERE window_type = '5h'
         GROUP BY account_id
-      ) latest ON latest.account_id = q.account_id AND latest.max_cap = q.captured_at
+      ) latest ON latest.max_id = q.id
       WHERE q.window_type = '5h'
         AND (q.trigger_reason = 'rate_limit' OR (q.remaining_percent IS NOT NULL AND q.remaining_percent <= 1))
         AND datetime(q.captured_at) >= datetime('now', '-5 hours')
@@ -771,7 +772,8 @@ export class TelemetryDB {
 
   /** Aggregates token burn in 5-hour buckets. */
   getWindowStats(accountId?: string, windowHours = 5): WindowStatsRow[] {
-    const seconds = Math.max(1, windowHours) * 3600;
+    const safeHours = Number.isFinite(windowHours) ? Math.max(1, Math.floor(windowHours)) : 5;
+    const seconds = safeHours * 3600;
     const where = accountId ? "WHERE account_id = $account_id" : "";
     const sql = `
       SELECT
@@ -809,7 +811,7 @@ export class TelemetryDB {
       SELECT used_percent, remaining_percent, resets_at, captured_at
       FROM quota_snapshots
       WHERE account_id = $account_id AND window_type = $window_type
-      ORDER BY captured_at DESC
+      ORDER BY captured_at DESC, id DESC
       LIMIT 1
     `);
     return selected.map((a) => {
@@ -886,7 +888,7 @@ export class TelemetryDB {
           WHERE q.account_id = t.account_id
             AND q.window_type = '5h'
             AND q.captured_at <= t.created_at
-          ORDER BY q.captured_at DESC
+          ORDER BY q.captured_at DESC, q.id DESC
           LIMIT 1
         ) AS latest_5h_used_pct
       FROM turns t

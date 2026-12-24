@@ -137,13 +137,29 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
       const scriptAbort = new AbortController();
       const scriptCtx: ToolExecContext = { ...ctx, signal: scriptAbort.signal };
 
+      const stripInjectedSessionId = (
+        toolArgs: Record<string, unknown>,
+        schema?: Record<string, unknown>,
+      ): Record<string, unknown> => {
+        if (!("session_id" in toolArgs)) return toolArgs;
+        const props =
+          schema?.properties && typeof schema.properties === "object"
+            ? (schema.properties as Record<string, unknown>)
+            : undefined;
+        if (props && "session_id" in props) return toolArgs;
+        const copy = { ...toolArgs };
+        delete copy.session_id;
+        return copy;
+      };
+
       const invokeBaseTool = async (tool: McpToolEntry, toolArgs: Record<string, unknown> = {}) => {
         if (scriptAbort.signal.aborted) throw new Error("Aborted");
+        const cleanArgs = stripInjectedSessionId(toolArgs, tool.inputSchema);
         if (tool.destructive && ctx.requestPermission) {
-          const ok = await ctx.requestPermission(tool.name, toolArgs);
+          const ok = await ctx.requestPermission(tool.name, cleanArgs);
           if (!ok) throw new Error(`Permission denied for '${tool.name}'`);
         }
-        const res = await tool.execute(toolArgs, scriptCtx);
+        const res = await tool.execute(cleanArgs, scriptCtx);
         return unwrapToolResult(res, collectedImages);
       };
 
@@ -153,7 +169,8 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         toolArgs: Record<string, unknown> = {},
       ) => {
         if (scriptAbort.signal.aborted) throw new Error("Aborted");
-        const res = await deps.userMcp.callTool(serverName, toolName, toolArgs, {
+        const cleanArgs = stripInjectedSessionId(toolArgs);
+        const res = await deps.userMcp.callTool(serverName, toolName, cleanArgs, {
           timeoutMs: Math.min(timeoutMs, 25_000),
           signal: scriptAbort.signal,
         });
@@ -227,7 +244,11 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         serverName: string,
       ): Promise<{ server: string; ok: boolean; tools: UserMcpToolSpec[]; error?: string }> => {
         try {
-          const list = await deps.userMcp.listTools(serverName, { timeoutMs: 15_000, signal: scriptAbort.signal });
+          const perServerTimeout = Math.min(15_000, Math.max(2_000, timeoutMs - 1_000));
+          const list = await deps.userMcp.listTools(serverName, {
+            timeoutMs: perServerTimeout,
+            signal: scriptAbort.signal,
+          });
           return { server: serverName, ok: true, tools: list };
         } catch (err) {
           return { server: serverName, ok: false, tools: [], error: redactSecrets(String(err)) };
@@ -391,7 +412,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         if (mcpMatch?.[1] && mcpMatch[2]) {
           const resolved = deps.userMcp.resolveServerName(mcpMatch[1]);
           if (resolved) {
-            const list = await deps.userMcp.listTools(resolved, { timeoutMs: 15_000 });
+            const list = await deps.userMcp.listTools(resolved, { timeoutMs: 15_000, signal: scriptAbort.signal });
             const hit = list.find((t) => t.name === mcpMatch[2]);
             if (hit) return { namespace: resolved, ...hit };
           }
@@ -402,7 +423,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
           const tn = toolRef.slice(dot + 1);
           const resolved = deps.userMcp.resolveServerName(ns);
           if (resolved) {
-            const list = await deps.userMcp.listTools(resolved, { timeoutMs: 15_000 });
+            const list = await deps.userMcp.listTools(resolved, { timeoutMs: 15_000, signal: scriptAbort.signal });
             const hit = list.find((t) => t.name === tn);
             if (hit) return { namespace: resolved, ...hit };
           }
@@ -449,6 +470,11 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
             assertPathAllowed(maybePath, ctx.cwd, deps.allowlist);
             b64 = readFileSync(maybePath).toString("base64");
             mime = mimeType ?? EXT_MIME[extname(maybePath).toLowerCase()] ?? "image/png";
+          } else if (
+            /^(?:\/|\.\.?\/|~\/)/.test(pathOrBase64) ||
+            /\.(?:png|jpe?g|webp|gif|avif|svg)$/i.test(pathOrBase64)
+          ) {
+            throw new Error(`Image file not found: ${pathOrBase64}`);
           }
         }
         collectedImages.push({ data: b64, mimeType: mime });

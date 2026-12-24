@@ -320,37 +320,53 @@ export async function callBatchExecute(params: {
   clientExtension?: string;
   extraHeaders?: Record<string, string>;
 }): Promise<BatchExecuteFrame> {
-  const wiz = params.wiz ?? (await params.bootstrap.get(params.account));
-  const sourcePath = params.sourcePath ?? `/u/${params.account.user_index}/app`;
-  const qs = new URLSearchParams({
-    rpcids: params.rpcId,
-    "source-path": sourcePath,
-    bl: wiz.cfb2h,
-    "f.sid": wiz.fdrfje,
-    hl: wiz.hl,
-    _reqid: String(nextReqId()),
-    rt: "c",
-  });
-  const url = `https://gemini.google.com/u/${params.account.user_index}/_/BardChatUi/data/batchexecute?${qs.toString()}`;
-  const fReq = JSON.stringify([[[params.rpcId, params.reqPayloadJson ?? "[]", null, "generic"]]]);
-  const body = new URLSearchParams({ "f.req": fReq, at: wiz.snlm0e }).toString();
+  const executeOnce = async (wiz: WizGlobalData) => {
+    const sourcePath = params.sourcePath ?? `/u/${params.account.user_index}/app`;
+    const qs = new URLSearchParams({
+      rpcids: params.rpcId,
+      "source-path": sourcePath,
+      bl: wiz.cfb2h,
+      "f.sid": wiz.fdrfje,
+      hl: wiz.hl,
+      _reqid: String(nextReqId()),
+      rt: "c",
+    });
+    const url = `https://gemini.google.com/u/${params.account.user_index}/_/BardChatUi/data/batchexecute?${qs.toString()}`;
+    const fReq = JSON.stringify([[[params.rpcId, params.reqPayloadJson ?? "[]", null, "generic"]]]);
+    const body = new URLSearchParams({ "f.req": fReq, at: wiz.snlm0e }).toString();
 
-  const res = await params.client.request(params.account.profile, url, {
-    method: "POST",
-    extraHeaders: {
-      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-      Origin: "https://gemini.google.com",
-      Referer: `https://gemini.google.com${sourcePath}`,
-      "X-Same-Domain": "1",
-      ...(params.clientExtension !== undefined
-        ? { "x-goog-ext-73010989-jspb": params.clientExtension }
-        : {}),
-      ...(params.extraHeaders ?? {}),
-    },
-    includeSapisidAuth: true,
-    body,
-  });
-  const text = await res.text();
+    const res = await params.client.request(params.account.profile, url, {
+      method: "POST",
+      extraHeaders: {
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+        Origin: "https://gemini.google.com",
+        Referer: `https://gemini.google.com${sourcePath}`,
+        "X-Same-Domain": "1",
+        ...(params.clientExtension !== undefined
+          ? { "x-goog-ext-73010989-jspb": params.clientExtension }
+          : {}),
+        ...(params.extraHeaders ?? {}),
+      },
+      includeSapisidAuth: true,
+      body,
+    });
+    const text = await res.text();
+    return { res, text };
+  };
+
+  let wiz = params.wiz ?? (await params.bootstrap.get(params.account));
+  let { res, text } = await executeOnce(wiz);
+
+  // Refresh stale SNlM0e/f.sid/bl on 401/403 (when caller didn't pin wiz), or retry once on transient 502/503/504.
+  if (!res.ok && (res.status === 401 || res.status === 403) && !params.wiz) {
+    params.bootstrap.invalidate(params.account);
+    wiz = await params.bootstrap.get(params.account, true);
+    ({ res, text } = await executeOnce(wiz));
+  } else if (!res.ok && (res.status === 502 || res.status === 503 || res.status === 504)) {
+    await new Promise((r) => setTimeout(r, 250));
+    ({ res, text } = await executeOnce(wiz));
+  }
+
   if (!res.ok) {
     throw new Error(`batchexecute ${params.rpcId} HTTP ${res.status} for ${params.account.id}`);
   }

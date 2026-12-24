@@ -20,9 +20,13 @@ export function countTokens(input: string | null | undefined): number {
   return getEncoder().count(input);
 }
 
-/** Counts BPE tokens for any JSON-serializable payload. */
+/** Counts BPE tokens for any JSON-serializable payload (safe on BigInt/circular values). */
 export function countJsonTokens(value: unknown): number {
   if (value === undefined || value === null) return 0;
   if (typeof value === "string") return countTokens(value);
-  return countTokens(JSON.stringify(value));
+  try {
+    return countTokens(JSON.stringify(value));
+  } catch {
+    return countTokens(String(value));
+  }
 }

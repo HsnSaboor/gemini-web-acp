@@ -30,9 +30,20 @@ import { TelemetryDB } from "./telemetry/db.ts";
 import { countTokens } from "./telemetry/tokenizer.ts";
 
 function parseFlag(args: string[], name: string): string | undefined {
-  const idx = args.indexOf(name);
-  if (idx === -1) return undefined;
-  return args[idx + 1];
+  const prefix = `${name}=`;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg.startsWith(prefix)) {
+      const val = arg.slice(prefix.length);
+      return val.length > 0 ? val : undefined;
+    }
+    if (arg === name) {
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith("--")) return undefined;
+      return next;
+    }
+  }
+  return undefined;
 }
 
 function hasFlag(args: string[], name: string): boolean {
@@ -136,14 +147,19 @@ async function runAcp(): Promise<void> {
     },
   );
 
-  process.once("SIGINT", () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.once("SIGTERM", () => {
-    cleanup();
-    process.exit(0);
-  });
+  let shuttingDown = false;
+  const onSignal = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void (acpServer ? acpServer.shutdown(2000) : Promise.resolve())
+      .catch(() => {})
+      .finally(() => {
+        cleanup();
+        process.exit(0);
+      });
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
 
   try {
     await acpServer.startStdio();
@@ -156,7 +172,14 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
   const config = loadConfig();
   const cwd = parseFlag(args, "--cwd") ?? process.cwd();
   const portRaw = parseFlag(args, "--port");
-  if (portRaw) config.mcp.port = Number(portRaw);
+  if (portRaw !== undefined) {
+    const parsedPort = Number(portRaw);
+    if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+      console.error(`Invalid --port value: ${portRaw} (expected integer 0..65535)`);
+      process.exit(1);
+    }
+    config.mcp.port = parsedPort;
+  }
 
   const telemetry = new TelemetryDB(config.telemetry.db_path);
   const session = await SessionContext.create({ cwd, config });

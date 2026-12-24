@@ -162,12 +162,42 @@ class StdioMcpClient implements McpClientTransport {
     number,
     { resolve: (v: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout>; cleanup?: () => void }
   >();
+  private stderrRing = "";
   private disposed = false;
 
   constructor(cfg: UserMcpServerConfig, fallbackCwd: string, onInvalidate?: () => void) {
     this.cfg = cfg;
     this.fallbackCwd = fallbackCwd;
     this.onInvalidate = onInvalidate;
+  }
+
+  private appendStderr(chunk: string): void {
+    const MAX_STDERR_RING = 2048;
+    const next = this.stderrRing + chunk;
+    this.stderrRing = next.length <= MAX_STDERR_RING ? next : next.slice(next.length - MAX_STDERR_RING);
+  }
+
+  private stderrSuffix(): string {
+    const trimmed = redactSecrets(this.stderrRing.trim());
+    return trimmed ? ` | stderr: ${trimmed.slice(-400)}` : "";
+  }
+
+  private killProcess(proc: ReturnType<typeof Bun.spawn> | null): void {
+    if (!proc) return;
+    try {
+      proc.kill("SIGTERM");
+      const killTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }, 500);
+      killTimer.unref?.();
+      void proc.exited.finally(() => clearTimeout(killTimer));
+    } catch {
+      // Ignore.
+    }
   }
 
   private rejectAll(reason: string): void {
@@ -278,11 +308,14 @@ class StdioMcpClient implements McpClientTransport {
     const drainStderr = async () => {
       if (!proc.stderr || typeof proc.stderr === "number") return;
       const reader = proc.stderr.getReader();
+      const decoder = new TextDecoder();
       try {
         while (true) {
-          const { done } = await reader.read();
+          const { done, value } = await reader.read();
           if (done) break;
+          if (value) this.appendStderr(decoder.decode(value, { stream: true }));
         }
+        this.appendStderr(decoder.decode());
       } catch {
         // Ignore.
       } finally {
@@ -290,6 +323,7 @@ class StdioMcpClient implements McpClientTransport {
       }
     };
 
+    this.stderrRing = "";
     void readStdout();
     void drainStderr();
     void proc.exited.then((code) => {
@@ -298,7 +332,7 @@ class StdioMcpClient implements McpClientTransport {
         this.initialized = false;
         this.initPromise = null;
         this.onInvalidate?.();
-        this.rejectAll(`MCP server '${this.cfg.name}' exited (code=${code})`);
+        this.rejectAll(`MCP server '${this.cfg.name}' exited (code=${code})${this.stderrSuffix()}`);
       }
     });
   }
@@ -348,7 +382,7 @@ class StdioMcpClient implements McpClientTransport {
         if (this.pending.delete(id)) {
           signal?.removeEventListener("abort", onAbort);
           sendCancelled(`Timed out after ${timeoutMs}ms`);
-          reject(new Error(`MCP '${this.cfg.name}' ${method} timed out after ${timeoutMs}ms`));
+          reject(new Error(`MCP '${this.cfg.name}' ${method} timed out after ${timeoutMs}ms${this.stderrSuffix()}`));
         }
       }, timeoutMs);
       this.pending.set(id, {
@@ -389,6 +423,9 @@ class StdioMcpClient implements McpClientTransport {
     })().catch((err) => {
       this.initPromise = null;
       this.initialized = false;
+      const stuckProc = this.proc;
+      this.proc = null;
+      this.killProcess(stuckProc);
       throw err;
     });
     return this.initPromise;
@@ -411,22 +448,7 @@ class StdioMcpClient implements McpClientTransport {
     this.rejectAll(`MCP server '${this.cfg.name}' disposed`);
     const proc = this.proc;
     this.proc = null;
-    if (proc) {
-      try {
-        proc.kill("SIGTERM");
-        const killTimer = setTimeout(() => {
-          try {
-            proc.kill("SIGKILL");
-          } catch {
-            // Already exited.
-          }
-        }, 500);
-        killTimer.unref?.();
-        void proc.exited.finally(() => clearTimeout(killTimer));
-      } catch {
-        // Ignore.
-      }
-    }
+    this.killProcess(proc);
   }
 }
 
@@ -490,6 +512,16 @@ export class UserMcpManager {
       const existingIdx = this.configs.findIndex((c) => c.name === cfg.name);
       if (existingIdx >= 0) {
         this.configs[existingIdx] = cfg;
+        const oldClient = this.clients.get(cfg.name);
+        if (oldClient) {
+          try {
+            oldClient.dispose();
+          } catch {
+            // Ignore.
+          }
+          this.clients.delete(cfg.name);
+        }
+        this.toolsCache.delete(cfg.name);
       } else {
         this.configs.push(cfg);
       }

@@ -407,7 +407,7 @@ export function buildProcessSessionInner(params: {
 export function shouldFailoverFromPinnedAccount(result: PromptTurnResult): boolean {
   if (result.status === "rate_limited") return true;
   const msg = `${result.errorMessage ?? ""} ${result.text ?? ""}`;
-  return /HTTP (?:401|403)|Authentication rejected|AuthExpired|signed out|trust verification \(1033\)|Model mismatch:/i.test(
+  return /HTTP (?:401|403)|Authentication rejected|AuthExpired|Google session expired|Missing auth cookies|Could not parse WIZ_global_data|signed out|trust verification(?:\s+failed)?\s*\(1033\)|Model mismatch:/i.test(
     msg,
   );
 }
@@ -641,6 +641,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       session: SessionContext;
       promptText: string;
       systemContext?: string;
+      getSystemContext?: () => string;
       imagePaths?: string[];
       docPaths?: string[];
       getHandoffContext?: () => SessionHistoryMessage[];
@@ -664,6 +665,9 @@ export class GeminiHttpDriver implements PromptExecutor {
         start5hUsed = startSnap.fiveHourUsedPct;
       }
     } catch (err) {
+      if (err instanceof AuthExpiredError) {
+        this.pool.markAuthFailed(account.id);
+      }
       const msg = err instanceof AuthExpiredError ? err.message : String(err);
       return {
         text: msg,
@@ -699,7 +703,15 @@ export class GeminiHttpDriver implements PromptExecutor {
       const deltaHistory = watermark > 0 ? history.filter((m) => (m.id ?? 0) > watermark) : history;
       if (deltaHistory.length > 0) {
         handoffBlock = buildContextHandoffBlock({
-          reason: pendingReason ?? (pendingMode ? "mode_switch" : "account_failover"),
+          reason:
+            pendingReason ??
+            (pendingMode
+              ? watermark > 0
+                ? "mode_return"
+                : "mode_switch"
+              : watermark > 0
+                ? "account_return"
+                : "account_failover"),
           cwd: session.cwd,
           title: session.title,
           fromMode: pendingMode?.fromMode ?? session.interactionMode,
@@ -720,7 +732,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       userPrompt: params.promptText,
       includeSystemHeader: isFirstTurnOnChat,
       includeTaskGuardrail: this.config.gemini_http.task_mode_system_guardrail,
-      systemContext: isFirstTurnOnChat ? params.systemContext : undefined,
+      systemContext: isFirstTurnOnChat ? (params.systemContext ?? params.getSystemContext?.()) : undefined,
       handoffBlock,
     });
 
@@ -922,10 +934,13 @@ export class GeminiHttpDriver implements PromptExecutor {
         // collapsed work-log timeline.
         for (const m of frame.mediaUrls) roundMedia.push(m);
         if (frame.thoughtText && frame.thoughtText !== roundThought) {
-          const delta = computeStreamDelta(roundThought, frame.thoughtText);
-          roundThought = frame.thoughtText;
-          if (delta && !hasEmittedAnswerText && !signal.aborted) {
-            params.onThought?.(delta);
+          // Ignore shorter prefix flickers so we never shrink roundThought and re-emit duplicates.
+          if (!roundThought.startsWith(frame.thoughtText)) {
+            const delta = computeStreamDelta(roundThought, frame.thoughtText);
+            roundThought = frame.thoughtText;
+            if (delta && !hasEmittedAnswerText && !signal.aborted) {
+              params.onThought?.(delta);
+            }
           }
         }
         if (frame.text) {
@@ -935,7 +950,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             const cleanText = sanitizeGeminiMarkdown(frame.text);
             if (!hasEmittedAnswerText && isGeminiCannedErrorResponse(cleanText)) {
               sawCannedError = cleanText;
-            } else if (cleanText !== roundText) {
+            } else if (cleanText !== roundText && !roundText.startsWith(cleanText)) {
               const delta = computeStreamDelta(roundText, cleanText);
               roundText = cleanText;
               if (delta && !signal.aborted) {
@@ -1058,6 +1073,9 @@ export class GeminiHttpDriver implements PromptExecutor {
             },
           };
         }
+        if (roundCursor?.cid) {
+          this.cursors.set(cKey, roundCursor);
+        }
         return {
           ok: false,
           result: {
@@ -1068,6 +1086,11 @@ export class GeminiHttpDriver implements PromptExecutor {
             driver: "http_utls",
             errorMessage: errMsg,
             submittedToGemini: Boolean(roundCursor?.rid),
+            conversationUrl: roundCursor?.cid
+              ? conversationUrlFromCid(account.user_index, roundCursor.cid)
+              : session.conversationUrl,
+            cursorRid: roundCursor?.rid || null,
+            cursorRcid: roundCursor?.rcid || null,
           },
         };
       } finally {
@@ -1114,6 +1137,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           };
         }
         if (code === 1033) {
+          this.pool.markAuthFailed(account.id);
           return {
             ok: false,
             result: {
@@ -1188,6 +1212,9 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
 
       if (sawCannedError && !hasEmittedAnswerText) {
+        if (roundCursor?.cid) {
+          this.cursors.set(cKey, roundCursor);
+        }
         return {
           ok: false,
           result: {
@@ -1198,6 +1225,11 @@ export class GeminiHttpDriver implements PromptExecutor {
             driver: "http_utls",
             submittedToGemini: true,
             errorMessage: `Gemini Web returned a backend error on ${account.id}: ${sawCannedError}`,
+            conversationUrl: roundCursor?.cid
+              ? conversationUrlFromCid(account.user_index, roundCursor.cid)
+              : session.conversationUrl,
+            cursorRid: roundCursor?.rid || null,
+            cursorRcid: roundCursor?.rcid || null,
           },
         };
       }
@@ -1246,6 +1278,8 @@ export class GeminiHttpDriver implements PromptExecutor {
     };
 
     let autoConfirmCount = 0;
+    let authRetried = false;
+    let expiredChatRetried = false;
     const runRoundWithAutoConfirm = async (roundOpts: {
       prompt: string;
       startCursor: ConversationCursor | null;
@@ -1256,7 +1290,93 @@ export class GeminiHttpDriver implements PromptExecutor {
       let currentOpts = roundOpts;
       while (true) {
         const outcome = await runRound(currentOpts);
-        if (!outcome.ok) return outcome.result;
+        if (!outcome.ok) {
+          const errStr = `${outcome.result.errorMessage ?? ""} ${outcome.result.text ?? ""}`;
+          // On 401/403 or signed-out status 16, rotate cookies + refresh WIZ once on the same pinned account.
+          if (
+            !authRetried &&
+            !signal.aborted &&
+            /HTTP (?:401|403)|signed out \(status 16\)|Authentication rejected/i.test(errStr)
+          ) {
+            authRetried = true;
+            logStderr("gemini-http", `Auth error on ${account.id} — rotating cookies and refreshing WIZ tokens once`);
+            try {
+              await this.client.rotateCookies(account.profile);
+            } catch {
+              // best effort
+            }
+            this.bootstrap.invalidate(account);
+            try {
+              wiz = await this.bootstrap.get(account, true);
+              continue;
+            } catch (refreshErr) {
+              this.pool.markAuthFailed(account.id);
+              const refreshMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
+              return {
+                text: refreshMsg,
+                accountId: account.id,
+                accountTier: account.tier,
+                status: "error",
+                driver: "http_utls",
+                errorMessage: refreshMsg,
+              };
+            }
+          }
+          if (/HTTP (?:401|403)|signed out \(status 16\)|Authentication rejected/i.test(errStr)) {
+            this.pool.markAuthFailed(account.id);
+          }
+
+          // On 1097 (expired conversation) when resuming an existing cursor, start a fresh chat
+          // on the same account with a context handoff instead of failing the turn.
+          if (
+            !expiredChatRetried &&
+            !signal.aborted &&
+            currentOpts.startCursor?.cid &&
+            /Conversation expired \(1097\)/i.test(errStr)
+          ) {
+            expiredChatRetried = true;
+            logStderr("gemini-http", `Conversation expired (1097) on ${account.id} — starting fresh chat with handoff`);
+            let recoveryHandoff: string | null = null;
+            if (params.getHandoffContext) {
+              const history = params.getHandoffContext();
+              if (history.length > 0) {
+                recoveryHandoff = buildContextHandoffBlock({
+                  reason: "account_failover",
+                  cwd: session.cwd,
+                  title: session.title,
+                  fromMode: session.interactionMode,
+                  toMode: session.interactionMode,
+                  fromAccount: account.id,
+                  toAccount: account.id,
+                  history,
+                });
+              }
+            }
+            let freshPrompt = buildDevmodePrompt({
+              mention: this.config.mcp.devmode_app_mention,
+              sessionId: session.sessionId,
+              mode: session.interactionMode,
+              thinkingLevel: session.thinkingLevel,
+              userPrompt: params.promptText,
+              includeSystemHeader: true,
+              includeTaskGuardrail: this.config.gemini_http.task_mode_system_guardrail,
+              systemContext: params.systemContext,
+              handoffBlock: recoveryHandoff,
+            });
+            if (customApp) {
+              freshPrompt = customMcpPromptPrefix(customApp.name, freshPrompt);
+            }
+            latestCursor = null;
+            currentOpts = {
+              ...currentOpts,
+              prompt: freshPrompt,
+              startCursor: null,
+            };
+            continue;
+          }
+
+          return outcome.result;
+        }
         applyRoundSuccess(outcome);
         if (!outcome.needsConfirm) return null;
         const confirmErr = outcome.confirmMessage || "Gemini Web requires confirming a custom app action.";
