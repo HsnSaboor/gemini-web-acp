@@ -3,10 +3,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { expandHome, logStderr } from "../config.ts";
 import { redactSecrets } from "./guard.ts";
-import { StreamableHttpMcpClient } from "./http-client.ts";
+import { StreamableHttpMcpClient, raceWithSignal } from "./http-client.ts";
 import { normalizeContentBlocks, textResult, type McpToolEntry, type McpToolResult, type ToolExecContext } from "./pi-bridge.ts";
 
-export type McpExposureMode = "codemode" | "direct" | "deferred";
+export type McpExposureMode = "codemode" | "direct";
 
 export interface RawMcpServerConfig {
   command?: string;
@@ -59,34 +59,62 @@ interface JsonRpcMessage {
   error?: { code: number; message: string; data?: unknown };
 }
 
-/** Expands `!command`, `${VAR}`, `${VAR:-default}`, and leading `~/` in MCP config values. */
+const HAS_SETSID = process.platform !== "win32" && Boolean(Bun.which("setsid"));
+const MAX_STDIO_STDOUT_BUFFER_CHARS = 16 * 1024 * 1024;
+
+/** Pure synchronous expansion of `${VAR}`, `${VAR:-default}`, and leading `~/` in MCP config values. */
 export function expandMcpValue(raw: string, opts?: { expandTilde?: boolean }): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("!")) {
-    const cmd = trimmed.slice(1).trim();
-    if (!cmd) return "";
-    try {
-      const proc = Bun.spawnSync(["bash", "-lc", cmd], {
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: 5_000,
-      });
-      if (proc.exitCode === 0) {
-        return new TextDecoder().decode(proc.stdout).trim();
-      }
-      const errText = new TextDecoder().decode(proc.stderr).trim();
-      logStderr("user-mcp", `Command expansion failed (${cmd}): exit=${proc.exitCode} ${errText}`);
-      return "";
-    } catch (err) {
-      logStderr("user-mcp", `Command expansion error (${cmd}): ${String(err)}`);
-      return "";
-    }
-  }
   const envExpanded = raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}/g, (_m, name: string, fallback?: string) => {
     const val = process.env[name];
     return val !== undefined && val !== "" ? val : (fallback ?? "");
   });
   return opts?.expandTilde ? expandHome(envExpanded) : envExpanded;
+}
+
+/** Asynchronous expansion supporting `!command` (non-blocking Bun.spawn) plus `${VAR}` / `~/`. */
+export async function expandMcpValueAsync(raw: string, opts?: { expandTilde?: boolean }): Promise<string> {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("!")) {
+    const cmd = trimmed.slice(1).trim();
+    if (!cmd) return "";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const proc = Bun.spawn(["bash", "-lc", cmd], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      let timedOut = false;
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Ignore.
+        }
+      }, 5_000);
+      const [stdoutText, stderrText, exitCode] = await Promise.all([
+        proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+        proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+        proc.exited,
+      ]);
+      if (timedOut) {
+        logStderr("user-mcp", `Command expansion timed out (${cmd})`);
+        return "";
+      }
+      if (exitCode === 0) {
+        return stdoutText.trim();
+      }
+      logStderr("user-mcp", `Command expansion failed (${cmd}): exit=${exitCode} ${stderrText.trim()}`);
+      return "";
+    } catch (err) {
+      logStderr("user-mcp", `Command expansion error (${cmd}): ${String(err)}`);
+      return "";
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  return expandMcpValue(raw, opts);
 }
 
 function readMcpJson(filePath: string): Record<string, RawMcpServerConfig> {
@@ -133,7 +161,7 @@ export function loadUserMcpConfigs(
         headers: raw.headers && typeof raw.headers === "object" ? { ...raw.headers } : undefined,
         description: typeof raw.description === "string" ? raw.description : undefined,
         enabled: true,
-        exposure: raw.exposure === "direct" || raw.exposure === "deferred" ? raw.exposure : "codemode",
+        exposure: raw.exposure === "direct" ? "direct" : "codemode",
         toolExposure: raw.toolExposure,
         sourcePath: path,
       });
@@ -155,6 +183,7 @@ class StdioMcpClient implements McpClientTransport {
   private readonly fallbackCwd: string;
   private readonly onInvalidate?: () => void;
   private proc: ReturnType<typeof Bun.spawn> | null = null;
+  private ownProcessGroup = false;
   private nextId = 1;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
@@ -182,16 +211,27 @@ class StdioMcpClient implements McpClientTransport {
     return trimmed ? ` | stderr: ${trimmed.slice(-400)}` : "";
   }
 
-  private killProcess(proc: ReturnType<typeof Bun.spawn> | null): void {
+  private killProcess(proc: ReturnType<typeof Bun.spawn> | null, ownProcessGroup = this.ownProcessGroup): void {
     if (!proc) return;
-    try {
-      proc.kill("SIGTERM");
-      const killTimer = setTimeout(() => {
+    const sendSig = (sig: "SIGTERM" | "SIGKILL") => {
+      if (ownProcessGroup && typeof proc.pid === "number" && proc.pid > 0) {
         try {
-          proc.kill("SIGKILL");
+          process.kill(-proc.pid, sig);
+          return;
         } catch {
-          // Already exited.
+          // Fall back to direct process kill.
         }
+      }
+      try {
+        proc.kill(sig);
+      } catch {
+        // Already exited.
+      }
+    };
+    try {
+      sendSig("SIGTERM");
+      const killTimer = setTimeout(() => {
+        sendSig("SIGKILL");
       }, 500);
       killTimer.unref?.();
       void proc.exited.finally(() => clearTimeout(killTimer));
@@ -255,20 +295,25 @@ class StdioMcpClient implements McpClientTransport {
     }
   }
 
-  private spawnProcess(): void {
-    const cmd = expandMcpValue(this.cfg.command ?? "", { expandTilde: true });
-    const args = this.cfg.args.map((a) => expandMcpValue(a, { expandTilde: true }));
+  private async spawnProcess(): Promise<void> {
+    const cmd = await expandMcpValueAsync(this.cfg.command ?? "", { expandTilde: true });
+    const args = await Promise.all(this.cfg.args.map((a) => expandMcpValueAsync(a, { expandTilde: true })));
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (v !== undefined) env[k] = v;
     }
     if (this.cfg.env) {
-      for (const [k, v] of Object.entries(this.cfg.env)) {
-        env[k] = expandMcpValue(v);
+      const entries = await Promise.all(
+        Object.entries(this.cfg.env).map(async ([k, v]) => [k, await expandMcpValueAsync(v)] as const),
+      );
+      for (const [k, v] of entries) {
+        env[k] = v;
       }
     }
-    const cwd = this.cfg.cwd ? expandMcpValue(this.cfg.cwd, { expandTilde: true }) : this.fallbackCwd;
-    const proc = Bun.spawn([cmd, ...args], {
+    const cwd = this.cfg.cwd ? await expandMcpValueAsync(this.cfg.cwd, { expandTilde: true }) : this.fallbackCwd;
+    if (this.disposed) throw new Error(`MCP server '${this.cfg.name}' is disposed`);
+    const argv = HAS_SETSID ? ["setsid", cmd, ...args] : [cmd, ...args];
+    const proc = Bun.spawn(argv, {
       cwd,
       env,
       stdin: "pipe",
@@ -276,6 +321,7 @@ class StdioMcpClient implements McpClientTransport {
       stderr: "pipe",
     });
     this.proc = proc;
+    this.ownProcessGroup = HAS_SETSID;
 
     const readStdout = async () => {
       if (!proc.stdout || typeof proc.stdout === "number") return;
@@ -287,6 +333,19 @@ class StdioMcpClient implements McpClientTransport {
           const { done, value } = await reader.read();
           if (done) break;
           buf += decoder.decode(value, { stream: true });
+          if (buf.length > MAX_STDIO_STDOUT_BUFFER_CHARS) {
+            const msg = `MCP server '${this.cfg.name}' exceeded ${MAX_STDIO_STDOUT_BUFFER_CHARS} char stdout buffer`;
+            logStderr("user-mcp", msg);
+            if (this.proc === proc) {
+              this.proc = null;
+              this.initialized = false;
+              this.initPromise = null;
+            }
+            this.rejectAll(msg);
+            this.killProcess(proc, HAS_SETSID);
+            void reader.cancel().catch(() => {});
+            return;
+          }
           let nl = buf.indexOf("\n");
           while (nl !== -1) {
             const line = buf.slice(0, nl).trim();
@@ -324,9 +383,9 @@ class StdioMcpClient implements McpClientTransport {
     };
 
     this.stderrRing = "";
-    void readStdout();
-    void drainStderr();
-    void proc.exited.then((code) => {
+    const stdoutDone = readStdout();
+    const stderrDone = drainStderr();
+    void Promise.all([stdoutDone, stderrDone, proc.exited]).then(([, , code]) => {
       if (this.proc === proc) {
         this.proc = null;
         this.initialized = false;
@@ -343,7 +402,7 @@ class StdioMcpClient implements McpClientTransport {
       throw new Error(`MCP server '${this.cfg.name}' stdin unavailable`);
     }
     stdin.write(JSON.stringify(payload) + "\n");
-    void stdin.flush();
+    void Promise.resolve(stdin.flush()).catch(() => {});
   }
 
   private rawRpc<T>(
@@ -405,9 +464,10 @@ class StdioMcpClient implements McpClientTransport {
   private async ensureInitialized(timeoutMs = 15_000, signal?: AbortSignal): Promise<void> {
     if (this.disposed) throw new Error(`MCP server '${this.cfg.name}' is disposed`);
     if (this.initialized && this.proc) return;
-    if (this.initPromise) return this.initPromise;
-    this.initPromise = (async () => {
-      if (!this.proc) this.spawnProcess();
+    if (this.initPromise) return raceWithSignal(this.initPromise, signal);
+    const promise = (async () => {
+      if (!this.proc) await this.spawnProcess();
+      // Do not pass Caller 1's signal into the shared initialize RPC; each caller races via raceWithSignal.
       await this.rawRpc(
         "initialize",
         {
@@ -416,7 +476,6 @@ class StdioMcpClient implements McpClientTransport {
           clientInfo: { name: "gemini-web-acp", version: "2.0.0" },
         },
         timeoutMs,
-        signal,
       );
       this.writeJson({ jsonrpc: "2.0", method: "notifications/initialized" });
       this.initialized = true;
@@ -428,7 +487,8 @@ class StdioMcpClient implements McpClientTransport {
       this.killProcess(stuckProc);
       throw err;
     });
-    return this.initPromise;
+    this.initPromise = promise;
+    return raceWithSignal(promise, signal);
   }
 
   async rpc<T>(
@@ -453,21 +513,44 @@ class StdioMcpClient implements McpClientTransport {
 }
 
 class HttpMcpClient implements McpClientTransport {
-  private readonly client: StreamableHttpMcpClient;
+  private readonly cfg: UserMcpServerConfig;
+  private client: StreamableHttpMcpClient | null = null;
+  private clientPromise: Promise<StreamableHttpMcpClient> | null = null;
+  private disposed = false;
 
   constructor(cfg: UserMcpServerConfig) {
-    const url = expandMcpValue(cfg.url ?? "");
-    const expandedHeaders: Record<string, string> = {};
-    if (cfg.headers) {
-      for (const [k, v] of Object.entries(cfg.headers)) {
-        expandedHeaders[k] = expandMcpValue(v);
+    this.cfg = cfg;
+  }
+
+  private async ensureClient(signal?: AbortSignal): Promise<StreamableHttpMcpClient> {
+    if (this.disposed) throw new Error(`MCP server '${this.cfg.name}' is disposed`);
+    if (this.client) return this.client;
+    if (this.clientPromise) return raceWithSignal(this.clientPromise, signal);
+    const promise = (async () => {
+      const url = await expandMcpValueAsync(this.cfg.url ?? "");
+      const expandedHeaders: Record<string, string> = {};
+      if (this.cfg.headers) {
+        const entries = await Promise.all(
+          Object.entries(this.cfg.headers).map(async ([k, v]) => [k, await expandMcpValueAsync(v)] as const),
+        );
+        for (const [k, v] of entries) {
+          expandedHeaders[k] = v;
+        }
       }
-    }
-    this.client = new StreamableHttpMcpClient({
-      url,
-      headers: expandedHeaders,
-      logTag: `user-mcp:${cfg.name}`,
+      if (this.disposed) throw new Error(`MCP server '${this.cfg.name}' is disposed`);
+      const c = new StreamableHttpMcpClient({
+        url,
+        headers: expandedHeaders,
+        logTag: `user-mcp:${this.cfg.name}`,
+      });
+      this.client = c;
+      return c;
+    })().catch((err) => {
+      this.clientPromise = null;
+      throw err;
     });
+    this.clientPromise = promise;
+    return raceWithSignal(promise, signal);
   }
 
   async rpc<T>(
@@ -476,11 +559,17 @@ class HttpMcpClient implements McpClientTransport {
     timeoutMs = 20_000,
     signal?: AbortSignal,
   ): Promise<T> {
-    return this.client.rpc<T>(method, params ?? {}, timeoutMs, signal);
+    const client = await this.ensureClient(signal);
+    return client.rpc<T>(method, params ?? {}, timeoutMs, signal);
   }
 
   dispose(): void {
-    this.client.dispose();
+    this.disposed = true;
+    this.clientPromise = null;
+    if (this.client) {
+      this.client.dispose();
+      this.client = null;
+    }
   }
 }
 
@@ -499,11 +588,23 @@ export class UserMcpManager {
   private readonly aliasToName = new Map<string, string>();
   private readonly clients = new Map<string, McpClientTransport>();
   private readonly toolsCache = new Map<string, UserMcpToolSpec[]>();
+  private readonly inFlightListTools = new Map<string, Promise<UserMcpToolSpec[]>>();
 
   constructor(cwd: string, configs?: UserMcpServerConfig[]) {
     this.cwd = cwd;
     this.configs = [];
     this.addServerConfigs(configs ?? loadUserMcpConfigs(cwd));
+  }
+
+  private setAlias(alias: string, targetName: string): void {
+    const existing = this.aliasToName.get(alias);
+    if (existing && existing !== targetName) {
+      logStderr(
+        "user-mcp",
+        `Normalized MCP server alias '${alias}' collides between '${existing}' and '${targetName}'; keeping exact-name precedence`,
+      );
+    }
+    this.aliasToName.set(alias, targetName);
   }
 
   addServerConfigs(extra: UserMcpServerConfig[]): void {
@@ -522,14 +623,15 @@ export class UserMcpManager {
           this.clients.delete(cfg.name);
         }
         this.toolsCache.delete(cfg.name);
+        this.inFlightListTools.delete(cfg.name);
       } else {
         this.configs.push(cfg);
       }
       this.configByName.set(cfg.name, cfg);
-      this.aliasToName.set(cfg.name, cfg.name);
-      this.aliasToName.set(cfg.name.toLowerCase(), cfg.name);
-      this.aliasToName.set(normalizeNamespaceName(cfg.name), cfg.name);
-      this.aliasToName.set(normalizeNamespaceName(cfg.name).toLowerCase(), cfg.name);
+      this.setAlias(cfg.name, cfg.name);
+      this.setAlias(cfg.name.toLowerCase(), cfg.name);
+      this.setAlias(normalizeNamespaceName(cfg.name), cfg.name);
+      this.setAlias(normalizeNamespaceName(cfg.name).toLowerCase(), cfg.name);
     }
   }
 
@@ -538,6 +640,7 @@ export class UserMcpManager {
   }
 
   resolveServerName(nameOrAlias: string): string | null {
+    if (this.configByName.has(nameOrAlias)) return nameOrAlias;
     return (
       this.aliasToName.get(nameOrAlias) ??
       this.aliasToName.get(nameOrAlias.toLowerCase()) ??
@@ -571,18 +674,32 @@ export class UserMcpManager {
     if (!opts?.refresh && this.toolsCache.has(resolved)) {
       return this.toolsCache.get(resolved)!;
     }
+    if (!opts?.refresh) {
+      const existing = this.inFlightListTools.get(resolved);
+      if (existing) return raceWithSignal(existing, opts?.signal);
+    }
     const client = this.getClient(resolved);
-    const res = await client.rpc<{
-      tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
-    }>("tools/list", {}, opts?.timeoutMs ?? 12_000, opts?.signal);
-    const specs: UserMcpToolSpec[] = (res?.tools ?? []).map((t) => ({
-      server: resolved,
-      name: t.name,
-      description: t.description ?? `${resolved}.${t.name}`,
-      inputSchema: t.inputSchema ?? { type: "object", properties: {} },
-    }));
-    this.toolsCache.set(resolved, specs);
-    return specs;
+    const promise = client
+      .rpc<{
+        tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
+      }>("tools/list", {}, opts?.timeoutMs ?? 12_000)
+      .then((res) => {
+        const specs: UserMcpToolSpec[] = (res?.tools ?? []).map((t) => ({
+          server: resolved,
+          name: t.name,
+          description: t.description ?? `${resolved}.${t.name}`,
+          inputSchema: t.inputSchema ?? { type: "object", properties: {} },
+        }));
+        this.toolsCache.set(resolved, specs);
+        return specs;
+      })
+      .finally(() => {
+        if (this.inFlightListTools.get(resolved) === promise) {
+          this.inFlightListTools.delete(resolved);
+        }
+      });
+    this.inFlightListTools.set(resolved, promise);
+    return raceWithSignal(promise, opts?.signal);
   }
 
   async callTool(
@@ -680,5 +797,6 @@ export class UserMcpManager {
     }
     this.clients.clear();
     this.toolsCache.clear();
+    this.inFlightListTools.clear();
   }
 }

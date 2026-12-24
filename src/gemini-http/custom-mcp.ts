@@ -179,14 +179,27 @@ export function selectCustomMcpApp(
   mention: string,
   configuredAppId?: string,
   configuredAppName?: string,
+  configuredPublicUrl?: string,
 ): CustomMcpApp | null {
   if (configuredAppId) {
     return apps.find((a) => a.id === configuredAppId) ?? null;
   }
   const norm = (v: string) => v.trim().replace(/^@+/, "").toLowerCase();
+  const normUrl = (v: string) => v.trim().replace(/\/+$/, "").toLowerCase();
   const wantedName = norm(configuredAppName ?? mention);
-  const byName = apps.find((a) => norm(a.name) === wantedName);
-  if (byName) return byName;
+  const wantedUrl = configuredPublicUrl ? normUrl(configuredPublicUrl) : "";
+  if (wantedName) {
+    const byName = apps.find((a) => norm(a.name) === wantedName);
+    if (byName) return byName;
+    if (wantedUrl) {
+      const byUrl = apps.find((a) => a.url && normUrl(a.url) === wantedUrl);
+      if (byUrl) return byUrl;
+    }
+    return null;
+  }
+  if (wantedUrl) {
+    return apps.find((a) => a.url && normUrl(a.url) === wantedUrl) ?? null;
+  }
   return apps.find((a) => a.state === 1) ?? apps[0] ?? null;
 }
 

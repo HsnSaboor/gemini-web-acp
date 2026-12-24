@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { buildContextHandoffBlock, isRollbackOrRewindHandoff, parseInboundHandoff } from "../src/acp/handoff.ts";
 import { AcpServer, type PromptExecutor } from "../src/acp/server.ts";
+import { SessionContext } from "../src/acp/session.ts";
 import { matchReferencedSkills, type DiscoveredSkill } from "../src/acp/skills.ts";
 import { extractPromptPayload } from "../src/acp/types.ts";
 import { defaultConfig, loadAccounts, loadConfig } from "../src/config.ts";
@@ -475,6 +477,418 @@ describe("Track 2 S-tier audit regressions", () => {
       else process.env.GEMINI_WEB_ACP_PORT = prevPort;
       if (prevDb === undefined) delete process.env.GEMINI_WEB_ACP_DB_PATH;
       else process.env.GEMINI_WEB_ACP_DB_PATH = prevDb;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 1 P1: cross-conversation cursor isolation, deferred compaction consumption, /compact telemetry+replace, pre-turn sync, failed failover url scoping, concurrent load dedup", async () => {
+    const dir = makeTempDir("gwa-w1-p1-");
+    const db = new TelemetryDB(":memory:");
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+
+    const events: string[] = [];
+    const replacedCalls: Array<{ sid: string; summary: string }> = [];
+    (db as unknown as { replaceSessionMessages: (sid: string, summary: string) => void }).replaceSessionMessages = (
+      sid,
+      summary,
+    ) => {
+      replacedCalls.push({ sid, summary });
+    };
+
+    let turnIdx = 0;
+    const seenPrompts: string[] = [];
+    const executor: PromptExecutor = {
+      async runTurn({ promptText, onChunk }) {
+        turnIdx += 1;
+        events.push(`runTurn:${turnIdx}`);
+        seenPrompts.push(promptText);
+        if (turnIdx === 1) {
+          onChunk("first ok");
+          return {
+            text: "first ok",
+            accountId: "mualim-pro",
+            accountTier: "pro",
+            status: "ok",
+            conversationUrl: "https://gemini.google.com/u/1/devmode/conv-A?pageId=none",
+            cursorRid: "r_A",
+            cursorRcid: "rc_A",
+          };
+        }
+        if (turnIdx === 2) {
+          // Brand new conversationUrl on same account without cursorRid/cursorRcid must NOT inherit r_A/rc_A
+          onChunk("second ok");
+          return {
+            text: "second ok",
+            accountId: "mualim-pro",
+            accountTier: "pro",
+            status: "ok",
+            conversationUrl: "https://gemini.google.com/u/1/devmode/conv-B?pageId=none",
+          };
+        }
+        if (turnIdx === 3) {
+          // Failed failover on different account with its own conversationUrl must NOT overwrite session.conversationUrl
+          return {
+            text: "",
+            accountId: "alsaboor1-pro",
+            accountTier: "pro",
+            status: "error",
+            errorMessage: "failover error",
+            conversationUrl: "https://gemini.google.com/u/2/devmode/conv-ERR?pageId=none",
+            cursorRid: "r_ERR",
+            cursorRcid: "rc_ERR",
+          };
+        }
+        if (turnIdx === 4) {
+          // /compact summary turn
+          onChunk("COMPACTED_SUMMARY_TEXT");
+          return {
+            text: "COMPACTED_SUMMARY_TEXT",
+            accountId: "mualim-pro",
+            accountTier: "pro",
+            status: "ok",
+          };
+        }
+        if (turnIdx === 5) {
+          // First turn after /compact fails before reaching Gemini -> must NOT consume pendingCompactionSummary
+          return {
+            text: "",
+            accountId: "mualim-pro",
+            accountTier: "pro",
+            status: "rate_limited",
+            errorMessage: "429",
+          };
+        }
+        // Retry after /compact succeeds -> must still receive COMPACTED_SUMMARY_TEXT and then consume it
+        onChunk("post-compact ok");
+        return {
+          text: "post-compact ok",
+          accountId: "mualim-pro",
+          accountTier: "pro",
+          status: "ok",
+          conversationUrl: "https://gemini.google.com/u/1/devmode/conv-C?pageId=none",
+        };
+      },
+    };
+
+    const out: Array<Record<string, unknown>> = [];
+    const acp = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor,
+      writeLine: (l) => out.push(JSON.parse(l) as Record<string, unknown>),
+      onSessionRegistered: async (sid) => {
+        events.push(`registered:${sid}`);
+      },
+    });
+
+    try {
+      await acp.handleMessage({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir, threadId: "w1-p1" } });
+      const sid = (out.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
+      const session = acp.getSession(sid)!;
+
+      // Turn 1
+      await acp.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "t1" }] } });
+      expect(session.getSlot("mualim-pro", "chat")?.cursorRid).toBe("r_A");
+      expect(events.slice(-2)).toEqual([`registered:${sid}`, "runTurn:1"]);
+
+      // Turn 2: new conversationUrl -> cursorRid/cursorRcid must be null, not poisoned with r_A/rc_A
+      await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "t2" }] } });
+      expect(session.getSlot("mualim-pro", "chat")?.conversationUrl).toBe("https://gemini.google.com/u/1/devmode/conv-B?pageId=none");
+      expect(session.getSlot("mualim-pro", "chat")?.cursorRid).toBeNull();
+      expect(session.getSlot("mualim-pro", "chat")?.cursorRcid).toBeNull();
+
+      // Turn 3: failed failover on alsaboor1-pro -> session.conversationUrl stays conv-B, alsaboor1-pro slot stores conv-ERR
+      await acp.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "t3" }] } });
+      expect(session.assignedAccountId).toBe("mualim-pro");
+      expect(session.conversationUrl).toBe("https://gemini.google.com/u/1/devmode/conv-B?pageId=none");
+      expect(session.getSlot("alsaboor1-pro", "chat")?.conversationUrl).toBe("https://gemini.google.com/u/2/devmode/conv-ERR?pageId=none");
+
+      // Turn 4: /compact -> awaits onSessionRegistered, records compaction turn, replaces session messages
+      const totalTurns = () => db.getDailyStats().reduce((acc, r) => acc + r.turns, 0);
+      const turnsBeforeCompact = totalTurns();
+      await acp.handleMessage({ jsonrpc: "2.0", id: 5, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "/compact" }] } });
+      expect(events.slice(-2)).toEqual([`registered:${sid}`, "runTurn:4"]);
+      expect(replacedCalls).toEqual([{ sid, summary: "COMPACTED_SUMMARY_TEXT" }]);
+      expect(totalTurns()).toBe(turnsBeforeCompact + 1);
+      expect(session.pendingCompactionSummary).toBe("COMPACTED_SUMMARY_TEXT");
+
+      // Turn 5: failed post-compact turn -> compaction summary NOT consumed
+      await acp.handleMessage({ jsonrpc: "2.0", id: 6, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "retry me" }] } });
+      expect(seenPrompts.at(-1)).toContain("COMPACTED_SUMMARY_TEXT");
+      expect(session.pendingCompactionSummary).toBe("COMPACTED_SUMMARY_TEXT");
+
+      // Turn 6: retry succeeds -> compaction summary included and now consumed
+      await acp.handleMessage({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "retry me" }] } });
+      expect(seenPrompts.at(-1)).toContain("COMPACTED_SUMMARY_TEXT");
+      expect(session.pendingCompactionSummary).toBeNull();
+
+      // Concurrent session/load + session/resume after close -> single SessionContext instance
+      await acp.handleMessage({ jsonrpc: "2.0", id: 8, method: "session/close", params: { sessionId: sid } });
+      await Promise.all([
+        acp.handleMessage({ jsonrpc: "2.0", id: 9, method: "session/load", params: { sessionId: sid, cwd: dir } }),
+        acp.handleMessage({ jsonrpc: "2.0", id: 10, method: "session/resume", params: { sessionId: sid, cwd: dir } }),
+      ]);
+      expect(acp.sessions.size).toBe(1);
+      expect(acp.getSession(sid)).not.toBeNull();
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 1 P2: permission timeout + rich diff, RpcError.code -32601 fallback, teardown resilience, JSON-RPC 2.0 validation & EOF timeout", async () => {
+    const dir = makeTempDir("gwa-w1-p2-");
+    const targetFile = join(dir, "hello.ts");
+    writeFileSync(targetFile, "const x = 1;\n");
+    const db = new TelemetryDB(":memory:");
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+
+    const out: Array<Record<string, unknown>> = [];
+    const executor: PromptExecutor = {
+      async runTurn({ signal }) {
+        // Never resolves unless cancelled (for EOF timeout test)
+        await new Promise<void>(() => {
+          void signal;
+        });
+        return { text: "", accountId: "mualim-pro", accountTier: "pro", status: "cancelled" };
+      },
+    };
+    const acp = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor,
+      permissionTimeoutMs: 40,
+      eofShutdownTimeoutMs: 60,
+      writeLine: (l) => out.push(JSON.parse(l) as Record<string, unknown>),
+      onSessionUnregistered: async () => {
+        throw new Error("unregistered boom");
+      },
+    });
+
+    try {
+      // JSON-RPC 2.0 validation: notification without id produces no reply; invalid method/params with id return -32600 / -32602
+      const before = out.length;
+      await acp.handleMessage({ jsonrpc: "2.0", method: "unknown/notify" });
+      expect(out.length).toBe(before);
+
+      await acp.handleMessage({ jsonrpc: "2.0", id: 901, method: "" });
+      expect((out.find((m) => m.id === 901) as { error?: { code: number } }).error?.code).toBe(-32600);
+
+      await acp.handleMessage({ jsonrpc: "2.0", id: 902, method: "initialize", params: [] as unknown as Record<string, unknown> });
+      expect((out.find((m) => m.id === 902) as { error?: { code: number } }).error?.code).toBe(-32602);
+
+      // Permission timeout: sends rich diff + $/cancel_request + denies without leaking pendingOutbound
+      await acp.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "session/new",
+        params: { cwd: dir, permissionMode: "supervised" },
+      });
+      const sid = (out.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
+      const session = acp.getSession(sid)!;
+      const allowed = await session.requestPermission(
+        "edit",
+        { path: targetFile, edits: [{ oldText: "const x = 1;", newText: "const x = 2;" }] },
+        "tc-edit-1",
+      );
+      expect(allowed).toBe(false);
+      expect(acp.isIdle()).toBe(true);
+      const permReq = out.find((m) => m.method === "session/request_permission") as {
+        id: number;
+        params: { toolCall: { content?: Array<{ oldText?: string; newText?: string }> } };
+      };
+      expect(permReq.params.toolCall.content?.[0]?.oldText).toBe("const x = 1;\n");
+      expect(permReq.params.toolCall.content?.[0]?.newText).toBe("const x = 2;\n");
+      expect(out.some((m) => m.method === "$/cancel_request" && (m.params as { requestId: number }).requestId === permReq.id)).toBe(true);
+
+      // RpcError.code === -32601 preserved on pendingOutbound -> client-boundary falls back to allow even with non-standard message
+      await acp.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/new",
+        params: { cwd: dir, permissionMode: "client-boundary" },
+      });
+      const sid2 = (out.find((m) => m.id === 2)!.result as { sessionId: string }).sessionId;
+      const session2 = acp.getSession(sid2)!;
+      const permPromise = session2.requestPermission("bash", { command: "echo hi" }, "tc-bash-1");
+      await new Promise((r) => setTimeout(r, 5));
+      const permReq2 = [...out].reverse().find((m) => m.method === "session/request_permission") as { id: number };
+      await acp.handleMessage({
+        jsonrpc: "2.0",
+        id: permReq2.id,
+        error: { code: -32601, message: "custom opaque error" },
+      });
+      expect(await permPromise).toBe(true);
+
+      // teardownSession resilience: onSessionUnregistered throws, yet session is disposed & telemetry deleted
+      await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/delete", params: { sessionId: sid } });
+      expect(acp.getSession(sid)).toBeNull();
+      expect(db.getSession(sid)).toBeNull();
+
+      // EOF shutdown hygiene: hung in-flight turn does not hang startStdio() past eofShutdownTimeoutMs
+      const hungInput = Readable.from([
+        JSON.stringify({ jsonrpc: "2.0", id: 10, method: "session/new", params: { cwd: dir } }) + "\n",
+      ]);
+      const acpEof = new AcpServer({
+        config: cfg,
+        telemetry: db,
+        executor,
+        input: hungInput,
+        eofShutdownTimeoutMs: 50,
+        writeLine: () => {},
+      });
+      const start = Date.now();
+      await acpEof.startStdio();
+      expect(Date.now() - start).toBeLessThan(1500);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 1 P2/P3/Micro: delegationDepth NaN, cross-tier/pinned setModel, post-</user_request> attachments, extForMime, trailing-dot skill, greedy handoff split, clearToolImages hash, clipMiddle, warm mode-return, account dedup+billing_kind", async () => {
+    const dir = makeTempDir("gwa-w1-p3-");
+    const db = new TelemetryDB(":memory:");
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+
+    const prevDepth = process.env.GEMINI_ACP_DELEGATION_DEPTH;
+    try {
+      // delegationDepth NaN guard
+      process.env.GEMINI_ACP_DELEGATION_DEPTH = "not-a-number";
+      const s = await SessionContext.create({ cwd: dir, config: cfg, threadId: null });
+      expect(s.delegationDepth).toBe(0);
+
+      // clearToolImages hash cleanup allows re-queueing same hash
+      const imgFile = join(dir, "preview.png");
+      writeFileSync(imgFile, "png");
+      expect(s.queueToolImage(imgFile, "html_preview", "hash-1")).toBe(true);
+      expect(s.clearToolImages("html_preview")).toBe(1);
+      writeFileSync(imgFile, "png");
+      expect(s.queueToolImage(imgFile, "html_preview", "hash-1")).toBe(true);
+
+      // Cross-tier & pinnedAccountId mismatch in setModel
+      s.hasSentFirstTurn = true;
+      s.assignedAccountId = "alsaboor1-pro";
+      s.conversationUrl = "https://gemini.google.com/u/2/devmode/pro-chat?pageId=none";
+      s.setModel("gemini-neon-high-jio"); // pinnedAccountId: mualim-pro
+      expect(s.assignedAccountId).toBe("mualim-pro");
+      expect(s.conversationUrl).toBeNull();
+      expect(s.consumePendingHandoffReason()).toBe("account_failover");
+
+      s.conversationUrl = "https://gemini.google.com/u/1/devmode/pro-chat2?pageId=none";
+      s.setModel("gemini-helium-high-pool"); // tier: free
+      expect(s.assignedAccountId).toBeNull();
+      expect(s.conversationUrl).toBeNull();
+      expect(s.consumePendingHandoffReason()).toBe("account_failover");
+      s.dispose();
+
+      // extractTrailingAttachedPaths post-</user_request> + extForMime non-string guard
+      const postImg = join(dir, "after-tag.png");
+      writeFileSync(postImg, "png-data");
+      const payload = extractPromptPayload([
+        {
+          type: "text",
+          text: `<user_request>Analyze image</user_request>\n[Attached image "after-tag.png" is saved at: ${postImg}]\n<runtime_info>T3 Code</runtime_info>\n<pull_request_linking>PR info</pull_request_linking>`,
+        },
+        {
+          type: "image",
+          data: Buffer.from("raw-bytes").toString("base64"),
+          mimeType: undefined as unknown as string,
+        },
+      ]);
+      expect(payload.imagePaths).toContain(postImg);
+      expect(payload.imagePaths.some((p) => p.endsWith(".bin"))).toBe(true);
+      for (const f of payload.tempFiles) rmSync(f, { force: true });
+
+      // SKILL_REF_RE trailing dot
+      const skills: DiscoveredSkill[] = [
+        { name: "setup", description: "Setup", skillFile: "/tmp/setup/SKILL.md" },
+        { name: "add", description: "Add", skillFile: "/tmp/add/SKILL.md" },
+      ];
+      expect(matchReferencedSkills("Please run $setup. Also try /skill:add...", skills).map((sk) => sk.name)).toEqual([
+        "setup",
+        "add",
+      ]);
+
+      // INBOUND_HANDOFF_RE greedy split at LAST "User message:"
+      const nestedHandoff = `Context handoff (full_thread_summary):\nEarlier transcript:\nUser message: old question\nAssistant: old answer\n\nUser message:\nactual latest question`;
+      const parsed = parseInboundHandoff(nestedHandoff);
+      expect(parsed.hasHandoff).toBe(true);
+      expect(parsed.handoffBody).toContain("User message: old question");
+      expect(parsed.userMessage).toBe("actual latest question");
+
+      // clipMiddle small maxChars via buildContextHandoffBlock
+      const tinyBlock = buildContextHandoffBlock({
+        reason: "manual",
+        cwd: "/tmp",
+        maxChars: 320,
+        history: [{ session_id: "s1", role: "user", content: "X".repeat(500) }],
+      });
+      expect(tinyBlock.length).toBeLessThanOrEqual(450);
+
+      // Warm mode-return (chat -> task -> chat) does NOT re-send systemContext
+      writeFileSync(join(dir, "AGENTS.md"), "# Rule\nStay crisp.\n");
+      const seenSysCtx: Array<string | undefined> = [];
+      let n = 0;
+      const acp = new AcpServer({
+        config: cfg,
+        telemetry: db,
+        executor: {
+          async runTurn({ session, systemContext, onChunk }) {
+            n += 1;
+            seenSysCtx.push(systemContext);
+            onChunk(`ok-${n}`);
+            return {
+              text: `ok-${n}`,
+              accountId: "mualim-pro",
+              accountTier: "pro",
+              status: "ok",
+              conversationUrl: `https://gemini.google.com/u/1/devmode/${session.interactionMode}-chat?pageId=none`,
+            };
+          },
+        },
+        writeLine: () => {},
+      });
+      await acp.handleMessage({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir, threadId: null } });
+      const warmSid = [...acp.sessions.keys()][0]!;
+      await acp.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: warmSid, prompt: [{ type: "text", text: "t1 chat" }] } });
+      await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/set_mode", params: { sessionId: warmSid, modeId: "task" } });
+      await acp.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: warmSid, prompt: [{ type: "text", text: "t2 task" }] } });
+      await acp.handleMessage({ jsonrpc: "2.0", id: 5, method: "session/set_mode", params: { sessionId: warmSid, modeId: "chat" } });
+      await acp.handleMessage({ jsonrpc: "2.0", id: 6, method: "session/prompt", params: { sessionId: warmSid, prompt: [{ type: "text", text: "t3 return to chat" }] } });
+      expect(seenSysCtx[0]).toContain("Stay crisp.");
+      expect(seenSysCtx[1]).toContain("Stay crisp.");
+      expect(seenSysCtx[2]).toBeUndefined(); // warm mode-return reuses existing chat URL!
+
+      // loadAccounts deduplication by id (keeps highest-priority = lowest priority number) + billing_kind validation
+      const accPath = join(dir, "dup-accounts.json");
+      writeFileSync(
+        accPath,
+        JSON.stringify({
+          accounts: [
+            { id: "dup-acc", profile: "pro", user_index: 2, tier: "pro", priority: 10, billing_kind: "non_paid_pro" },
+            { id: "dup-acc", profile: "pro", user_index: 1, tier: "pro", priority: 1, billing_kind: "paid_pro" },
+            { id: "bad-bill", profile: "free", user_index: 0, tier: "free", priority: 5, billing_kind: "bogus" },
+          ],
+        }),
+      );
+      const loaded = loadAccounts(accPath);
+      expect(loaded).toHaveLength(2);
+      expect(loaded[0]?.id).toBe("dup-acc");
+      expect(loaded[0]?.user_index).toBe(1);
+      expect(loaded[0]?.billing_kind).toBe("paid_pro");
+      expect(loaded[1]?.id).toBe("bad-bill");
+      expect(loaded[1]?.billing_kind).toBeUndefined();
+    } finally {
+      if (prevDepth === undefined) delete process.env.GEMINI_ACP_DELEGATION_DEPTH;
+      else process.env.GEMINI_ACP_DELEGATION_DEPTH = prevDepth;
+      db.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

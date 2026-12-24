@@ -19,7 +19,8 @@
     "@agentclientprotocol/sdk": "2.16.0",
     "@earendil-works/pi-coding-agent": "1.11.0",
     "@goliapkg/tiktoken-wasm": "5.9.2",
-    "@modelcontextprotocol/server": "2.6.0"
+    "@modelcontextprotocol/server": "2.6.0",
+    "kitoken": "^0.11.1"
   },
   "devDependencies": {
     "@types/bun": "1.5.0",

@@ -202,7 +202,7 @@ export function buildAvailableCommands(skills: DiscoveredSkill[]): AcpAvailableC
   ];
 }
 
-const SKILL_REF_RE = /(?<![a-zA-Z0-9_])(?:\/skill:|\$)([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
+const SKILL_REF_RE = /(?<![a-zA-Z0-9_])(?:\/skill:|\$)([a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9_-])?)/g;
 
 /** Finds skills referenced via `/skill:<name>` or `$<name>` in a user prompt. */
 export function matchReferencedSkills(promptText: string, skills: DiscoveredSkill[]): DiscoveredSkill[] {
@@ -211,7 +211,7 @@ export function matchReferencedSkills(promptText: string, skills: DiscoveredSkil
   const matched: DiscoveredSkill[] = [];
   const seen = new Set<string>();
   for (const m of promptText.matchAll(SKILL_REF_RE)) {
-    const key = m[1]?.toLowerCase();
+    const key = m[1]?.replace(/\.+$/, "").toLowerCase();
     if (!key || seen.has(key)) continue;
     const hit = byName.get(key);
     if (hit) {

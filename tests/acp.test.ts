@@ -18,8 +18,11 @@ describe("ACP v1 server & T3 proxy", () => {
   let cwd = "";
   let db: TelemetryDB;
   let mockT3: ReturnType<typeof Bun.serve>;
+  let prevThreadId: string | undefined;
 
   beforeAll(() => {
+    prevThreadId = process.env.T3CODE_THREAD_ID;
+    delete process.env.T3CODE_THREAD_ID;
     cwd = mkdtempSync(join(tmpdir(), "gemini-acp-test-"));
     db = new TelemetryDB(":memory:");
     mockT3 = Bun.serve({
@@ -86,6 +89,8 @@ describe("ACP v1 server & T3 proxy", () => {
   });
 
   afterAll(() => {
+    if (prevThreadId === undefined) delete process.env.T3CODE_THREAD_ID;
+    else process.env.T3CODE_THREAD_ID = prevThreadId;
     mockT3.stop(true);
     db.close();
     rmSync(cwd, { recursive: true, force: true });

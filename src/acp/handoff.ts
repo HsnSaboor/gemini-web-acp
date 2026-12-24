@@ -21,7 +21,7 @@ export interface ParsedInboundHandoff {
 }
 
 const INBOUND_HANDOFF_RE =
-  /^\s*Context handoff\s*\(([^)]+)\)\s*:?\s*\n([\s\S]*?)\n+\s*(?:(?:Current|Latest)\s+)?User message\s*:\s*([\s\S]*)$/i;
+  /^\s*Context handoff\s*\(([^)]+)\)\s*:?\s*\n([\s\S]*)\n+\s*(?:(?:Current|Latest)\s+)?User message\s*:\s*([\s\S]*)$/i;
 
 const INBOUND_HANDOFF_ONLY_RE =
   /^\s*Context handoff\s*\(([^)]+)\)\s*:?\s*\n([\s\S]+)$/i;
@@ -238,10 +238,24 @@ export function formatHarnessReturnPrompt(parsed: ParsedInboundHandoff): string 
 }
 
 function clipMiddle(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
   if (text.length <= maxChars) return text;
-  const head = Math.floor(maxChars * 0.65);
-  const tail = Math.max(80, maxChars - head - 24);
-  return `${text.slice(0, head).trimEnd()}\n...[truncated ${text.length - head - tail} chars]...\n${text.slice(-tail).trimStart()}`;
+  const markerBudget = 40;
+  if (maxChars <= markerBudget + 16) {
+    return maxChars === 1 ? "…" : `${text.slice(0, maxChars - 1)}…`;
+  }
+  const available = maxChars - markerBudget;
+  const head = Math.max(8, Math.floor(available * 0.65));
+  const tail = Math.max(8, available - head);
+  const omitted = Math.max(0, text.length - head - tail);
+  const marker = `\n...[truncated ${omitted} chars]...\n`;
+  const excess = head + tail + marker.length - maxChars;
+  const adjHead = excess > 0 ? Math.max(4, head - Math.ceil(excess / 2)) : head;
+  const adjTail = excess > 0 ? Math.max(4, tail - Math.floor(excess / 2)) : tail;
+  const finalOmitted = Math.max(0, text.length - adjHead - adjTail);
+  const finalMarker = `\n...[truncated ${finalOmitted} chars]...\n`;
+  const result = `${text.slice(0, adjHead).trimEnd()}${finalMarker}${text.slice(-adjTail).trimStart()}`;
+  return result.length <= maxChars ? result : `${text.slice(0, maxChars - 1)}…`;
 }
 
 /**
@@ -322,15 +336,4 @@ export function buildContextHandoffBlock(params: BuildHandoffParams): string {
 
   const omittedNote = omitted > 0 ? `[...${omitted} earlier message(s) omitted for brevity...]\n\n` : "";
   return `${header}${omittedNote}${kept.join("\n\n")}\n${footer}`;
-}
-
-/**
- * Concise inline notice when switching chat <-> task mode within an existing conversation.
- */
-export function buildModeTransitionNote(fromMode: InteractionMode, toMode: InteractionMode): string {
-  const details =
-    toMode === "task"
-      ? "Task Mode is now active (cloud microVM + remote browser available alongside local MCP `pi` tools; still use local MCP `pi` tools for all repo edits/tests)."
-      : "Chat Mode is now active (fast local coding via connected MCP `pi` and T3 Code tools; cloud microVM is not active).";
-  return `<mode_transition from="${fromMode}" to="${toMode}">${details}</mode_transition>`;
 }

@@ -3,7 +3,12 @@ import { defaultAccounts, defaultConfig } from "../src/config.ts";
 import { BootstrapCache } from "../src/gemini-http/bootstrap.ts";
 import { GeminiHttpClient } from "../src/gemini-http/client.ts";
 import { GeminiHttpPool } from "../src/gemini-http/pool.ts";
-import { TelemetryDB } from "../src/telemetry/db.ts";
+import {
+  batchMcpCalls,
+  computeTurnAccounting,
+  KV_CACHE_TTL_MS,
+  normalizeObservedModel,
+} from "../src/telemetry/accounting.ts";
 import {
   formatAccountsList,
   formatAccountUsage,
@@ -12,18 +17,455 @@ import {
   formatSessionsList,
   formatWindowStats,
 } from "../src/telemetry/cli-report.ts";
-import { countJsonTokens, countTokens } from "../src/telemetry/tokenizer.ts";
+import { TelemetryDB } from "../src/telemetry/db.ts";
+import { countJsonTokens, countTokens, getActiveTokenizerId } from "../src/telemetry/tokenizer.ts";
 
-describe("telemetry & rust wasm tokenizer", () => {
-  test("counts tokens offline via Rust WASM SIMD o200k_base", () => {
+describe("Gemma 4 262k tokenizer", () => {
+  test("loads bundled gemma4-262k kitoken deterministically with fast micro-benchmark", () => {
+    const id = getActiveTokenizerId();
+    expect(["gemma4-262k-sp-ffi", "gemma4-262k-kitoken"]).toContain(id);
+
     expect(countTokens("")).toBe(0);
-    expect(countTokens("hello world")).toBe(2);
-    expect(countJsonTokens({ a: 1, b: "hello world" })).toBeGreaterThan(2);
-  });
+    expect(countTokens(null)).toBe(0);
+    expect(countTokens(undefined)).toBe(0);
 
-  test("records turns, mcp_calls, quota snapshots, and aggregates daily + 5h windows", () => {
+    const sample = "The quick brown fox jumps over the lazy dog. function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }";
+    const first = countTokens(sample);
+    const second = countTokens(sample);
+    expect(first).toBeGreaterThan(15);
+    expect(second).toBe(first);
+    expect(countJsonTokens({ a: 1, b: "hello world" })).toBeGreaterThan(2);
+
+    // Micro-benchmark: 100 tokenizations should complete well under 500ms once warmed
+    const t0 = performance.now();
+    for (let i = 0; i < 100; i += 1) {
+      expect(countTokens(sample)).toBe(first);
+    }
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(500);
+  });
+});
+
+describe("Wave 1 DB & CLI report regression fixes", () => {
+  test("P0 #1: getSessionMessages returns the MOST RECENT N rows in chronological order", () => {
     const db = new TelemetryDB(":memory:");
     try {
+      for (let i = 1; i <= 5; i += 1) {
+        db.recordSessionMessage({
+          session_id: "sess-p0",
+          role: i % 2 === 1 ? "user" : "assistant",
+          content: `msg-${i}`,
+        });
+      }
+      const recent3 = db.getSessionMessages("sess-p0", 3);
+      expect(recent3.map((m) => m.content)).toEqual(["msg-3", "msg-4", "msg-5"]);
+      expect(recent3[0]!.id!).toBeLessThan(recent3[1]!.id!);
+      expect(recent3[1]!.id!).toBeLessThan(recent3[2]!.id!);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("P1 #2: upsertConversationSlot preserves cursors on same URL and resets on new URL", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      db.upsertConversationSlot({
+        session_id: "sess-p1",
+        account_id: "acc-1",
+        interaction_mode: "chat",
+        conversation_url: "https://gemini.google.com/app/aaa111",
+        last_synced_message_id: 5,
+        cursor_rid: "r_111",
+        cursor_rcid: "rc_111",
+      });
+
+      // Same URL with null cursors -> preserves existing cursors
+      db.upsertConversationSlot({
+        session_id: "sess-p1",
+        account_id: "acc-1",
+        interaction_mode: "chat",
+        conversation_url: "https://gemini.google.com/app/aaa111",
+        last_synced_message_id: 7,
+        cursor_rid: null,
+        cursor_rcid: null,
+      });
+      let slot = db.getConversationSlots("sess-p1")[0]!;
+      expect(slot.cursor_rid).toBe("r_111");
+      expect(slot.cursor_rcid).toBe("rc_111");
+      expect(slot.last_synced_message_id).toBe(7);
+
+      // Different URL with null cursors -> MUST NOT leak old cursors across conversations
+      db.upsertConversationSlot({
+        session_id: "sess-p1",
+        account_id: "acc-1",
+        interaction_mode: "chat",
+        conversation_url: "https://gemini.google.com/app/bbb222",
+        last_synced_message_id: 8,
+        cursor_rid: null,
+        cursor_rcid: null,
+      });
+      slot = db.getConversationSlots("sess-p1")[0]!;
+      expect(slot.conversation_url).toBe("https://gemini.google.com/app/bbb222");
+      expect(slot.cursor_rid).toBeNull();
+      expect(slot.cursor_rcid).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("P1 #8: replaceSessionMessages atomically replaces history with single summary", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      db.recordSessionMessage({ session_id: "sess-compact", role: "user", content: "old 1" });
+      db.recordSessionMessage({ session_id: "sess-compact", role: "assistant", content: "old 2" });
+      db.recordSessionMessage({ session_id: "sess-other", role: "user", content: "untouched" });
+
+      db.replaceSessionMessages("sess-compact", "Compacted summary of turns 1..2");
+
+      const compacted = db.getSessionMessages("sess-compact", 50);
+      expect(compacted.length).toBe(1);
+      expect(compacted[0]!.content).toBe("Compacted summary of turns 1..2");
+      expect(compacted[0]!.tool_summary).toBe("compacted_summary");
+      expect(db.getSessionMessages("sess-other", 50).length).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("P2 #20: getDailyStats daily_quota CTE filters to window_type = '5h' only", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      db.recordTurn({
+        turn_uuid: "t-q1",
+        session_id: "s-q1",
+        account_id: "acc-q",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        requested_model: "gemini-neon",
+        prompt_tokens: 100,
+        mcp_result_tokens: 0,
+        total_input_tokens: 100,
+        text_output_tokens: 50,
+        mcp_call_tokens: 0,
+        total_output_tokens: 50,
+        mcp_call_count: 0,
+        latency_ms: 1500,
+        status: "ok",
+      });
+      db.recordQuotaSnapshot({
+        account_id: "acc-q",
+        window_type: "5h",
+        used_percent: 25.0,
+        remaining_percent: 75.0,
+        resets_at: null,
+        trigger_reason: "session_end",
+      });
+      // Higher weekly snapshot must NOT pollute peak_usage_pct!
+      db.recordQuotaSnapshot({
+        account_id: "acc-q",
+        window_type: "weekly",
+        used_percent: 91.5,
+        remaining_percent: 8.5,
+        resets_at: null,
+        trigger_reason: "session_end",
+      });
+
+      const daily = db.getDailyStats("acc-q");
+      expect(daily.length).toBe(1);
+      expect(daily[0]!.peak_usage_pct).toBe(25.0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Micro #29: cli-report collapses newlines and escapes pipes in Markdown", () => {
+    const md = formatAccountUsage(
+      [
+        {
+          account_id: "acct|pipe\nnewline",
+          tier: "pro",
+          user_index: 0,
+          priority: 1,
+          models: ["gemini-neon"],
+          turns: 1,
+          total_input_tokens: 100,
+          total_output_tokens: 50,
+          total_tokens: 150,
+          fresh_input_tokens: 100,
+          cached_input_tokens: 0,
+          cache_hit_rate: 0,
+          estimated_thinking_tokens: 100,
+          total_effective_tokens: 250,
+          estimated_api_cost_usd: 0.0025,
+          rate_limit_hits: 0,
+          last_turn_at: null,
+          five_hour_used_pct: 10,
+          five_hour_remaining_pct: 90,
+          five_hour_resets_at: null,
+          weekly_used_pct: 5,
+          weekly_remaining_pct: 95,
+          weekly_resets_at: null,
+          quota_captured_at: null,
+        },
+      ],
+      "md",
+    );
+    expect(md).toContain("acct\\|pipe newline");
+    expect(md.split("\n").length).toBe(3);
+
+    const sessTable = formatSessionsList(
+      [
+        {
+          session_id: "s-1",
+          thread_id: null,
+          account_id: "a-1",
+          conversation_url: null,
+          model_id: "gemini-neon",
+          interaction_mode: "chat",
+          thinking_level: "high",
+          cwd: "/tmp",
+          title: "line1\nline2\tline3",
+          has_sent_first_turn: true,
+        },
+      ],
+      "table",
+    );
+    expect(sessTable).toContain("line1 line2 line3");
+    expect(sessTable.split("\n").length).toBe(3);
+  });
+});
+
+describe("S-Tier accounting engine", () => {
+  test("normalizeObservedModel strips newlines, rejects prompt-echo garbage, normalizes canonical names", () => {
+    expect(normalizeObservedModel("Neon\n", "gemini-helium")).toBe("gemini-4-neon");
+    expect(normalizeObservedModel("Helium", "gemini-neon")).toBe("gemini-4-helium");
+    expect(normalizeObservedModel("gemini-4-carbon", "gemini-neon")).toBe("gemini-4-carbon");
+    // Prompt-echo garbage (spaces, brackets, >80 chars) -> falls back to requestedModel
+    expect(normalizeObservedModel("Here is [your] response about Neon", "gemini-helium")).toBe(
+      "gemini-4-helium",
+    );
+    expect(normalizeObservedModel("a".repeat(85), "gemini-carbon")).toBe("gemini-4-carbon");
+    expect(normalizeObservedModel("gemini(4)[neon]", "gemini-helium")).toBe("gemini-4-helium");
+    expect(normalizeObservedModel(null, "gemini-task-pro-pool")).toBe("gemini-4-neon");
+  });
+
+  test("parallel mcp_calls within 1.5s window are batched into 1 LLM step (no double-counting)", () => {
+    const baseMs = Date.parse("2026-12-24T10:00:00.000Z");
+    // 3 parallel tool calls starting within 400ms of each other
+    const parallelBatches = batchMcpCalls([
+      { arg_tokens: 30, result_tokens: 200, duration_ms: 500, created_at_ms: baseMs + 500 },
+      { arg_tokens: 40, result_tokens: 300, duration_ms: 800, created_at_ms: baseMs + 1000 },
+      { arg_tokens: 50, result_tokens: 400, duration_ms: 600, created_at_ms: baseMs + 1000 },
+    ]);
+    expect(parallelBatches.length).toBe(1);
+    expect(parallelBatches[0]!.argTokens).toBe(120);
+    expect(parallelBatches[0]!.resultTokens).toBe(900);
+    expect(parallelBatches[0]!.maxDurationMs).toBe(800);
+
+    // 2 sequential tool rounds separated by 3 seconds
+    const seqBatches = batchMcpCalls([
+      { arg_tokens: 30, result_tokens: 200, duration_ms: 500, created_at_ms: baseMs + 500 },
+      { arg_tokens: 40, result_tokens: 300, duration_ms: 500, created_at_ms: baseMs + 3500 },
+    ]);
+    expect(seqBatches.length).toBe(2);
+
+    // Explicit round_step grouping overrides timestamps
+    const explicitBatches = batchMcpCalls([
+      { arg_tokens: 10, result_tokens: 100, duration_ms: 50, round_step: 1 },
+      { arg_tokens: 20, result_tokens: 150, duration_ms: 80, round_step: 1 },
+      { arg_tokens: 30, result_tokens: 200, duration_ms: 40, round_step: 2 },
+    ]);
+    expect(explicitBatches.length).toBe(2);
+    expect(explicitBatches[0]!.argTokens).toBe(30);
+    expect(explicitBatches[1]!.argTokens).toBe(30);
+
+    // Verify KV-cache accounting: parallel batch has llm_step_count = 2 (NOT 4!)
+    const parallelAcct = computeTurnAccounting({
+      observed_model: "Neon",
+      requested_model: "gemini-neon",
+      thinking_level: "none",
+      prompt_tokens: 1000,
+      mcp_result_tokens: 900,
+      text_output_tokens: 100,
+      mcp_call_tokens: 120,
+      mcp_call_count: 3,
+      latency_ms: 5000,
+      created_at_ms: baseMs + 5000,
+      mcp_calls: [
+        { arg_tokens: 30, result_tokens: 200, duration_ms: 500, created_at_ms: baseMs + 500 },
+        { arg_tokens: 40, result_tokens: 300, duration_ms: 800, created_at_ms: baseMs + 1000 },
+        { arg_tokens: 50, result_tokens: 400, duration_ms: 600, created_at_ms: baseMs + 1000 },
+      ],
+    });
+    expect(parallelAcct.llm_step_count).toBe(2);
+    // Step 0: fresh=1000, cached=0, ctx -> 1000 + 120 = 1120
+    // Step 1: cached=1120, fresh=900, ctx -> 1120 + 900 + 100 = 2120
+    expect(parallelAcct.fresh_input_tokens).toBe(1900);
+    expect(parallelAcct.cached_input_tokens).toBe(1120);
+    expect(parallelAcct.context_tokens_after).toBe(2120);
+  });
+
+  test("KV-cache warm vs cold 300s TTL across consecutive turns", () => {
+    const t1End = Date.parse("2026-12-24T10:00:00.000Z");
+    const r1 = computeTurnAccounting({
+      observed_model: "Neon",
+      thinking_level: "none",
+      prompt_tokens: 1000,
+      mcp_result_tokens: 0,
+      text_output_tokens: 200,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 2000,
+      created_at_ms: t1End,
+    });
+    expect(r1.cache_warm).toBe(false);
+    expect(r1.context_tokens_after).toBe(1200);
+
+    // Turn 2 starts 60s later (within 300s TTL) -> WARM
+    const r2Warm = computeTurnAccounting(
+      {
+        observed_model: "Neon",
+        thinking_level: "none",
+        prompt_tokens: 300,
+        mcp_result_tokens: 0,
+        text_output_tokens: 100,
+        mcp_call_tokens: 0,
+        mcp_call_count: 0,
+        latency_ms: 2000,
+        created_at_ms: t1End + 62_000,
+      },
+      r1.next_kv_state,
+    );
+    expect(r2Warm.cache_warm).toBe(true);
+    expect(r2Warm.cached_input_tokens).toBe(1200);
+    expect(r2Warm.fresh_input_tokens).toBe(300);
+    expect(r2Warm.cache_hit_rate).toBeCloseTo(0.8, 4);
+
+    // Turn 3 starts 305s after Turn 2 (> 300s TTL) -> COLD
+    const r3Cold = computeTurnAccounting(
+      {
+        observed_model: "Neon",
+        thinking_level: "none",
+        prompt_tokens: 300,
+        mcp_result_tokens: 0,
+        text_output_tokens: 100,
+        mcp_call_tokens: 0,
+        mcp_call_count: 0,
+        latency_ms: 2000,
+        created_at_ms: r2Warm.next_kv_state.lastTurnEndMs! + KV_CACHE_TTL_MS + 7_000,
+      },
+      r2Warm.next_kv_state,
+    );
+    expect(r3Cold.cache_warm).toBe(false);
+    expect(r3Cold.cached_input_tokens).toBe(0);
+    expect(r3Cold.fresh_input_tokens).toBe(r2Warm.context_tokens_after + 300);
+  });
+
+  test("hidden thinking uses effort ratio when latency permits, and clamps when latency is tight", () => {
+    // Neon high ratio = 2.35; 1000 visible output -> 2350 thinking; 3350 total / 131 tps = 25.6s
+    const unclamped = computeTurnAccounting({
+      observed_model: "gemini-4-neon",
+      thinking_level: "high",
+      prompt_tokens: 500,
+      mcp_result_tokens: 0,
+      text_output_tokens: 1000,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 30_000, // 30s * 131 tps = 3930 >= 3350 -> not clamped
+    });
+    expect(unclamped.thinking_estimation_method).toBe("effort_ratio");
+    expect(unclamped.estimated_thinking_tokens).toBe(2350);
+    expect(unclamped.thinking_ratio_used).toBe(2.35);
+    expect(unclamped.total_effective_output_tokens).toBe(3350);
+
+    // Tight latency: 10s * 131 tps = 1310 max total gen -> 310 max thinking
+    const clamped = computeTurnAccounting({
+      observed_model: "gemini-4-neon",
+      thinking_level: "high",
+      prompt_tokens: 500,
+      mcp_result_tokens: 0,
+      text_output_tokens: 1000,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 10_000,
+    });
+    expect(clamped.thinking_estimation_method).toBe("latency_clamped");
+    expect(clamped.estimated_thinking_tokens).toBe(310);
+    expect(clamped.thinking_ratio_used).toBeCloseTo(0.31, 4);
+
+    // Helium API pricing check: fresh $1.50/M, cached $0.075/M, output/thinking $7.50/M
+    const helium = computeTurnAccounting({
+      observed_model: "gemini-4-helium",
+      thinking_level: "medium", // 0.7 ratio
+      prompt_tokens: 1_000_000,
+      mcp_result_tokens: 0,
+      text_output_tokens: 100_000,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 0,
+    });
+    expect(helium.estimated_thinking_tokens).toBe(70_000);
+    expect(helium.cost_fresh_input_usd).toBeCloseTo(1.5, 6);
+    expect(helium.cost_output_usd).toBeCloseTo(0.75, 6);
+    expect(helium.cost_thinking_usd).toBeCloseTo(0.525, 6);
+    expect(helium.estimated_api_cost_usd).toBeCloseTo(2.775, 6);
+  });
+
+  test("idempotent backfillTelemetry recomputes historical turns accurately", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      // Simulate legacy raw rows with garbage observed_model and zeroed S-tier columns
+      db.db.exec(`
+        INSERT INTO turns (
+          turn_uuid, session_id, account_id, account_tier, interaction_mode, thinking_level,
+          requested_model, observed_model, prompt_tokens, mcp_result_tokens, total_input_tokens,
+          text_output_tokens, mcp_call_tokens, total_output_tokens, mcp_call_count, latency_ms,
+          status, created_at
+        ) VALUES
+        ('bt-1', 's-bf', 'acc-1', 'pro', 'task', 'high', 'gemini-neon', 'prompt echo [garbage] here',
+          1000, 0, 1000, 200, 0, 200, 0, 15000, 'ok', '2026-12-24T09:00:00.000Z'),
+        ('bt-2', 's-bf', 'acc-1', 'pro', 'task', 'high', 'gemini-neon', 'Neon',
+          400, 0, 400, 100, 0, 100, 0, 10000, 'ok', '2026-12-24T09:01:00.000Z');
+      `);
+
+      const accountsMap = new Map([["acc-1", { billing_kind: "subscription_pro" }]]);
+      const res1 = db.backfillTelemetry(accountsMap);
+      expect(res1.updated).toBe(2);
+      expect(res1.sessions).toBe(1);
+
+      const rows1 = db.getExportRows("acc-1");
+      expect(rows1[0]!.observed_model).toBe("gemini-4-neon");
+      expect(rows1[0]!.account_billing_kind).toBe("subscription_pro");
+      expect(rows1[0]!.cache_warm).toBe(0);
+      expect(rows1[1]!.cache_warm).toBe(1);
+      expect(rows1[1]!.cached_input_tokens).toBe(1200);
+      expect(rows1[1]!.estimated_thinking_tokens).toBe(235);
+
+      // Second run must be completely idempotent
+      const res2 = db.backfillTelemetry(accountsMap);
+      expect(res2.updated).toBe(2);
+      const rows2 = db.getExportRows("acc-1");
+      expect(rows2).toEqual(rows1);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("end-to-end telemetry DB, reports, timezone & pool cooldown", () => {
+  test("records turns, mcp_calls, quota snapshots, aggregates daily/window/tz, and formats reports", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      db.recordMcpCall({
+        turn_uuid: "t-1",
+        tool_name: "read",
+        target: "pi_sdk",
+        arg_tokens: 20,
+        result_tokens: 250,
+        duration_ms: 12,
+        is_error: false,
+        round_step: 1,
+      });
       db.recordTurn({
         turn_uuid: "t-1",
         session_id: "s-1",
@@ -61,15 +503,6 @@ describe("telemetry & rust wasm tokenizer", () => {
         latency_ms: 4500,
         status: "rate_limited",
       });
-      db.recordMcpCall({
-        turn_uuid: "t-1",
-        tool_name: "read",
-        target: "pi_sdk",
-        arg_tokens: 20,
-        result_tokens: 250,
-        duration_ms: 12,
-        is_error: false,
-      });
       db.recordQuotaSnapshot({
         account_id: "jio-ai-pro",
         window_type: "5h",
@@ -85,7 +518,11 @@ describe("telemetry & rust wasm tokenizer", () => {
       const taskRow = daily.find((r) => r.interaction_mode === "task")!;
       expect(chatRow.total_tokens).toBe(450);
       expect(chatRow.peak_usage_pct).toBe(42.5);
+      expect(chatRow.estimated_api_cost_usd).toBeGreaterThan(0);
       expect(taskRow.rate_limit_hits).toBe(1);
+
+      const dailyPkt = db.getDailyStats("jio-ai-pro", "Asia/Karachi");
+      expect(dailyPkt.length).toBe(2);
 
       const windows = db.getWindowStats("jio-ai-pro", 5);
       expect(windows.length).toBe(2);
@@ -93,10 +530,14 @@ describe("telemetry & rust wasm tokenizer", () => {
       const table = formatDailyStats(daily);
       expect(table).toContain("chat");
       expect(table).toContain("42.5");
+      expect(table).toContain("cache_%");
+      expect(table).toContain("api_cost");
       expect(formatWindowStats(windows)).toContain("window_start");
 
       const csv = formatExport(db.getExportRows("jio-ai-pro"), "csv");
       expect(csv).toContain("turn_uuid,created_at,account_id");
+      expect(csv).toContain("tokenizer_id");
+      expect(csv).toContain("estimated_api_cost_usd");
       expect(csv).toContain("t-1");
       expect(csv).toContain("t-2");
 
@@ -135,7 +576,7 @@ describe("telemetry & rust wasm tokenizer", () => {
       expect(summaries[0]?.five_hour_remaining_pct).toBe(57.5);
       expect(summaries[0]?.turns).toBe(2);
       expect(summaries[1]?.five_hour_remaining_pct).toBeNull();
-      expect(formatAccountUsage(summaries, "table")).toContain("57.5%");
+      expect(formatAccountUsage(summaries, "table", "Asia/Karachi")).toContain("57.5%");
       expect(formatAccountUsage(summaries, "md")).toContain("| account | tier |");
       expect(formatAccountsList(summaries, "table")).toContain("gemini-neon");
       expect(JSON.parse(formatAccountUsage(summaries, "json")).length).toBe(2);

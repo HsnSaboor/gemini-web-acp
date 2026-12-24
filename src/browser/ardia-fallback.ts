@@ -41,18 +41,18 @@ export async function exportArdiaCookies(devtoolsPath?: string): Promise<StoredC
   }
 
   return new Promise<StoredCookie[]>((resolve, reject) => {
-    const ws = new WebSocket(wsUrl);
-    const timer = setTimeout(() => {
-      try {
-        ws.close();
-      } catch {
-        // Ignore close error on timeout.
-      }
-      reject(new Error("Timed out reading cookies from Ardia CDP."));
-    }, 10_000);
-    timer.unref?.();
+    let ws: WebSocket;
+    let settled = false;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
 
     const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       try {
         ws.close();
@@ -62,11 +62,17 @@ export async function exportArdiaCookies(devtoolsPath?: string): Promise<StoredC
       reject(err);
     };
 
+    const timer = setTimeout(() => {
+      fail(new Error("Timed out reading cookies from Ardia CDP."));
+    }, 10_000);
+    timer.unref?.();
+
     ws.addEventListener("open", () => {
       ws.send(JSON.stringify({ id: 1, method: "Target.getTargets", params: {} }));
     });
 
     ws.addEventListener("message", (ev) => {
+      if (settled) return;
       try {
         const msg = JSON.parse(String(ev.data)) as {
           id?: number;
@@ -109,6 +115,7 @@ export async function exportArdiaCookies(devtoolsPath?: string): Promise<StoredC
           return;
         }
         if (msg.id === 3) {
+          settled = true;
           clearTimeout(timer);
           ws.close();
           const all = msg.result?.cookies ?? [];
@@ -125,6 +132,12 @@ export async function exportArdiaCookies(devtoolsPath?: string): Promise<StoredC
 
     ws.addEventListener("error", () => {
       fail(new Error("Failed connecting to Ardia CDP WebSocket."));
+    });
+
+    ws.addEventListener("close", () => {
+      if (!settled) {
+        fail(new Error("Ardia CDP WebSocket closed before cookies were received."));
+      }
     });
   });
 }
@@ -164,7 +177,7 @@ export class ArdiaFallbackDriver implements PromptExecutor {
 
     const args = ["browse", "open", "https://gemini.google.com/app", "--read"];
     if (this.socketPath) args.unshift("--socket", this.socketPath);
-    const proc = Bun.spawn([ardiaBin, ...args], { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn([ardiaBin, ...args], { stdout: "ignore", stderr: "pipe" });
     let timedOut = false;
     const onAbort = () => {
       try {
@@ -183,8 +196,7 @@ export class ArdiaFallbackDriver implements PromptExecutor {
     let exitCode: number;
     let stderr: string;
     try {
-      exitCode = await proc.exited;
-      stderr = await new Response(proc.stderr).text();
+      [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
     } finally {
       clearTimeout(timeout);
       params.signal.removeEventListener("abort", onAbort);

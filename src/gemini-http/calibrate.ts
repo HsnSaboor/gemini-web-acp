@@ -13,11 +13,46 @@ export interface DevmodeCalibration {
   formTemplate?: Record<string, string>;
 }
 
-const SECRET_HEADER_RE = /^(?:cookie|authorization|x-goog-authuser|x-client-data)$/i;
+const SECRET_HEADER_RE =
+  /^(?:cookie|authorization|proxy-authorization|x-goog-authuser|x-client-data|x-server-token|x-goog-api-key)$/i;
+
+const VALUE_TAKING_CURL_FLAGS = new Set([
+  "-e",
+  "--referer",
+  "-b",
+  "--cookie",
+  "-X",
+  "--request",
+  "-A",
+  "--user-agent",
+  "-u",
+  "--user",
+  "-x",
+  "--proxy",
+  "-o",
+  "--output",
+  "-F",
+  "--form",
+  "-m",
+  "--max-time",
+  "--connect-timeout",
+  "--resolve",
+  "--connect-to",
+  "--interface",
+  "--cacert",
+  "--cert",
+  "--key",
+  "--ciphers",
+  "--proxy-user",
+  "-U",
+]);
 
 function unescapeShellArg(raw: string): string {
-  if ((raw.startsWith("'") && raw.endsWith("'")) || (raw.startsWith('"') && raw.endsWith('"'))) {
-    return raw.slice(1, -1).replace(/\\(["'\\])/g, "$1");
+  if (raw.startsWith("'") && raw.endsWith("'")) {
+    return raw.slice(1, -1);
+  }
+  if (raw.startsWith('"') && raw.endsWith('"')) {
+    return raw.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
   }
   if (raw.startsWith("$'") && raw.endsWith("'")) {
     return raw.slice(2, -1).replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\(['\\])/g, "$1");
@@ -57,9 +92,25 @@ export function parseCurlCommand(curlText: string): DevmodeCalibration {
       }
       continue;
     }
-    if (tok === "--data-raw" || tok === "--data" || tok === "-d" || tok === "--data-urlencode") {
+    if (
+      tok === "--data-raw" ||
+      tok === "--data" ||
+      tok === "-d" ||
+      tok === "--data-urlencode" ||
+      tok === "--data-binary" ||
+      tok === "--data-ascii"
+    ) {
       const val = tokens[++i] ?? "";
       if (val) dataParts.push(val);
+      continue;
+    }
+    if (tok === "--url") {
+      const val = tokens[++i] ?? "";
+      if (val && /^https?:\/\//i.test(val) && !rawUrl) rawUrl = val;
+      continue;
+    }
+    if (VALUE_TAKING_CURL_FLAGS.has(tok)) {
+      i += 1;
       continue;
     }
     if (!tok.startsWith("-") && /^https?:\/\//i.test(tok) && !rawUrl) {
@@ -108,10 +159,31 @@ export function saveCalibration(cal: DevmodeCalibration, path = CALIBRATION_PATH
   return path;
 }
 
+function isStringRecord(val: unknown): val is Record<string, string> {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  return Object.values(val as Record<string, unknown>).every((v) => typeof v === "string");
+}
+
 export function loadCalibration(path = CALIBRATION_PATH): DevmodeCalibration | null {
   if (!existsSync(path)) return null;
   try {
-    return JSON.parse(readFileSync(path, "utf8")) as DevmodeCalibration;
+    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if (
+      typeof obj.capturedAt !== "string" ||
+      (obj.kind !== "stream_generate" && obj.kind !== "process_session") ||
+      typeof obj.endpoint !== "string" ||
+      !/^https?:\/\//i.test(obj.endpoint) ||
+      !isStringRecord(obj.queryParams) ||
+      !isStringRecord(obj.headers)
+    ) {
+      return null;
+    }
+    if (obj.modelHeaderName !== undefined && typeof obj.modelHeaderName !== "string") return null;
+    if (obj.modelHeaderValue !== undefined && typeof obj.modelHeaderValue !== "string") return null;
+    if (obj.formTemplate !== undefined && !isStringRecord(obj.formTemplate)) return null;
+    return raw as DevmodeCalibration;
   } catch {
     return null;
   }

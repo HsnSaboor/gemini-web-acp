@@ -25,6 +25,17 @@ export interface JsonRpcRequest {
   error?: { code: number; message: string; data?: unknown };
 }
 
+export class RpcError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+    readonly data?: unknown,
+  ) {
+    super(message);
+    this.name = "RpcError";
+  }
+}
+
 export interface AcpUsage {
   inputTokens: number;
   outputTokens: number;
@@ -102,7 +113,8 @@ const MIME_EXT: Record<string, string> = {
   "video/quicktime": ".mov",
 };
 
-function extForMime(mimeType: string): string {
+function extForMime(mimeType: unknown): string {
+  if (typeof mimeType !== "string" || !mimeType.trim()) return ".bin";
   const normalized = mimeType.split(";")[0]!.trim().toLowerCase();
   return MIME_EXT[normalized] ?? ".bin";
 }
@@ -119,19 +131,12 @@ const DOC_EXTS = new Set([
 const ATTACHED_LINE_RE =
   /^\[Attached (?:image|file|video|audio) "[^"]*" is saved at:\s*([^\]]+?)(?:\s+\(text extracted to:[^\]]+\))?\]$/i;
 
-const CAPTURED_WINDOW_TAIL_RE =
-  /\n*Untrusted captured-window data follows as JSON[\s\S]*?End untrusted captured-window data\.?\s*$/i;
+const TRAILING_WRAPPER_BLOCK_RE =
+  /(?:\s*(?:<runtime_info>[\s\S]*?<\/runtime_info>|<pull_request_linking>[\s\S]*?<\/pull_request_linking>|Untrusted captured-window data follows as JSON[\s\S]*?End untrusted captured-window data\.?))+\s*$/i;
 
-/**
- * Extracts only the real trailing `[Attached ... is saved at: <path>]` markers appended by T3 Code
- * at the end of `<user_request>` (or end of the text block), ignoring any pasted transcripts or
- * quoted attachment lines earlier in the prompt body.
- */
-function extractTrailingAttachedPaths(text: string): string[] {
-  const closeIdx = text.toLowerCase().lastIndexOf("</user_request>");
-  const rawScope = closeIdx >= 0 ? text.slice(0, closeIdx) : text;
-  const scope = rawScope.replace(CAPTURED_WINDOW_TAIL_RE, "");
-  const lines = scope.split(/\r?\n/);
+function scanTrailingAttachmentLines(scope: string): string[] {
+  const cleaned = scope.replace(TRAILING_WRAPPER_BLOCK_RE, "");
+  const lines = cleaned.split(/\r?\n/);
   const found: string[] = [];
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const trimmed = lines[i]!.trim();
@@ -145,6 +150,22 @@ function extractTrailingAttachedPaths(text: string): string[] {
   }
   found.reverse();
   return found;
+}
+
+/**
+ * Extracts only the real trailing `[Attached ... is saved at: <path>]` markers appended by T3 Code
+ * immediately before or after `</user_request>` (or at the end of the text block), ignoring any
+ * pasted transcripts or quoted attachment lines earlier in the prompt body.
+ */
+function extractTrailingAttachedPaths(text: string): string[] {
+  const closeTag = "</user_request>";
+  const closeIdx = text.toLowerCase().lastIndexOf(closeTag);
+  if (closeIdx < 0) {
+    return scanTrailingAttachmentLines(text);
+  }
+  const beforeClose = scanTrailingAttachmentLines(text.slice(0, closeIdx));
+  const afterClose = scanTrailingAttachmentLines(text.slice(closeIdx + closeTag.length));
+  return [...beforeClose, ...afterClose];
 }
 
 function sha256Hex(data: Buffer | string): string {
@@ -258,8 +279,4 @@ export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
     }
   }
   return { text: parts.join("\n").trim(), imagePaths, docPaths, tempFiles };
-}
-
-export function extractPromptText(blocks: ContentBlock[]): string {
-  return extractPromptPayload(blocks).text;
 }

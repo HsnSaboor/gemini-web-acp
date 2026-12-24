@@ -44,7 +44,7 @@ export class T3McpProxy {
       headers[k] = v;
     }
     if (this.authorization) {
-      headers.authorization = this.authorization.startsWith("Bearer ")
+      headers.authorization = /^[A-Za-z]+\s+\S/.test(this.authorization)
         ? this.authorization
         : `Bearer ${this.authorization}`;
     }
@@ -73,7 +73,7 @@ export class T3McpProxy {
         name: t.name,
         description: t.description ?? `T3 Code orchestration tool: ${t.name}`,
         inputSchema: t.inputSchema ?? { type: "object", properties: {} },
-        ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
+        ...(t.outputSchema && t.name !== "orchestrator_capabilities" ? { outputSchema: t.outputSchema } : {}),
         target: "t3_mcp",
         destructive: RECURSION_GUARDED_TOOLS.has(t.name),
         execute: (args, ctx) => this.callTool(t.name, args, ctx.delegationDepth, ctx.signal),
@@ -102,19 +102,32 @@ export class T3McpProxy {
         true,
       );
     }
-    if (this.cachedTools.length === 0) {
-      await this.listTools(true).catch(() => {});
-    }
     const callArgs = { ...args };
-    if (
-      name === "t3_thread_wait" ||
-      name === "t3_background_wait" ||
-      (name === "delegate_task" && callArgs.mode === "wait")
-    ) {
-      const requested = typeof callArgs.timeoutMs === "number" && Number.isFinite(callArgs.timeoutMs)
-        ? callArgs.timeoutMs
+    const clampTimeout = (target: Record<string, unknown>) => {
+      const requested = typeof target.timeoutMs === "number" && Number.isFinite(target.timeoutMs)
+        ? target.timeoutMs
         : MAX_DEVMODE_WAIT_MS;
-      callArgs.timeoutMs = Math.max(1000, Math.min(requested, MAX_DEVMODE_WAIT_MS));
+      target.timeoutMs = Math.max(1000, Math.min(requested, MAX_DEVMODE_WAIT_MS));
+    };
+    const isBlockingWait = (toolName: string, toolArgs: Record<string, unknown>) =>
+      toolName === "t3_thread_wait" ||
+      toolName === "t3_background_wait" ||
+      (toolName === "delegate_task" && toolArgs.mode === "wait");
+
+    if (isBlockingWait(name, callArgs)) {
+      clampTimeout(callArgs);
+    } else if (
+      name === "tool_call" &&
+      typeof callArgs.name === "string" &&
+      callArgs.arguments &&
+      typeof callArgs.arguments === "object" &&
+      !Array.isArray(callArgs.arguments)
+    ) {
+      const nestedArgs = { ...(callArgs.arguments as Record<string, unknown>) };
+      if (isBlockingWait(callArgs.name, nestedArgs)) {
+        clampTimeout(nestedArgs);
+        callArgs.arguments = nestedArgs;
+      }
     }
     try {
       const res = await this.client.rpc<{
@@ -164,11 +177,11 @@ export class T3McpProxy {
                 })),
               };
               content = [{ type: "text", text: JSON.stringify(compacted) }];
-              if (structuredContent) structuredContent = compacted;
+              structuredContent = undefined;
             } else if (activeProviders.length < parsed.providers.length) {
               const filtered = { ...parsed, providers: activeProviders };
               content = [{ type: "text", text: JSON.stringify(filtered) }];
-              if (structuredContent) structuredContent = filtered;
+              structuredContent = undefined;
             }
           }
         } catch {
@@ -227,6 +240,12 @@ export function resolveT3Endpoint(
         if (k.toLowerCase() === "authorization") authorization = v;
         else extraHeaders[k] = v;
       }
+    }
+    const hasExposureHeader = Object.keys(extraHeaders).some(
+      (k) => k.toLowerCase() === "x-t3-mcp-tool-exposure",
+    );
+    if (!hasExposureHeader && process.env.T3_ACP_MCP_TOOL_EXPOSURE) {
+      extraHeaders["X-T3-Mcp-Tool-Exposure"] = process.env.T3_ACP_MCP_TOOL_EXPOSURE;
     }
     return {
       url: httpEntry.url,

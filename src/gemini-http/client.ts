@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { COOKIES_DIR, logStderr } from "../config.ts";
 
@@ -30,21 +30,47 @@ const BASE_CHROME_HEADERS: Record<string, string> = {
   "Sec-CH-UA-Platform": '"Linux"',
 };
 
+function normalizeCookieDomain(domain: string): string {
+  return domain.toLowerCase().replace(/^\./, "");
+}
+
+function normalizeCookiePath(path?: string): string {
+  return path && path.startsWith("/") ? path : "/";
+}
+
+function cookieMatchesPath(cookiePath: string, reqPath: string): boolean {
+  if (cookiePath === "/") return true;
+  if (reqPath === cookiePath) return true;
+  const prefix = cookiePath.endsWith("/") ? cookiePath : `${cookiePath}/`;
+  return reqPath.startsWith(prefix);
+}
+
 export function cookieMatchesHost(cookieDomain: string, host: string): boolean {
-  const cleanDomain = cookieDomain.toLowerCase().replace(/^\./, "");
+  const cleanDomain = normalizeCookieDomain(cookieDomain);
   const cleanHost = host.toLowerCase();
   return cleanHost === cleanDomain || cleanHost.endsWith(`.${cleanDomain}`);
 }
 
-export function buildCookieHeader(cookies: StoredCookie[], host: string): string {
-  const byName = new Map<string, string>();
+export function buildCookieHeader(cookies: StoredCookie[], host: string, path = "/"): string {
   const nowSec = Date.now() / 1000;
+  const matching: Array<{ cookie: StoredCookie; domainLen: number; pathLen: number }> = [];
   for (const c of cookies) {
     if (!c.name || !c.domain) continue;
-    if (typeof c.expires === "number" && c.expires > 0 && c.expires < nowSec) continue;
-    if (cookieMatchesHost(c.domain, host)) {
-      byName.set(c.name, c.value);
-    }
+    if (typeof c.expires === "number" && c.expires > 0 && c.expires <= nowSec) continue;
+    if (!cookieMatchesHost(c.domain, host)) continue;
+    const cPath = normalizeCookiePath(c.path);
+    if (!cookieMatchesPath(cPath, path)) continue;
+    matching.push({
+      cookie: c,
+      domainLen: normalizeCookieDomain(c.domain).length,
+      pathLen: cPath.length,
+    });
+  }
+  // Sort least-specific first so the most-specific (longest domain + longest path) wins per cookie name.
+  matching.sort((a, b) => a.domainLen - b.domainLen || a.pathLen - b.pathLen);
+  const byName = new Map<string, string>();
+  for (const m of matching) {
+    byName.set(m.cookie.name, m.cookie.value);
   }
   return [...byName.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
 }
@@ -89,19 +115,25 @@ export function parseRotateCookiesInterval(rawBody: string): number | null {
   return null;
 }
 
-export function computeSapisidHash(sapisid: string, origin = "https://gemini.google.com", timestampSec?: number): string {
-  const ts = timestampSec ?? Math.floor(Date.now() / 1000);
-  const digest = createHash("sha1").update(`${ts} ${sapisid} ${origin}`).digest("hex");
-  return `SAPISIDHASH ${ts}_${digest}`;
-}
-
 export function computeMultiSapisidAuth(
   cookies: StoredCookie[],
   origin = "https://gemini.google.com",
   timestampSec?: number,
 ): string | null {
   const ts = timestampSec ?? Math.floor(Date.now() / 1000);
-  const findVal = (name: string) => cookies.find((c) => c.name === name)?.value;
+  const nowSec = Date.now() / 1000;
+  let host = "gemini.google.com";
+  try {
+    host = new URL(origin).hostname;
+  } catch {
+    // Fallback to gemini.google.com
+  }
+  const eligible = cookies.filter((c) => {
+    if (!c.name || !c.domain) return false;
+    if (typeof c.expires === "number" && c.expires > 0 && c.expires <= nowSec) return false;
+    return cookieMatchesHost(c.domain, host);
+  });
+  const findVal = (name: string) => eligible.find((c) => c.name === name)?.value;
   const hashOf = (val: string) => `${ts}_${createHash("sha1").update(`${ts} ${val} ${origin}`).digest("hex")}`;
   const parts: string[] = [];
   const sapisid = findVal("SAPISID");
@@ -125,7 +157,8 @@ export function parseSetCookieHeader(raw: string, fallbackHost: string): StoredC
   let path = "/";
   let secure = false;
   let httpOnly = false;
-  let expires: number | undefined;
+  let maxAgeExpires: number | undefined;
+  let expiresAttr: number | undefined;
   for (const attr of parts.slice(1)) {
     const [kRaw, ...vRest] = attr.split("=");
     const k = (kRaw ?? "").trim().toLowerCase();
@@ -136,13 +169,24 @@ export function parseSetCookieHeader(raw: string, fallbackHost: string): StoredC
     else if (k === "httponly") httpOnly = true;
     else if (k === "max-age" && v) {
       const secs = Number(v);
-      if (Number.isFinite(secs)) expires = Math.floor(Date.now() / 1000) + secs;
+      if (Number.isFinite(secs)) maxAgeExpires = Math.floor(Date.now() / 1000) + Math.trunc(secs);
     } else if (k === "expires" && v) {
       const ms = Date.parse(v);
-      if (Number.isFinite(ms)) expires = Math.floor(ms / 1000);
+      if (Number.isFinite(ms)) expiresAttr = Math.floor(ms / 1000);
     }
   }
+  // RFC 6265 §5.3: Max-Age takes precedence over Expires when both are present.
+  const expires = maxAgeExpires !== undefined ? maxAgeExpires : expiresAttr;
   return { name, value, domain, path, secure, httpOnly, ...(expires !== undefined ? { expires } : {}) };
+}
+
+export function extractSetCookies(res: Response): string[] {
+  const headersObj = res.headers as unknown as { getSetCookie?: () => string[] };
+  if (typeof headersObj.getSetCookie === "function") {
+    return headersObj.getSetCookie();
+  }
+  const single = res.headers.get("set-cookie");
+  return single ? [single] : [];
 }
 
 export function buildBrowserHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -158,6 +202,7 @@ const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 export class GeminiHttpClient {
   private readonly jars = new Map<string, StoredCookie[]>();
   private readonly cookieSourcePaths = new Map<string, string>();
+  private readonly cookieFileMtimes = new Map<string, number>();
   private readonly cookiesDir: string;
   private readonly fetchImpl: HttpFetchLike;
   private keepaliveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -187,30 +232,52 @@ export class GeminiHttpClient {
       updatedAt: new Date().toISOString(),
       cookies: list,
     };
-    writeFileSync(file, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+    const tmpFile = join(this.cookiesDir, `.${profile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+    writeFileSync(tmpFile, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+    renameSync(tmpFile, file);
     this.cookieSourcePaths.set(profile, file);
+    try {
+      this.cookieFileMtimes.set(profile, statSync(file).mtimeMs);
+    } catch {
+      // ignore stat race
+    }
     return file;
   }
 
   loadProfileCookies(profile: string): StoredCookie[] {
     const cached = this.jars.get(profile);
-    if (cached && cached.length > 0) return cached;
+    if (cached && cached.length > 0) {
+      const trackedPath = this.cookieSourcePaths.get(profile) ?? this.cookieFilePath(profile);
+      const trackedMtime = this.cookieFileMtimes.get(profile);
+      if (trackedMtime !== undefined && existsSync(trackedPath)) {
+        try {
+          const currentMtime = statSync(trackedPath).mtimeMs;
+          if (currentMtime <= trackedMtime) return cached;
+        } catch {
+          return cached;
+        }
+      } else {
+        return cached;
+      }
+    }
     const candidates = [this.cookieFilePath(profile), this.cookieFilePath("default")];
     for (const file of candidates) {
       if (!existsSync(file)) continue;
       try {
+        const st = statSync(file);
         const raw = JSON.parse(readFileSync(file, "utf8")) as CookieFilePayload | StoredCookie[];
         const list = Array.isArray(raw) ? raw : Array.isArray(raw.cookies) ? raw.cookies : [];
         if (list.length > 0) {
           this.jars.set(profile, list);
           this.cookieSourcePaths.set(profile, file);
+          this.cookieFileMtimes.set(profile, st.mtimeMs);
           return list;
         }
       } catch (err) {
         logStderr("gemini-http", `Failed reading cookies ${file}: ${String(err)}`);
       }
     }
-    return [];
+    return cached ?? [];
   }
 
   hasAuthCookies(profile: string): boolean {
@@ -218,25 +285,31 @@ export class GeminiHttpClient {
     return list.some((c) => c.name === "__Secure-1PSID" || c.name === "SID" || c.name === "SAPISID");
   }
 
-  getSapisid(profile: string): string | null {
-    const list = this.loadProfileCookies(profile);
-    const found =
-      list.find((c) => c.name === "SAPISID") ??
-      list.find((c) => c.name === "__Secure-3PAPISID") ??
-      list.find((c) => c.name === "__Secure-1PAPISID");
-    return found?.value ?? null;
-  }
-
   mergeSetCookies(profile: string, setCookies: string[], host: string, persist = true): number {
     if (setCookies.length === 0) return 0;
     const current = [...this.loadProfileCookies(profile)];
+    const nowSec = Math.floor(Date.now() / 1000);
     let updated = 0;
     for (const raw of setCookies) {
       const parsed = parseSetCookieHeader(raw, host);
-      if (!parsed || !parsed.value) continue;
+      if (!parsed) continue;
+      const targetDomain = normalizeCookieDomain(parsed.domain);
+      const targetPath = normalizeCookiePath(parsed.path);
       const idx = current.findIndex(
-        (c) => c.name === parsed.name && c.domain.replace(/^\./, "") === parsed.domain.replace(/^\./, ""),
+        (c) =>
+          c.name === parsed.name &&
+          normalizeCookieDomain(c.domain) === targetDomain &&
+          normalizeCookiePath(c.path) === targetPath,
       );
+      const shouldEvict =
+        parsed.value === "" || (typeof parsed.expires === "number" && parsed.expires <= nowSec);
+      if (shouldEvict) {
+        if (idx >= 0) {
+          current.splice(idx, 1);
+          updated += 1;
+        }
+        continue;
+      }
       if (idx >= 0) current[idx] = parsed;
       else current.push(parsed);
       updated += 1;
@@ -257,21 +330,26 @@ export class GeminiHttpClient {
   ): Promise<Response> {
     const parsedUrl = new URL(url);
     const cookies = this.loadProfileCookies(profile);
-    const cookieHeader = buildCookieHeader(cookies, parsedUrl.hostname);
-    const headers = buildBrowserHeaders({
-      ...(init?.extraHeaders ?? {}),
-      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-    });
+    const cookieHeader = buildCookieHeader(cookies, parsedUrl.hostname, parsedUrl.pathname);
+    const headers = new Headers(BASE_CHROME_HEADERS);
+    if (init?.extraHeaders) {
+      for (const [k, v] of Object.entries(init.extraHeaders)) {
+        headers.set(k, v);
+      }
+    }
+    if (cookieHeader) {
+      headers.set("Cookie", cookieHeader);
+    }
     if (init?.includeSapisidAuth) {
       const auth = computeMultiSapisidAuth(cookies, "https://gemini.google.com");
       if (auth) {
-        headers.Authorization = auth;
+        headers.set("Authorization", auth);
       }
     }
     if (init?.headers) {
       const incoming = new Headers(init.headers);
       incoming.forEach((v, k) => {
-        headers[k] = v;
+        headers.set(k, v);
       });
     }
     const signal =
@@ -284,12 +362,7 @@ export class GeminiHttpClient {
       headers,
       ...(signal ? { signal } : {}),
     });
-    const setCookies =
-      typeof (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === "function"
-        ? (res.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
-        : res.headers.get("set-cookie")
-          ? [res.headers.get("set-cookie")!]
-          : [];
+    const setCookies = extractSetCookies(res);
     if (setCookies.length > 0) {
       this.mergeSetCookies(profile, setCookies, parsedUrl.hostname, true);
     }
@@ -333,10 +406,7 @@ export class GeminiHttpClient {
       },
       body: rotateBody,
     });
-    const setCookies =
-      typeof (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === "function"
-        ? (res.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
-        : [];
+    const setCookies = extractSetCookies(res);
     const bodyText = await res.text().catch(() => "");
     const hfcr = parseRotateCookiesInterval(bodyText);
     if (hfcr !== null) nextIntervalSec = hfcr;

@@ -7,20 +7,19 @@ import { parseFrontmatter, readSkillBody } from "../src/acp/skills.ts";
 import { buildDevmodePrompt, CHAT_MODE_PREAMBLE, TASK_MODE_GUARDRAIL } from "../src/gemini-http/stream.ts";
 import { createCodemodeTool } from "../src/mcp/codemode.ts";
 import { textResult, type McpToolEntry } from "../src/mcp/pi-bridge.ts";
-import { expandMcpValue, loadUserMcpConfigs, UserMcpManager } from "../src/mcp/user-mcp.ts";
+import { expandMcpValue, expandMcpValueAsync, loadUserMcpConfigs, UserMcpManager } from "../src/mcp/user-mcp.ts";
 
 const LOOPBACK = ["127", "0", "0", "1"].join(".");
 const HTTP = "http" + "://";
-const HTTPS = "https" + "://";
 const mockUrl = (port: number) => `${HTTP}${LOOPBACK}:${port}/mcp`;
 
 describe("Pi-Bolt parity: codemode, user MCP, context & virtualized DOM", () => {
-  test("expandMcpValue expands env vars, defaults, and !command", () => {
+  test("expandMcpValue expands env vars, defaults, and !command", async () => {
     process.env.__GWA_TEST_VAR = "hello-world";
     try {
       expect(expandMcpValue("prefix-${__GWA_TEST_VAR}-suffix")).toBe("prefix-hello-world-suffix");
       expect(expandMcpValue("${__GWA_UNSET_VAR:-fallback-val}")).toBe("fallback-val");
-      expect(expandMcpValue("!printf 'cmd-secret-42'")).toBe("cmd-secret-42");
+      expect(await expandMcpValueAsync("!printf 'cmd-secret-42'")).toBe("cmd-secret-42");
     } finally {
       delete process.env.__GWA_TEST_VAR;
     }

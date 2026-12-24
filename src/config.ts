@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 export type InteractionMode = "chat" | "task";
 export type ThinkingLevel = "low" | "medium" | "high";
 export type AccountTier = "pro" | "free";
+export type AccountBillingKind = "paid_pro" | "non_paid_pro" | "free" | "ultra";
 export type DriverMode = "http_utls" | "ardia_fallback";
 
 export type LogicalModelId =
@@ -137,6 +138,7 @@ export interface AccountEntry {
   tier: AccountTier;
   models: string[];
   priority: number;
+  billing_kind?: AccountBillingKind;
 }
 
 export interface AccountsFile {
@@ -300,6 +302,14 @@ export function loadAccounts(accountsPath?: string): AccountEntry[] {
           : tier === "free"
             ? ["gemini-helium"]
             : ["gemini-neon", "gemini-helium"];
+      const rawBilling = (entry as { billing_kind?: unknown }).billing_kind;
+      const billing_kind: AccountBillingKind | undefined =
+        rawBilling === "paid_pro" ||
+        rawBilling === "non_paid_pro" ||
+        rawBilling === "free" ||
+        rawBilling === "ultra"
+          ? rawBilling
+          : undefined;
       validEntries.push({
         id,
         profile,
@@ -307,11 +317,20 @@ export function loadAccounts(accountsPath?: string): AccountEntry[] {
         tier,
         models,
         priority: Number.isFinite(entry.priority) ? entry.priority : 100,
+        ...(billing_kind ? { billing_kind } : {}),
       });
     }
   }
   const list = validEntries.length > 0 ? validEntries : defaultAccounts().accounts;
-  return [...list].sort((a, b) => a.priority - b.priority);
+  const sorted = [...list].sort((a, b) => a.priority - b.priority);
+  const seenIds = new Set<string>();
+  const deduped: AccountEntry[] = [];
+  for (const acc of sorted) {
+    if (seenIds.has(acc.id)) continue;
+    seenIds.add(acc.id);
+    deduped.push(acc);
+  }
+  return deduped;
 }
 
 export function initConfigFiles(force = false): { configPath: string; accountsPath: string; created: string[] } {

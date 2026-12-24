@@ -1,16 +1,32 @@
-import type { AccountUsageSummary, DailyStatsRow, ExportRow, SessionRecord, WindowStatsRow } from "./db.ts";
+import type {
+  AccountUsageSummary,
+  DailyStatsRow,
+  ExportRow,
+  SessionRecord,
+  WindowStatsRow,
+} from "./db.ts";
+
+function sanitizeCell(val: string): string {
+  return val.replace(/\s+/g, " ").trim();
+}
+
+function escapeMarkdownCell(val: string): string {
+  return sanitizeCell(val).replaceAll("|", "\\|");
+}
 
 function pad(val: string, width: number, right = false): string {
   return right ? val.padStart(width) : val.padEnd(width);
 }
 
 function formatTable(headers: string[], rows: string[][], numericCols: Set<number>): string {
-  const widths = headers.map((h, i) =>
-    Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)),
+  const cleanHeaders = headers.map(sanitizeCell);
+  const cleanRows = rows.map((r) => r.map((cell) => sanitizeCell(cell ?? "")));
+  const widths = cleanHeaders.map((h, i) =>
+    Math.max(h.length, ...cleanRows.map((r) => (r[i] ?? "").length)),
   );
   const sep = widths.map((w) => "-".repeat(w)).join("-+-");
-  const head = headers.map((h, i) => pad(h, widths[i]!, numericCols.has(i))).join(" | ");
-  const body = rows.map((r) =>
+  const head = cleanHeaders.map((h, i) => pad(h, widths[i]!, numericCols.has(i))).join(" | ");
+  const body = cleanRows.map((r) =>
     r.map((cell, i) => pad(cell, widths[i]!, numericCols.has(i))).join(" | "),
   );
   return [head, sep, ...body].join("\n");
@@ -22,10 +38,34 @@ function csvEscape(value: unknown): string {
   return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
 }
 
+function fmtCacheHit(rate: number | null | undefined): string {
+  if (rate === null || rate === undefined || !Number.isFinite(rate)) return "-";
+  return `${(rate * 100).toFixed(1)}%`;
+}
+
+function fmtUsd(usd: number | null | undefined): string {
+  if (usd === null || usd === undefined || !Number.isFinite(usd)) return "-";
+  return `$${usd.toFixed(usd >= 1 ? 2 : 4)}`;
+}
+
 export function formatDailyStats(rows: DailyStatsRow[]): string {
   if (rows.length === 0) return "No turns recorded yet.";
   return formatTable(
-    ["date", "mode", "turns", "input_tok", "output_tok", "total_tok", "5h_delta", "pct/1M", "peak_%", "429s"],
+    [
+      "date",
+      "mode",
+      "turns",
+      "input_tok",
+      "output_tok",
+      "think_tok",
+      "eff_tok",
+      "cache_%",
+      "api_cost",
+      "5h_delta",
+      "pct/1M",
+      "peak_%",
+      "429s",
+    ],
     rows.map((r) => {
       const delta = r.usage_5h_delta_sum;
       const pctPerM =
@@ -38,31 +78,48 @@ export function formatDailyStats(rows: DailyStatsRow[]): string {
         String(r.turns),
         String(r.total_input_tokens),
         String(r.total_output_tokens),
-        String(r.total_tokens),
+        String(r.estimated_thinking_tokens ?? 0),
+        String(r.total_effective_tokens ?? r.total_tokens),
+        fmtCacheHit(r.cache_hit_rate),
+        fmtUsd(r.estimated_api_cost_usd),
         delta !== null && delta !== undefined ? `${delta.toFixed(2)}%` : "-",
         pctPerM,
         r.peak_usage_pct !== null ? r.peak_usage_pct.toFixed(1) : "-",
         String(r.rate_limit_hits),
       ];
     }),
-    new Set([2, 3, 4, 5, 6, 7, 8, 9]),
+    new Set([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
   );
 }
 
 export function formatWindowStats(rows: WindowStatsRow[]): string {
   if (rows.length === 0) return "No turns recorded yet.";
   return formatTable(
-    ["window_start", "mode", "turns", "input_tok", "output_tok", "total_tok", "429s"],
+    [
+      "window_start",
+      "mode",
+      "turns",
+      "input_tok",
+      "output_tok",
+      "think_tok",
+      "eff_tok",
+      "cache_%",
+      "api_cost",
+      "429s",
+    ],
     rows.map((r) => [
       r.window_start,
       r.interaction_mode,
       String(r.turns),
       String(r.total_input_tokens),
       String(r.total_output_tokens),
-      String(r.total_tokens),
+      String(r.estimated_thinking_tokens ?? 0),
+      String(r.total_effective_tokens ?? r.total_tokens),
+      fmtCacheHit(r.cache_hit_rate),
+      fmtUsd(r.estimated_api_cost_usd),
       String(r.rate_limit_hits),
     ]),
-    new Set([2, 3, 4, 5, 6]),
+    new Set([2, 3, 4, 5, 6, 7, 8, 9]),
   );
 }
 
@@ -70,43 +127,80 @@ function fmtPct(rem: number | null): string {
   return rem !== null ? `${rem.toFixed(1)}%` : "-";
 }
 
-function fmtReset(ts: string | null): string {
+function fmtReset(ts: string | null, timeZone?: string): string {
   if (!ts) return "-";
   const ms = Date.parse(ts);
-  if (!Number.isFinite(ms)) return ts.slice(0, 19);
-  return new Date(ms).toISOString().replace("T", " ").slice(0, 16) + "Z";
+  if (!Number.isFinite(ms)) return sanitizeCell(ts).slice(0, 19);
+  if (!timeZone || timeZone === "UTC") {
+    return new Date(ms).toISOString().replace("T", " ").slice(0, 16) + "Z";
+  }
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date(ms));
+  const y = parts.find((p) => p.type === "year")?.value ?? "1970";
+  const m = parts.find((p) => p.type === "month")?.value ?? "01";
+  const d = parts.find((p) => p.type === "day")?.value ?? "01";
+  const hh = parts.find((p) => p.type === "hour")?.value ?? "00";
+  const mm = parts.find((p) => p.type === "minute")?.value ?? "00";
+  return `${y}-${m}-${d} ${hh === "24" ? "00" : hh}:${mm}`;
 }
 
 export function formatAccountUsage(
   rows: AccountUsageSummary[],
   format: "table" | "json" | "md" = "table",
+  timeZone?: string,
 ): string {
   if (format === "json") return JSON.stringify(rows, null, 2);
   if (rows.length === 0) return "No matching accounts configured.";
-  const headers = ["account", "tier", "/u/X", "5h_rem", "5h_reset", "wk_rem", "turns", "total_tok", "429s"];
+  const headers = [
+    "account",
+    "tier",
+    "/u/X",
+    "5h_rem",
+    "5h_reset",
+    "wk_rem",
+    "turns",
+    "eff_tok",
+    "cache_%",
+    "api_cost",
+    "429s",
+  ];
   const cells = rows.map((r) => [
     r.account_id,
     r.tier,
     `/u/${r.user_index}`,
     fmtPct(r.five_hour_remaining_pct),
-    fmtReset(r.five_hour_resets_at),
+    fmtReset(r.five_hour_resets_at, timeZone),
     fmtPct(r.weekly_remaining_pct),
     String(r.turns),
-    String(r.total_tokens),
+    String(r.total_effective_tokens ?? r.total_tokens),
+    fmtCacheHit(r.cache_hit_rate),
+    fmtUsd(r.estimated_api_cost_usd),
     String(r.rate_limit_hits),
   ]);
   if (format === "md") {
-    const line = (vals: string[]) => `| ${vals.join(" | ")} |`;
-    return [line(headers), line(headers.map(() => "---")), ...cells.map(line)].join("\n");
+    const line = (vals: string[]) => `| ${vals.map(escapeMarkdownCell).join(" | ")} |`;
+    return [line(headers), `| ${headers.map(() => "---").join(" | ")} |`, ...cells.map(line)].join(
+      "\n",
+    );
   }
-  return formatTable(headers, cells, new Set([3, 5, 6, 7, 8]));
+  return formatTable(headers, cells, new Set([3, 5, 6, 7, 8, 9, 10]));
 }
 
-export function formatAccountsList(rows: AccountUsageSummary[], format: "table" | "json" = "table"): string {
+export function formatAccountsList(
+  rows: AccountUsageSummary[],
+  format: "table" | "json" = "table",
+): string {
   if (format === "json") return JSON.stringify(rows, null, 2);
   if (rows.length === 0) return "No accounts configured.";
   return formatTable(
-    ["prio", "account", "tier", "/u/X", "models", "5h_rem", "turns", "total_tok"],
+    ["prio", "account", "tier", "/u/X", "models", "5h_rem", "turns", "eff_tok", "api_cost"],
     rows.map((r) => [
       String(r.priority),
       r.account_id,
@@ -115,13 +209,17 @@ export function formatAccountsList(rows: AccountUsageSummary[], format: "table" 
       r.models.join(","),
       fmtPct(r.five_hour_remaining_pct),
       String(r.turns),
-      String(r.total_tokens),
+      String(r.total_effective_tokens ?? r.total_tokens),
+      fmtUsd(r.estimated_api_cost_usd),
     ]),
-    new Set([0, 5, 6, 7]),
+    new Set([0, 5, 6, 7, 8]),
   );
 }
 
-export function formatSessionsList(rows: SessionRecord[], format: "table" | "json" = "table"): string {
+export function formatSessionsList(
+  rows: SessionRecord[],
+  format: "table" | "json" = "table",
+): string {
   if (format === "json") return JSON.stringify(rows, null, 2);
   if (rows.length === 0) return "No persisted sessions.";
   return formatTable(
@@ -136,7 +234,7 @@ export function formatSessionsList(rows: SessionRecord[], format: "table" | "jso
         r.thinking_level,
         r.updated_at ? r.updated_at.replace("T", " ").slice(0, 16) + "Z" : "-",
         m?.[1]?.slice(0, 12) ?? "-",
-        (r.title ?? "").slice(0, 36) || "-",
+        sanitizeCell(r.title ?? "").slice(0, 36) || "-",
       ];
     }),
     new Set(),
@@ -150,20 +248,40 @@ export function formatExport(rows: ExportRow[], format: "csv" | "json"): string 
     "created_at",
     "account_id",
     "account_tier",
+    "account_billing_kind",
     "driver",
     "interaction_mode",
     "thinking_level",
     "requested_model",
     "observed_model",
+    "tokenizer_id",
+    "llm_step_count",
+    "context_tokens_before",
+    "context_tokens_after",
     "prompt_tokens",
     "mcp_result_tokens",
     "total_input_tokens",
+    "fresh_input_tokens",
+    "cached_input_tokens",
+    "cache_hit_rate",
+    "cache_warm",
     "text_output_tokens",
     "mcp_call_tokens",
     "total_output_tokens",
+    "estimated_thinking_tokens",
+    "thinking_ratio_used",
+    "thinking_estimation_method",
+    "total_effective_output_tokens",
+    "total_effective_tokens",
+    "cost_cached_input_usd",
+    "cost_fresh_input_usd",
+    "cost_output_usd",
+    "cost_thinking_usd",
+    "estimated_api_cost_usd",
     "mcp_call_count",
     "latency_ms",
     "usage_5h_delta_pct",
+    "usage_weekly_delta_pct",
     "status",
     "latest_5h_used_pct",
   ];

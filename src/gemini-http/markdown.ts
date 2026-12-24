@@ -10,8 +10,8 @@ const GOOGLE_WRAPPER_RE =
   /https?:\/\/(?:www\.)?google\.com\/(?:search|url)\?(?:[^)\s\]>]*&)?(?:q|url)=([^\s)>\]]+)/gi;
 
 function unwrapSingleGoogleHref(match: string, rawEncodedTarget: string): string {
-  // Strip Google-injected trailing query params (e.g. &authuser=1, &sa=D, &usg=...)
-  const cleaned = rawEncodedTarget.replace(/&(?:authuser|sa|source|ust|usg|ved|ei|oq|gs_lcrp)=[^&\s)>\]]*/gi, "");
+  // Extract the primary q/url parameter value, dropping any trailing Google params (&authuser, &sa, etc.).
+  const cleaned = rawEncodedTarget.split("&")[0] ?? "";
   let target = cleaned.replace(/%25([0-9A-Fa-f]{2})/g, "%$1");
   // Check if the wrapped target is a local/custom scheme that Gemini Web mangled.
   const decodedCheck = (() => {
@@ -48,10 +48,77 @@ function sanitizeOutsideCode(segment: string): string {
       .replace(/[ \t]*https?:\/\/googleusercontent\.com\/action_card_content\/[a-z0-9_-]+[ \t]*/gi, (match) =>
         match.startsWith(" ") && match.endsWith(" ") ? " " : "",
       )
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
+      .replace(/\n{3,}/g, "\n\n");
   }
   return result;
+}
+
+function splitMarkdownCodeSegments(text: string): Array<{ text: string; isCode: boolean }> {
+  const segments: Array<{ text: string; isCode: boolean }> = [];
+  const pushProseWithInlineCode = (prose: string) => {
+    if (!prose) return;
+    let cursor = 0;
+    while (cursor < prose.length) {
+      const tickStart = prose.indexOf("`", cursor);
+      if (tickStart === -1) {
+        segments.push({ text: prose.slice(cursor), isCode: false });
+        break;
+      }
+      if (tickStart > cursor) {
+        segments.push({ text: prose.slice(cursor, tickStart), isCode: false });
+      }
+      let tickEnd = tickStart;
+      while (tickEnd < prose.length && prose[tickEnd] === "`") tickEnd += 1;
+      const ticks = prose.slice(tickStart, tickEnd);
+      const nlPos = prose.indexOf("\n", tickEnd);
+      const closeIdx = prose.indexOf(ticks, tickEnd);
+      if (closeIdx !== -1 && (nlPos === -1 || closeIdx < nlPos)) {
+        const end = closeIdx + ticks.length;
+        segments.push({ text: prose.slice(tickStart, end), isCode: true });
+        cursor = end;
+      } else {
+        segments.push({ text: ticks, isCode: false });
+        cursor = tickEnd;
+      }
+    }
+  };
+
+  const lines = text.split(/(?<=\n)/);
+  let proseBuf = "";
+  let inFence: { char: string; len: number; buf: string } | null = null;
+  for (const line of lines) {
+    if (inFence) {
+      inFence.buf += line;
+      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(line);
+      if (closeMatch && closeMatch[1]![0] === inFence.char && closeMatch[1]!.length >= inFence.len) {
+        segments.push({ text: inFence.buf, isCode: true });
+        inFence = null;
+      }
+      continue;
+    }
+    const openMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(line);
+    if (openMatch) {
+      const fence = openMatch[1]!;
+      // Backtick info strings cannot contain backticks (CommonMark spec); otherwise it's inline code on that line.
+      const restOfLine = line.slice(openMatch[0].length);
+      if (fence[0] !== "`" || !restOfLine.includes("`")) {
+        if (proseBuf) {
+          pushProseWithInlineCode(proseBuf);
+          proseBuf = "";
+        }
+        inFence = { char: fence[0]!, len: fence.length, buf: line };
+        continue;
+      }
+    }
+    proseBuf += line;
+  }
+  if (inFence) {
+    // Unclosed fence extends to EOF — treat as code so streaming code blocks are never mutated.
+    segments.push({ text: inFence.buf, isCode: true });
+  } else if (proseBuf) {
+    pushProseWithInlineCode(proseBuf);
+  }
+  return segments;
 }
 
 /**
@@ -59,50 +126,20 @@ function sanitizeOutsideCode(segment: string): string {
  * (`t3-thread://`, `t3-context://`) and local paths (`/abs/path`, `~/...`, `file:///...`)
  * into `https://www.google.com/search?q=...` or `google.com/url?q=...` redirects,
  * and strips any leaked `action_card_content` placeholder URLs while preserving
- * fenced code blocks and inline code spans verbatim.
+ * fenced code blocks (backtick/tilde, 3+ chars, including unclosed streaming fences)
+ * and inline code spans verbatim.
  */
 export function sanitizeGeminiMarkdown(text: string): string {
   if (!text) return text;
   if (!/google\.com\/(?:search|url)\?|googleusercontent\.com\/action_card_content\//i.test(text)) {
     return text;
   }
-  // Split around fenced code blocks (```...```) and inline code spans (`...`) so code is never mutated.
-  const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
-  for (let i = 0; i < parts.length; i += 2) {
-    parts[i] = sanitizeOutsideCode(parts[i]!);
+  const segments = splitMarkdownCodeSegments(text);
+  let out = "";
+  for (const seg of segments) {
+    out += seg.isCode ? seg.text : sanitizeOutsideCode(seg.text);
   }
-  return parts.join("");
-}
-
-/**
- * Pure helper to determine which stable completed Markdown prefix can be emitted
- * without risking half-open tables or fenced code blocks breaking ACP appended chunks.
- */
-export function stableMarkdownPrefix(md: string, generating: boolean): string {
-  if (!generating) return md;
-  const lastDoubleNl = md.lastIndexOf("\n\n");
-  if (lastDoubleNl === -1) return "";
-  let candidate = md.slice(0, lastDoubleNl + 2);
-  // Do not split an unclosed fenced code block mid-stream.
-  const fences = (candidate.match(/^```/gm) ?? []).length;
-  if (fences % 2 !== 0) return "";
-  // Do not emit an incomplete GFM table (missing separator row or ragged columns).
-  const blocks = candidate.split("\n\n");
-  const lastBlock = (blocks.at(-2) ?? "").trim();
-  if (lastBlock.startsWith("|")) {
-    const rows = lastBlock
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.startsWith("|"));
-    const colCounts = rows.map((row) => row.split("|").length);
-    const valid = rows.length >= 2 && new Set(colCounts).size === 1;
-    if (!valid) {
-      blocks.splice(blocks.length - 2, 1);
-      candidate = blocks.join("\n\n");
-      if (candidate && !candidate.endsWith("\n\n")) candidate += "\n\n";
-    }
-  }
-  return candidate;
+  return out.trim().length === 0 ? "" : out;
 }
 
 /**
@@ -170,6 +207,7 @@ export function computeStreamDelta(emittedText: string, latestText: string): str
   //    Gated on `isCoherentContinuation` so an unrelated response sharing a common
   //    word (e.g. "Verification") can never be sliced in half.
   const trimmedEmitted = emittedText.trimEnd();
+  const trailingWs = emittedText.slice(trimmedEmitted.length);
   if (trimmedEmitted.length >= 16) {
     const anchorLengths = [80, 48, 28, 16];
     for (const len of anchorLengths) {
@@ -180,7 +218,19 @@ export function computeStreamDelta(emittedText: string, latestText: string): str
       if (idx !== -1) {
         const after = idx + anchor.length;
         if (isCoherentContinuation(trimmedEmitted, latestText, after)) {
-          return latestText.slice(after);
+          let cut = after;
+          if (trailingWs) {
+            let matched = 0;
+            while (
+              matched < trailingWs.length &&
+              cut + matched < latestText.length &&
+              latestText.charCodeAt(cut + matched) === trailingWs.charCodeAt(matched)
+            ) {
+              matched += 1;
+            }
+            cut += matched;
+          }
+          return latestText.slice(cut);
         }
       }
     }
@@ -209,7 +259,18 @@ export function computeStreamDelta(emittedText: string, latestText: string): str
         }
         const remainderLines = latestLines.slice(i + 1);
         const rem = remainderLines.join("\n");
-        return rem ? `\n${rem}` : "";
+        if (!rem) return "";
+        const trailingNewlines = (emittedText.match(/\n+$/) ?? [""])[0]!.length;
+        if (trailingNewlines > 0) {
+          let strip = trailingNewlines - 1;
+          let start = 0;
+          while (strip > 0 && start < rem.length && rem[start] === "\n") {
+            start += 1;
+            strip -= 1;
+          }
+          return rem.slice(start);
+        }
+        return `\n${rem}`;
       }
     }
   }

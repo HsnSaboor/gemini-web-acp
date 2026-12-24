@@ -5,6 +5,7 @@ import {
   loadAccounts,
   MODEL_SPEC_BY_ID,
   MODEL_SPECS,
+  resolveModelSpec,
   THINKING_LEVELS,
   logStderr,
   type AppConfig,
@@ -29,11 +30,14 @@ import { buildAvailableCommands, discoverSkills, matchReferencedSkills, readSkil
 import { formatAccountUsage, formatDailyStats, formatSessionsList } from "../telemetry/cli-report.ts";
 import {
   extractPromptPayload,
+  RpcError,
   type AcpNewSessionParams,
   type AcpPromptParams,
   type AcpPromptResponseWithUsage,
   type JsonRpcRequest,
 } from "./types.ts";
+
+export { RpcError };
 
 export interface PromptTurnResult {
   text: string;
@@ -43,6 +47,7 @@ export interface PromptTurnResult {
   status: TurnStatus;
   driver?: DriverMode;
   usage5hDeltaPct?: number | null;
+  usageWeeklyDeltaPct?: number | null;
   conversationUrl?: string | null;
   cursorRid?: string | null;
   cursorRcid?: string | null;
@@ -87,17 +92,8 @@ export interface AcpServerOptions {
   input?: NodeJS.ReadableStream;
   onSessionRegistered?: (sessionId: string) => Promise<void> | void;
   onSessionUnregistered?: (sessionId: string) => Promise<void> | void;
-}
-
-export class RpcError extends Error {
-  constructor(
-    readonly code: number,
-    message: string,
-    readonly data?: unknown,
-  ) {
-    super(message);
-    this.name = "RpcError";
-  }
+  permissionTimeoutMs?: number;
+  eofShutdownTimeoutMs?: number;
 }
 
 function stripLeadingErrorPrefix(message: string): string {
@@ -119,6 +115,7 @@ export class AcpServer {
     { sessionId: string; resolve: (value: unknown) => void; reject: (err: Error) => void }
   >();
   private readonly sessionPromptQueues = new Map<string, Promise<void>>();
+  private readonly inFlightLoads = new Map<string, Promise<SessionContext>>();
   private readonly writeLine: (json: string) => void;
   private readonly config: AppConfig;
   private readonly telemetry: TelemetryDB;
@@ -126,6 +123,8 @@ export class AcpServer {
   private readonly input: NodeJS.ReadableStream;
   private readonly onSessionRegistered?: AcpServerOptions["onSessionRegistered"];
   private readonly onSessionUnregistered?: AcpServerOptions["onSessionUnregistered"];
+  private readonly permissionTimeoutMs: number;
+  private readonly eofShutdownTimeoutMs: number;
 
   constructor(opts: AcpServerOptions) {
     this.config = opts.config;
@@ -135,6 +134,14 @@ export class AcpServer {
     this.input = opts.input ?? process.stdin;
     this.onSessionRegistered = opts.onSessionRegistered;
     this.onSessionUnregistered = opts.onSessionUnregistered;
+    this.permissionTimeoutMs =
+      typeof opts.permissionTimeoutMs === "number" && Number.isFinite(opts.permissionTimeoutMs) && opts.permissionTimeoutMs > 0
+        ? opts.permissionTimeoutMs
+        : 120_000;
+    this.eofShutdownTimeoutMs =
+      typeof opts.eofShutdownTimeoutMs === "number" && Number.isFinite(opts.eofShutdownTimeoutMs) && opts.eofShutdownTimeoutMs > 0
+        ? opts.eofShutdownTimeoutMs
+        : 5_000;
   }
 
   getSession(sessionId?: string): SessionContext | null {
@@ -193,25 +200,31 @@ export class AcpServer {
 
   private async teardownSession(sid: string, opts?: { deleteTelemetry?: boolean }): Promise<void> {
     const session = this.sessions.get(sid);
-    if (session) {
-      this.sessions.delete(sid);
-      if (this.lastSessionId === sid) {
-        this.lastSessionId = [...this.sessions.keys()].at(-1) ?? null;
+    try {
+      if (session) {
+        this.sessions.delete(sid);
+        if (this.lastSessionId === sid) {
+          this.lastSessionId = [...this.sessions.keys()].at(-1) ?? null;
+        }
+        session.cancelEpoch += 1;
+        this.rejectPendingPermissions(sid, "Session closed");
+        session.cancel();
+        try {
+          await this.executor.cancelTurn?.(session).catch(() => {});
+          const pendingQueue = this.sessionPromptQueues.get(sid);
+          if (pendingQueue) {
+            await Promise.race([pendingQueue.catch(() => {}), new Promise((r) => setTimeout(r, 1500))]);
+          }
+          await this.executor.onSessionClosed?.(session).catch(() => {});
+          await Promise.resolve(this.onSessionUnregistered?.(sid)).catch(() => {});
+        } finally {
+          session.dispose();
+        }
       }
-      session.cancelEpoch += 1;
-      this.rejectPendingPermissions(sid, "Session closed");
-      session.cancel();
-      await this.executor.cancelTurn?.(session).catch(() => {});
-      const pendingQueue = this.sessionPromptQueues.get(sid);
-      if (pendingQueue) {
-        await Promise.race([pendingQueue.catch(() => {}), new Promise((r) => setTimeout(r, 1500))]);
+    } finally {
+      if (opts?.deleteTelemetry && sid) {
+        this.telemetry.deleteSession(sid);
       }
-      await this.executor.onSessionClosed?.(session).catch(() => {});
-      await this.onSessionUnregistered?.(sid);
-      session.dispose();
-    }
-    if (opts?.deleteTelemetry && sid) {
-      this.telemetry.deleteSession(sid);
     }
   }
 
@@ -226,23 +239,42 @@ export class AcpServer {
     const id = this.nextOutboundId++;
     const correlatedId = toolCallId ?? `perm-${id}`;
     const session = this.sessions.get(sessionId);
-    const desc = describeToolCall(toolName, args, session?.cwd ?? process.cwd());
+    const desc = describeToolCall(toolName, args, session?.cwd ?? process.cwd(), {
+      target: session?.getToolTarget(toolName),
+      preEditText: session?.getPreEditText(toolCallId, toolName, args),
+    });
     const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener("abort", onAbort);
+      };
       const onAbort = () => {
         if (this.pendingOutbound.delete(id)) {
+          cleanup();
           this.send({ method: "$/cancel_request", params: { requestId: id } });
           reject(new Error("Permission request cancelled"));
         }
       };
       signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        if (this.pendingOutbound.delete(id)) {
+          cleanup();
+          this.send({ method: "$/cancel_request", params: { requestId: id } });
+          resolve({ outcome: { outcome: "cancelled" } });
+        }
+      }, this.permissionTimeoutMs);
       this.pendingOutbound.set(id, {
         sessionId,
         resolve: (v) => {
-          signal?.removeEventListener("abort", onAbort);
+          cleanup();
           resolve((v ?? {}) as Record<string, unknown>);
         },
         reject: (err) => {
-          signal?.removeEventListener("abort", onAbort);
+          cleanup();
           reject(err);
         },
       });
@@ -258,6 +290,7 @@ export class AcpServer {
             kind: desc.kind,
             ...(desc.locations ? { locations: desc.locations } : {}),
             ...(desc.content ? { content: desc.content } : {}),
+            ...(desc._meta ? { _meta: desc._meta } : {}),
             rawInput: args,
           },
           options: [
@@ -285,18 +318,38 @@ export class AcpServer {
 
   async handleMessage(msg: JsonRpcRequest): Promise<void> {
     // Handle responses to outbound server->client requests (e.g. session/request_permission).
-    if (msg.id !== undefined && msg.id !== null && !msg.method) {
+    if (msg.id !== undefined && msg.id !== null && msg.method === undefined) {
       const waiter = this.pendingOutbound.get(msg.id);
       if (waiter) {
         this.pendingOutbound.delete(msg.id);
-        if (msg.error) waiter.reject(new Error(msg.error.message));
-        else waiter.resolve(msg.result);
+        if (msg.error) {
+          waiter.reject(new RpcError(msg.error.code, msg.error.message, msg.error.data));
+        } else {
+          waiter.resolve(msg.result);
+        }
       }
       return;
     }
 
+    const hasId = msg.id !== undefined;
     const id = msg.id ?? null;
-    const method = msg.method ?? "";
+    const reply = (payload: Record<string, unknown>) => {
+      if (hasId) this.send({ id, ...payload });
+    };
+
+    if (typeof msg.method !== "string" || !msg.method) {
+      reply({ error: { code: -32600, message: "Invalid Request: method must be a non-empty string" } });
+      return;
+    }
+    if (
+      msg.params !== undefined &&
+      (typeof msg.params !== "object" || msg.params === null || Array.isArray(msg.params))
+    ) {
+      reply({ error: { code: -32602, message: "Invalid params: expected an object" } });
+      return;
+    }
+
+    const method = msg.method;
     const params = (msg.params ?? {}) as Record<string, unknown>;
 
     try {
@@ -334,8 +387,7 @@ export class AcpServer {
           this.clientInfo = params.clientInfo as Record<string, unknown>;
         }
         // Advertise http: true, acp: false to avoid T3 Code issue #30013 (pre-1.10 MCP-over-ACP bug).
-        this.send({
-          id,
+        reply({
           result: {
             protocolVersion: negotiatedVersion,
             agentInfo: { name: "gemini-web-acp", title: "Gemini Web ACP", version: pkg.version },
@@ -402,8 +454,7 @@ export class AcpServer {
         this.lastSessionId = session.sessionId;
         this.persistSession(session);
         await this.onSessionRegistered?.(session.sessionId);
-        this.send({
-          id,
+        reply({
           result: {
             sessionId: session.sessionId,
             modes: session.toModeState(),
@@ -427,50 +478,69 @@ export class AcpServer {
         }
         let session = this.sessions.get(sid) ?? null;
         if (!session) {
-          const saved = this.telemetry.getSession(sid);
-          if (!saved) {
-            throw new RpcError(-32002, `Session not found: ${sid}`, { sessionId: sid });
-          }
-          const savedHasCleanTitle = Boolean(
-            saved.title &&
-              !/<(?:user_request|user_message|t3_code_instructions)|^Context handoff\b/i.test(saved.title),
-          );
-          session = await SessionContext.create({
-            sessionId: saved.session_id,
-            cwd: rawCwd || saved.cwd,
-            modelId: typeof p.model === "string" ? p.model : saved.model_id,
-            interactionMode: saved.interaction_mode,
-            thinkingLevel: saved.thinking_level as "low" | "medium" | "high",
-            title: saved.title,
-            titleLockedByClient: savedHasCleanTitle,
-            assignedAccountId: saved.account_id,
-            conversationUrl: saved.conversation_url,
-            hasSentFirstTurn: saved.has_sent_first_turn,
-            mcpServers: p.mcpServers,
-            permissionMode: p.permissionMode,
-            delegationDepth: p.delegationDepth,
-            threadId: p.threadId ?? saved.thread_id ?? undefined,
-            config: this.config,
-            emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
-            askPermission: (sId, toolName, args, tcId, sig) => this.requestPermission(sId, toolName, args, tcId, sig),
-          });
-          session.cumulativeContextTokens = this.telemetry.getSessionContextTokens(
-            session.sessionId,
-            session.getContextWindowLimit(),
-          );
-          const savedSlots = this.telemetry.getConversationSlots(session.sessionId);
-          if (savedSlots.length > 0) {
-            session.loadSlots(savedSlots);
-          } else if (saved.account_id && saved.conversation_url) {
-            const lastMsgId = this.telemetry.getSessionMessages(session.sessionId, 100).at(-1)?.id ?? 0;
-            session.setSlot({
-              accountId: saved.account_id,
-              interactionMode: saved.interaction_mode,
-              conversationUrl: saved.conversation_url,
-              lastSyncedMessageId: lastMsgId,
+          let pendingLoad = this.inFlightLoads.get(sid);
+          if (!pendingLoad) {
+            const saved = this.telemetry.getSession(sid);
+            if (!saved) {
+              throw new RpcError(-32002, `Session not found: ${sid}`, { sessionId: sid });
+            }
+            const loadPromise = (async () => {
+              const savedHasCleanTitle = Boolean(
+                saved.title &&
+                  !/<(?:user_request|user_message|t3_code_instructions)|^Context handoff\b/i.test(saved.title),
+              );
+              const created = await SessionContext.create({
+                sessionId: saved.session_id,
+                cwd: rawCwd || saved.cwd,
+                modelId: typeof p.model === "string" ? p.model : saved.model_id,
+                interactionMode: saved.interaction_mode,
+                thinkingLevel: saved.thinking_level as "low" | "medium" | "high",
+                title: saved.title,
+                titleLockedByClient: savedHasCleanTitle,
+                assignedAccountId: saved.account_id,
+                conversationUrl: saved.conversation_url,
+                hasSentFirstTurn: saved.has_sent_first_turn,
+                mcpServers: p.mcpServers,
+                permissionMode: p.permissionMode,
+                delegationDepth: p.delegationDepth,
+                threadId: p.threadId ?? saved.thread_id ?? undefined,
+                config: this.config,
+                emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
+                askPermission: (sId, toolName, args, tcId, sig) =>
+                  this.requestPermission(sId, toolName, args, tcId, sig),
+              });
+              const existing = this.sessions.get(sid);
+              if (existing) {
+                created.dispose();
+                return existing;
+              }
+              created.cumulativeContextTokens = this.telemetry.getSessionContextTokens(
+                created.sessionId,
+                created.getContextWindowLimit(),
+              );
+              const savedSlots = this.telemetry.getConversationSlots(created.sessionId);
+              if (savedSlots.length > 0) {
+                created.loadSlots(savedSlots);
+              } else if (saved.account_id && saved.conversation_url) {
+                const lastMsgId = this.telemetry.getSessionMessages(created.sessionId, 100).at(-1)?.id ?? 0;
+                created.setSlot({
+                  accountId: saved.account_id,
+                  interactionMode: saved.interaction_mode,
+                  conversationUrl: saved.conversation_url,
+                  lastSyncedMessageId: lastMsgId,
+                });
+              }
+              this.sessions.set(created.sessionId, created);
+              return created;
+            })().finally(() => {
+              if (this.inFlightLoads.get(sid) === loadPromise) {
+                this.inFlightLoads.delete(sid);
+              }
             });
+            this.inFlightLoads.set(sid, loadPromise);
+            pendingLoad = loadPromise;
           }
-          this.sessions.set(session.sessionId, session);
+          session = await pendingLoad;
         }
         this.lastSessionId = session.sessionId;
         this.persistSession(session);
@@ -487,8 +557,7 @@ export class AcpServer {
             });
           }
         }
-        this.send({
-          id,
+        reply({
           result: {
             modes: session.toModeState(),
             models: session.toModelsState(),
@@ -525,8 +594,7 @@ export class AcpServer {
         const rows = this.telemetry.listSessions(cwdFilter, pageSize + 1, offset);
         const hasMore = rows.length > pageSize;
         const page = hasMore ? rows.slice(0, pageSize) : rows;
-        this.send({
-          id,
+        reply({
           result: {
             sessions: page.map((r) => ({
               sessionId: r.session_id,
@@ -546,7 +614,7 @@ export class AcpServer {
           throw new RpcError(-32602, "Missing sessionId");
         }
         await this.teardownSession(sid, { deleteTelemetry: true });
-        this.send({ id, result: {} });
+        reply({ result: {} });
         return;
       }
 
@@ -605,8 +673,7 @@ export class AcpServer {
         this.lastSessionId = forked.sessionId;
         this.persistSession(forked);
         await this.onSessionRegistered?.(forked.sessionId);
-        this.send({
-          id,
+        reply({
           result: {
             sessionId: forked.sessionId,
             modes: forked.toModeState(),
@@ -627,7 +694,7 @@ export class AcpServer {
         session.setMode(params.modeId);
         this.persistSession(session);
         this.emitSessionStateUpdates(session, prevMode);
-        this.send({ id, result: {} });
+        reply({ result: {} });
         return;
       }
 
@@ -646,7 +713,7 @@ export class AcpServer {
         session.setModel(modelId);
         this.persistSession(session);
         this.emitSessionStateUpdates(session, prevMode);
-        this.send({ id, result: {} });
+        reply({ result: {} });
         return;
       }
 
@@ -676,8 +743,7 @@ export class AcpServer {
         }
         this.persistSession(session);
         this.emitSessionStateUpdates(session, prevMode);
-        this.send({
-          id,
+        reply({
           result: {
             configOptions: session.toConfigOptions(),
           },
@@ -707,7 +773,7 @@ export class AcpServer {
             title: session.title,
             updatedAt: new Date().toISOString(),
           });
-          this.send({ id, result: { title: nextTitle } });
+          reply({ result: { title: nextTitle } });
           return;
         }
         const saved = this.telemetry.getSession(sid);
@@ -715,7 +781,7 @@ export class AcpServer {
           throw new RpcError(-32002, `Session not found: ${sid}`, { sessionId: sid });
         }
         this.telemetry.updateSessionTitle(sid, nextTitle || null);
-        this.send({ id, result: { title: nextTitle } });
+        reply({ result: { title: nextTitle } });
         return;
       }
 
@@ -725,7 +791,7 @@ export class AcpServer {
           throw new RpcError(-32602, "Missing sessionId");
         }
         await this.teardownSession(sid);
-        this.send({ id, result: {} });
+        reply({ result: {} });
         return;
       }
 
@@ -738,7 +804,7 @@ export class AcpServer {
           session.cancel();
           await this.executor.cancelTurn?.(session);
         }
-        if (id !== null) this.send({ id, result: {} });
+        reply({ result: {} });
         return;
       }
 
@@ -751,8 +817,7 @@ export class AcpServer {
         const enqueuedEpoch = session.cancelEpoch;
         await this.enqueueSessionPrompt(session.sessionId, async () => {
           if (session.cancelEpoch !== enqueuedEpoch || !this.sessions.has(session.sessionId)) {
-            this.send({
-              id,
+            reply({
               result: {
                 stopReason: "cancelled",
                 usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
@@ -760,17 +825,15 @@ export class AcpServer {
             });
             return;
           }
-          await this.handlePromptTurn(id, session, p);
+          await this.handlePromptTurn(hasId ? id : undefined, session, p);
         });
         return;
       }
 
-      if (id !== null) {
-        this.send({ id, error: { code: -32601, message: `Method not found: ${method}` } });
-      }
+      reply({ error: { code: -32601, message: `Method not found: ${method}` } });
     } catch (err) {
       logStderr("acp", `Error handling ${method}: ${String(err)}`);
-      if (id !== null) {
+      if (hasId) {
         if (err instanceof RpcError) {
           this.send({
             id,
@@ -789,10 +852,14 @@ export class AcpServer {
   }
 
   private async handlePromptTurn(
-    id: string | number | null,
+    id: string | number | null | undefined,
     session: SessionContext,
     p: AcpPromptParams,
   ): Promise<void> {
+    const hasId = id !== undefined;
+    const sendReply = (payload: Record<string, unknown>) => {
+      if (hasId) this.send({ id, ...payload });
+    };
     const extracted = extractPromptPayload(p.prompt ?? []);
     const rawPrompt = extracted.text;
     const cleanupExtractedTempFiles = () => {
@@ -806,10 +873,10 @@ export class AcpServer {
       extracted.tempFiles.length = 0;
     };
 
+    try {
     // Handle /compact (T3 Code compactViaAdvertisedCommand) by summarizing and resetting to a fresh chat.
     const compactMatch = /^\/compact(?:\s+([\s\S]+))?$/i.exec(rawPrompt.trim());
     if (compactMatch) {
-      cleanupExtractedTempFiles();
       const focus = (compactMatch[1] ?? "").trim();
       const compactionId = `cmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       this.emitSessionUpdate(session.sessionId, {
@@ -825,8 +892,7 @@ export class AcpServer {
           status: "completed",
           summary: [{ type: "text", text: msg }],
         });
-        this.send({
-          id,
+        sendReply({
           result: {
             stopReason: "end_turn",
             usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
@@ -839,6 +905,7 @@ export class AcpServer {
         (focus ? `\n\nFocus especially on: ${focus}` : "");
       const turn = session.beginTurn(summaryPrompt);
       try {
+        await Promise.resolve(this.onSessionRegistered?.(session.sessionId)).catch(() => {});
         const sumResult = await this.executor.runTurn({
           session,
           promptText: summaryPrompt,
@@ -865,8 +932,7 @@ export class AcpServer {
             status: "failed",
             error: "Compaction cancelled",
           });
-          this.send({
-            id,
+          sendReply({
             result: {
               stopReason: "cancelled",
               usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
@@ -881,9 +947,46 @@ export class AcpServer {
         const thoughtTokens = countTokens(turn.thoughtChunks.join(""));
         const totalInputTokens = turn.promptTokens + turn.mcpResultTokens;
         const totalOutputTokens = textOutputTokens + turn.mcpCallTokens + thoughtTokens;
+        const latencyMs = Date.now() - turn.startedAt;
+        try {
+          this.telemetry?.recordTurn({
+            turn_uuid: turn.turnUuid,
+            session_id: session.sessionId,
+            thread_id: session.threadId,
+            account_id: sumResult.accountId,
+            account_tier: sumResult.accountTier,
+            account_billing_kind: loadAccounts().find((a) => a.id === sumResult.accountId)?.billing_kind,
+            driver: sumResult.driver ?? this.config.gemini_http.driver,
+            interaction_mode: session.interactionMode,
+            thinking_level: session.thinkingLevel,
+            requested_model: session.model.accountModel,
+            observed_model: sumResult.observedModel ?? null,
+            prompt_tokens: turn.promptTokens,
+            mcp_result_tokens: turn.mcpResultTokens,
+            total_input_tokens: totalInputTokens,
+            text_output_tokens: textOutputTokens,
+            mcp_call_tokens: turn.mcpCallTokens,
+            total_output_tokens: totalOutputTokens,
+            mcp_call_count: turn.mcpCallCount,
+            latency_ms: latencyMs,
+            usage_5h_delta_pct: sumResult.usage5hDeltaPct ?? null,
+            usage_weekly_delta_pct: sumResult.usageWeeklyDeltaPct ?? null,
+            status: sumResult.status,
+          });
+        } catch (err) {
+          logStderr("telemetry", `Failed to record compaction turn ${turn.turnUuid}: ${String(err)}`);
+        }
         await this.executor.releaseTab?.(session);
         session.resetForCompaction(summary);
         this.telemetry.deleteConversationSlots(session.sessionId);
+        try {
+          this.telemetry.replaceSessionMessages(session.sessionId, summary);
+        } catch (err) {
+          logStderr(
+            "telemetry",
+            `Failed to replace session messages after compaction for ${session.sessionId}: ${String(err)}`,
+          );
+        }
         this.persistSession(session);
         this.emitSessionUpdate(session.sessionId, {
           sessionUpdate: "compaction_update",
@@ -892,8 +995,7 @@ export class AcpServer {
           summary: [{ type: "text", text: summary }],
         });
         this.emitUsageUpdate(session);
-        this.send({
-          id,
+        sendReply({
           result: {
             stopReason: "end_turn",
             usage: {
@@ -914,16 +1016,14 @@ export class AcpServer {
           error: cleanErr,
         });
         if (aborted) {
-          this.send({
-            id,
+          sendReply({
             result: {
               stopReason: "cancelled",
               usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
             },
           });
         } else {
-          this.send({
-            id,
+          sendReply({
             error: {
               code: -32603,
               message: cleanErr,
@@ -939,7 +1039,6 @@ export class AcpServer {
     // Handle local instant slash commands without burning Gemini Web quota.
     const slashMatch = /^\/(model|mode|thinking|stats|usage|sessions|handoff)(?:\s+([^\n]+))?\s*$/i.exec(rawPrompt.trim());
     if (slashMatch) {
-      cleanupExtractedTempFiles();
       const cmd = slashMatch[1]!.toLowerCase();
       const args = (slashMatch[2] ?? "").trim().split(/\s+/).filter(Boolean);
       const arg = args[0] ?? "";
@@ -1015,8 +1114,7 @@ export class AcpServer {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: reply },
       });
-      this.send({
-        id,
+      sendReply({
         result: {
           stopReason: "end_turn",
           usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
@@ -1031,6 +1129,7 @@ export class AcpServer {
     // reuse the cached Gemini chat and wrap only the missed delta.
     let effectiveRawPrompt = rawPrompt;
     const inboundHandoff = parseInboundHandoff(rawPrompt);
+    const wasInherited = session.inheritedFromThread;
     if (isRollbackOrRewindHandoff(rawPrompt)) {
       session.inheritedFromThread = false;
       logStderr("acp", `Detected rollback/rewind handoff on ${session.sessionId}; clearing slots for fresh chat`);
@@ -1038,7 +1137,6 @@ export class AcpServer {
       this.telemetry.deleteConversationSlots(session.sessionId);
       session.conversationUrl = null;
       session.hasSentFirstTurn = false;
-      session.appliedTabState = null;
     } else if (session.inheritedFromThread) {
       session.inheritedFromThread = false;
       const reusableSlot = session.getSlot(session.assignedAccountId, session.interactionMode);
@@ -1057,7 +1155,7 @@ export class AcpServer {
     const MAX_TOTAL_INLINE_SKILL_CHARS = 8_000;
     const discoveredSkills = discoverSkills(session.cwd);
     const refSkills = matchReferencedSkills(rawPrompt, discoveredSkills);
-    const compactionSummary = session.consumeCompactionSummary();
+    const compactionSummary = session.pendingCompactionSummary;
     const promptParts: string[] = [];
     const docPaths = [...extracted.docPaths];
     if (compactionSummary) {
@@ -1092,11 +1190,7 @@ export class AcpServer {
         userMcpConfigs: session.getUserMcpConfigs(),
         skills: discoveredSkills,
       });
-    const willOpenNewChat =
-      !session.hasSentFirstTurn ||
-      !session.conversationUrl ||
-      Boolean(session.pendingModeHandoff) ||
-      Boolean(session.pendingHandoffReason);
+    const willOpenNewChat = !session.hasSentFirstTurn || !session.conversationUrl;
     const systemContext = willOpenNewChat ? buildSystemContext() : undefined;
 
     // If T3 Code sent an inbound cross-harness/rollback handoff, the thread already has its own
@@ -1125,6 +1219,7 @@ export class AcpServer {
     try {
       let result: PromptTurnResult;
       try {
+        await Promise.resolve(this.onSessionRegistered?.(session.sessionId)).catch(() => {});
         result = await this.executor.runTurn({
           session,
           promptText,
@@ -1166,8 +1261,6 @@ export class AcpServer {
           status: aborted ? "cancelled" : "error",
           errorMessage: aborted ? undefined : cleanErr,
         };
-      } finally {
-        cleanupExtractedTempFiles();
       }
 
       // Normalize any repeated leading "Error: Error:" prefix in executor-returned result.text.
@@ -1217,6 +1310,7 @@ export class AcpServer {
           thread_id: session.threadId,
           account_id: result.accountId,
           account_tier: result.accountTier,
+          account_billing_kind: loadAccounts().find((a) => a.id === result.accountId)?.billing_kind,
           driver: result.driver ?? this.config.gemini_http.driver,
           interaction_mode: session.interactionMode,
           thinking_level: session.thinkingLevel,
@@ -1231,6 +1325,7 @@ export class AcpServer {
           mcp_call_count: turn.mcpCallCount,
           latency_ms: latencyMs,
           usage_5h_delta_pct: result.usage5hDeltaPct ?? null,
+          usage_weekly_delta_pct: result.usageWeeklyDeltaPct ?? null,
           status: result.status,
         });
       } catch (err) {
@@ -1246,7 +1341,7 @@ export class AcpServer {
             turn.mcpCallCount > 0 ||
             fullOutputText.trim().length > 0));
 
-      if (result.conversationUrl) {
+      if (result.conversationUrl && (turnReachedGemini || result.accountId === session.assignedAccountId)) {
         session.conversationUrl = result.conversationUrl;
       }
       if (
@@ -1259,6 +1354,9 @@ export class AcpServer {
       }
 
       if (turnReachedGemini) {
+        if (compactionSummary) {
+          session.consumeCompactionSummary();
+        }
         session.hasSentFirstTurn = true;
         // Persist clean user + assistant messages (including partial work from cancelled
         // turns!) so neither a cancel nor a subsequent mode/account switch loses context.
@@ -1310,8 +1408,9 @@ export class AcpServer {
               ? lastMsgId
               : (this.telemetry.getSessionMessages(session.sessionId, 100).at(-1)?.id ?? 0);
           const prevSlot = session.getSlot(result.accountId, session.interactionMode);
-          const cursorRid = result.cursorRid ?? prevSlot?.cursorRid ?? null;
-          const cursorRcid = result.cursorRcid ?? prevSlot?.cursorRcid ?? null;
+          const sameConversation = prevSlot?.conversationUrl === activeUrl;
+          const cursorRid = result.cursorRid ?? (sameConversation ? (prevSlot?.cursorRid ?? null) : null);
+          const cursorRcid = result.cursorRcid ?? (sameConversation ? (prevSlot?.cursorRcid ?? null) : null);
           session.setSlot({
             accountId: result.accountId,
             interactionMode: session.interactionMode,
@@ -1343,9 +1442,10 @@ export class AcpServer {
         // Mid-stream stall / canned error returned a live cursor: persist (cid, rid, rcid)
         // so restarts still resume the exact same Gemini conversation on this account.
         const prevSlot = session.getSlot(result.accountId, session.interactionMode);
-        const syncedId = prevSlot?.lastSyncedMessageId ?? 0;
-        const cursorRid = result.cursorRid ?? prevSlot?.cursorRid ?? null;
-        const cursorRcid = result.cursorRcid ?? prevSlot?.cursorRcid ?? null;
+        const sameConversation = prevSlot?.conversationUrl === result.conversationUrl;
+        const syncedId = sameConversation ? (prevSlot?.lastSyncedMessageId ?? 0) : 0;
+        const cursorRid = result.cursorRid ?? (sameConversation ? (prevSlot?.cursorRid ?? null) : null);
+        const cursorRcid = result.cursorRcid ?? (sameConversation ? (prevSlot?.cursorRcid ?? null) : null);
         session.setSlot({
           accountId: result.accountId,
           interactionMode: session.interactionMode,
@@ -1375,7 +1475,7 @@ export class AcpServer {
       if (
         !session.titleLockedByClient &&
         !session.hasUpgradedTitleFromGemini &&
-        !session.inheritedFromThread &&
+        !wasInherited &&
         isMeaningfulGeminiTitle(result.conversationTitle) &&
         result.conversationTitle !== session.title
       ) {
@@ -1394,8 +1494,7 @@ export class AcpServer {
       if (failedWithoutStream) {
         const rawErrMsg = result.errorMessage || result.text.trim() || `Turn failed (${result.status})`;
         const cleanErrMsg = stripLeadingErrorPrefix(rawErrMsg) || `Turn failed (${result.status})`;
-        this.send({
-          id,
+        sendReply({
           error: {
             code: result.status === "rate_limited" ? -32003 : -32603,
             message: cleanErrMsg,
@@ -1448,15 +1547,24 @@ export class AcpServer {
           },
         },
       };
-      this.send({ id, result: response });
+      sendReply({ result: response });
     } finally {
       session.endTurn();
+    }
+    } finally {
+      cleanupExtractedTempFiles();
     }
   }
 
   private inheritThreadState(
     priorSessionId: string,
-    prior: { account_id: string | null; conversation_url: string | null; interaction_mode: "chat" | "task"; has_sent_first_turn: boolean },
+    prior: {
+      account_id: string | null;
+      conversation_url: string | null;
+      interaction_mode: "chat" | "task";
+      has_sent_first_turn: boolean;
+      model_id?: string | null;
+    },
     target: SessionContext,
   ): void {
     try {
@@ -1510,13 +1618,24 @@ export class AcpServer {
       if (slotsToLoad.length > 0 || idMap.size > 0) {
         target.inheritedFromThread = true;
         target.titleLockedByClient = true;
+        const priorModelSpec = prior.model_id ? resolveModelSpec(prior.model_id) : null;
+        const tierMismatch = Boolean(priorModelSpec && priorModelSpec.tier !== target.model.tier);
         const inheritedAccount = prior.account_id ?? slotsToLoad[0]?.accountId ?? null;
-        target.assignedAccountId =
-          target.model.pinnedAccountId && inheritedAccount && inheritedAccount !== target.model.pinnedAccountId
-            ? target.model.pinnedAccountId
-            : inheritedAccount;
+        const pinnedConflict = Boolean(
+          target.model.pinnedAccountId &&
+            inheritedAccount &&
+            inheritedAccount !== target.model.pinnedAccountId,
+        );
+        if (tierMismatch) {
+          target.assignedAccountId = target.model.pinnedAccountId ?? null;
+        } else if (pinnedConflict) {
+          target.assignedAccountId = target.model.pinnedAccountId!;
+        } else {
+          target.assignedAccountId = inheritedAccount;
+        }
         target.hasSentFirstTurn = prior.has_sent_first_turn || slotsToLoad.length > 0 || idMap.size > 0;
-        const matchingSlot = target.getSlot(target.assignedAccountId, target.interactionMode);
+        const matchingSlot =
+          tierMismatch ? null : target.getSlot(target.assignedAccountId, target.interactionMode);
         target.conversationUrl = matchingSlot?.conversationUrl ?? null;
         target.cumulativeContextTokens = this.telemetry.getSessionContextTokens(
           priorSessionId,
@@ -1629,8 +1748,11 @@ export class AcpServer {
       session.cancel();
     }
     if (inFlight.size > 0) {
-      await Promise.allSettled(inFlight);
+      await Promise.race([
+        Promise.allSettled(inFlight),
+        new Promise<void>((resolve) => setTimeout(resolve, this.eofShutdownTimeoutMs)),
+      ]);
     }
-    await Promise.allSettled([...this.sessions.keys()].map((sid) => this.teardownSession(sid)));
+    await this.shutdown(this.eofShutdownTimeoutMs);
   }
 }

@@ -49,11 +49,35 @@ export interface McpToolEntry {
 }
 
 const DESTRUCTIVE_TOOLS = new Set(["edit", "write", "bash", "bash_kill"]);
-const MAX_JOB_BUFFER_BYTES = 256 * 1024;
+const MAX_JOB_BUFFER_CHARS = 256 * 1024;
 const JOB_TTL_MS = 10 * 60 * 1000;
+const MAX_JOBS = 64;
+const JOB_DRAIN_TIMEOUT_MS = 500;
+const MAX_READ_FILES = 50;
+const READ_FILES_CONCURRENCY = 16;
 
 export function textResult(text: string, isError = false): McpToolResult {
   return { content: [{ type: "text", text }], isError };
+}
+
+function redactUriCredentials(uri: string): string {
+  const withoutCreds = uri.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+@)/gi, "$1[REDACTED]@");
+  return redactSecrets(withoutCreds);
+}
+
+function redactStructuredValue(val: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof val === "string") return redactSecrets(val);
+  if (!val || typeof val !== "object") return val;
+  if (seen.has(val)) return val;
+  seen.add(val);
+  if (Array.isArray(val)) {
+    return val.map((item) => redactStructuredValue(item, seen));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    out[k] = redactStructuredValue(v, seen);
+  }
+  return out;
 }
 
 /** Shared normalizer preserving multimodal blocks (image/audio/resource) while redacting text. */
@@ -85,7 +109,7 @@ export function normalizeContentBlocks(raw: unknown): McpToolResult {
         if (type === "resource_link" && typeof block.uri === "string") {
           return {
             type: "resource_link",
-            uri: block.uri,
+            uri: redactUriCredentials(block.uri),
             ...(typeof block.name === "string" ? { name: block.name } : {}),
             ...(typeof block.mimeType === "string" ? { mimeType: block.mimeType } : {}),
             ...optMeta(block),
@@ -104,7 +128,7 @@ export function normalizeContentBlocks(raw: unknown): McpToolResult {
     : [{ type: "text", text: redactSecrets(JSON.stringify(raw)) }];
   const structuredContent =
     obj?.structuredContent && typeof obj.structuredContent === "object" && !Array.isArray(obj.structuredContent)
-      ? obj.structuredContent
+      ? (redactStructuredValue(obj.structuredContent) as Record<string, unknown>)
       : undefined;
   const finalContent =
     content.length === 0 && structuredContent !== undefined
@@ -126,8 +150,8 @@ function extractText(result: McpToolResult): string {
 
 function appendBounded(current: string, chunk: string): string {
   const next = current + chunk;
-  if (next.length <= MAX_JOB_BUFFER_BYTES) return next;
-  return next.slice(next.length - MAX_JOB_BUFFER_BYTES);
+  if (next.length <= MAX_JOB_BUFFER_CHARS) return next;
+  return next.slice(next.length - MAX_JOB_BUFFER_CHARS);
 }
 
 const HAS_SETSID = process.platform !== "win32" && Boolean(Bun.which("setsid"));
@@ -155,6 +179,7 @@ export class JobRegistry {
     const argv = HAS_SETSID ? ["setsid", "bash", "-lc", command] : ["bash", "-lc", command];
     const proc = Bun.spawn(argv, {
       cwd,
+      stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
       env: env ? { ...process.env, ...env } : process.env,
@@ -174,9 +199,11 @@ export class JobRegistry {
       donePromise: Promise.resolve(),
     };
 
+    const activeReaders = new Set<ReadableStreamDefaultReader<Uint8Array>>();
     const pump = async (stream: ReadableStream<Uint8Array> | number | null) => {
       if (!stream || typeof stream === "number") return;
       const reader = stream.getReader();
+      activeReaders.add(reader);
       const decoder = new TextDecoder();
       try {
         while (true) {
@@ -186,22 +213,42 @@ export class JobRegistry {
         }
         job.output = appendBounded(job.output, decoder.decode());
       } catch {
-        // Stream closed on kill/abort.
+        // Stream closed on kill/abort/cancel.
       } finally {
-        reader.releaseLock();
+        activeReaders.delete(reader);
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore if already released.
+        }
       }
     };
 
-    job.donePromise = Promise.all([
-      pump(proc.stdout),
-      pump(proc.stderr),
-      proc.exited.then((code) => {
+    const pumpsDone = Promise.all([pump(proc.stdout), pump(proc.stderr)]);
+    job.donePromise = proc.exited
+      .then(async (code) => {
         job.exitCode = code;
-      }),
-    ]).then(() => {
-      job.done = true;
-      job.finishedAt = Date.now();
-    });
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            pumpsDone,
+            new Promise<void>((resolve) => {
+              drainTimer = setTimeout(() => {
+                for (const reader of activeReaders) {
+                  void reader.cancel().catch(() => {});
+                }
+                resolve();
+              }, JOB_DRAIN_TIMEOUT_MS);
+            }),
+          ]);
+        } finally {
+          if (drainTimer) clearTimeout(drainTimer);
+        }
+      })
+      .then(() => {
+        job.done = true;
+        job.finishedAt = Date.now();
+      });
 
     this.jobs.set(id, job);
     return job;
@@ -286,8 +333,19 @@ export class JobRegistry {
         this.jobs.delete(id);
       }
     }
+    if (this.jobs.size >= MAX_JOBS) {
+      const finished = [...this.jobs.entries()]
+        .filter(([, j]) => j.done)
+        .sort((a, b) => (a[1].finishedAt ?? a[1].startedAt) - (b[1].finishedAt ?? b[1].startedAt));
+      for (const [id] of finished) {
+        if (this.jobs.size < MAX_JOBS) break;
+        this.jobs.delete(id);
+      }
+    }
   }
 }
+
+const GIT_DIR_GLOB_RE = /(?:^|\/)\.git(?:\/|$)/i;
 
 function wrapPiTool(tool: PiTool, cwd: string, allowlist: string[] = []): McpToolEntry {
   const isMutating = tool.name === "edit" || tool.name === "write";
@@ -304,6 +362,12 @@ function wrapPiTool(tool: PiTool, cwd: string, allowlist: string[] = []): McpToo
       const targetPath = typeof args.path === "string" ? args.path : undefined;
       if (isPathTool && targetPath) {
         assertPathAllowed(targetPath, ctx.cwd || cwd, allowlist);
+      }
+      if (tool.name === "grep" && typeof args.glob === "string" && GIT_DIR_GLOB_RE.test(args.glob)) {
+        throw new Error(`Access blocked for protected path: ${args.glob}`);
+      }
+      if (tool.name === "find" && typeof args.pattern === "string" && GIT_DIR_GLOB_RE.test(args.pattern)) {
+        throw new Error(`Access blocked for protected path: ${args.pattern}`);
       }
       if (isMutating && targetPath) {
         snapshotBeforeMutation(ctx.cwd || cwd, targetPath);
@@ -378,6 +442,9 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
           : softTimeoutSec;
       const job = jobs.spawn(command, ctx.cwd || cwd);
       const finished = await jobs.wait(job, waitSec, ctx.signal);
+      if (ctx.signal?.aborted) {
+        return textResult("Error: bash command aborted", true);
+      }
       if (!finished) {
         return textResult(jobs.format(job), false);
       }
@@ -402,11 +469,16 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
     target: "pi_sdk",
     destructive: false,
     async execute(args, ctx) {
+      if (ctx.signal?.aborted) return textResult("Error: bash command aborted", true);
       const id = String(args.job_id ?? "");
       const job = jobs.get(id);
       if (!job) return textResult(`Error: unknown job_id ${id}`, true);
-      const waitSec = Math.min(20, Math.max(0, Number(args.wait_sec ?? 10)));
+      const rawWait = Number(args.wait_sec);
+      const waitSec = Number.isFinite(rawWait) ? Math.min(20, Math.max(0, rawWait)) : 10;
       await jobs.wait(job, waitSec, ctx.signal);
+      if (ctx.signal?.aborted) {
+        return textResult("Error: bash command aborted", true);
+      }
       return {
         ...textResult(jobs.format(job), job.done && job.exitCode !== 0 && job.exitCode !== null),
         ...(job.done ? { exitCode: job.exitCode } : {}),
@@ -458,6 +530,9 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
         const rawPaths = Array.isArray(args.paths) ? args.paths.map(String) : [];
         const paths = [...new Set(rawPaths)];
         if (paths.length === 0) return textResult("Error: paths must be a non-empty array", true);
+        if (paths.length > MAX_READ_FILES) {
+          return textResult(`Error: read_files supports at most ${MAX_READ_FILES} paths per call (received ${paths.length})`, true);
+        }
         const limit =
           typeof args.max_lines_per_file === "number" && args.max_lines_per_file > 0
             ? Math.floor(args.max_lines_per_file)
@@ -465,8 +540,14 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
 
         const textSections: string[] = [];
         const mediaBlocks: McpContentBlock[] = [];
-        const results = await Promise.all(
-          paths.map(async (p) => {
+        type ReadEntry = { p: string; text: string; media: McpContentBlock[]; failed: boolean };
+        const results: ReadEntry[] = new Array(paths.length);
+        let nextIdx = 0;
+        const worker = async () => {
+          while (true) {
+            const idx = nextIdx++;
+            if (idx >= paths.length) return;
+            const p = paths[idx]!;
             try {
               assertPathAllowed(p, ctx.cwd || cwd, opts.allowlist);
               const res = await readTool.execute(
@@ -477,12 +558,15 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
               const normalized = normalizeContentBlocks(res);
               const media = normalized.content.filter((b) => b.type !== "text");
               const text = extractText(normalized);
-              return { p, text, media, failed: Boolean(normalized.isError) };
+              results[idx] = { p, text, media, failed: Boolean(normalized.isError) };
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
-              return { p, text: `ERROR: ${redactSecrets(msg)}`, media: [] as McpContentBlock[], failed: true };
+              results[idx] = { p, text: `ERROR: ${redactSecrets(msg)}`, media: [], failed: true };
             }
-          }),
+          }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(READ_FILES_CONCURRENCY, paths.length) }, () => worker()),
         );
         let failedCount = 0;
         for (const r of results) {

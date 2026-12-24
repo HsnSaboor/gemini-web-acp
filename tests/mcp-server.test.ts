@@ -733,4 +733,279 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       hugeSrv.stop();
     }
   });
+
+  test("Wave 1 Track 3: /_peer/register hubId + port validation, /_peer/sync self-heal, peer timeout error, post-refresh/permission cancel, deduped image strip, and JSON-RPC 2.0 / 413 checks", async () => {
+    const secret = "w1-srv-secret-0123456789";
+    const cfg = defaultConfig(secret);
+    cfg.mcp.port = 0;
+    let cancelAfterRefresh = false;
+    let cancelAfterPerm = false;
+    let executedAfterCancel = false;
+    const permToolCallIds: string[] = [];
+    const seenHashes = new Set<string>();
+    const sharedImgResult = {
+      content: [
+        { type: "text" as const, text: "rendered" },
+        {
+          type: "image" as const,
+          mimeType: "image/png",
+          data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+        },
+      ],
+    };
+    let toolsList: Array<{
+      name: string;
+      description: string;
+      inputSchema: Record<string, unknown>;
+      target: "pi_sdk";
+      destructive: boolean;
+      execute: (args: Record<string, unknown>, ctx: { requestPermission?: (n: string, a: Record<string, unknown>) => Promise<boolean> }) => Promise<{ content: Array<{ type: "text" | "image"; text?: string; mimeType?: string; data?: string }> }>;
+    }> = [
+      {
+        name: "dup_img",
+        description: "returns same image",
+        inputSchema: { type: "object", properties: {} },
+        target: "pi_sdk",
+        destructive: false,
+        async execute() {
+          return sharedImgResult;
+        },
+      },
+      {
+        name: "perm_nested",
+        description: "invokes sub requestPermission",
+        inputSchema: { type: "object", properties: {} },
+        target: "pi_sdk",
+        destructive: false,
+        async execute(_a, ctx) {
+          await ctx.requestPermission?.("sub1", {});
+          await ctx.requestPermission?.("sub2", {});
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+      },
+      {
+        name: "danger_cancel",
+        description: "cancels during permission",
+        inputSchema: { type: "object", properties: {} },
+        target: "pi_sdk",
+        destructive: true,
+        async execute() {
+          executedAfterCancel = true;
+          return { content: [{ type: "text", text: "should-not-run" }] };
+        },
+      },
+    ];
+    let cancelled = false;
+    const localSess = {
+      sessionId: "sess-w1-local",
+      cwd,
+      delegationDepth: 0,
+      activeTurnUuid: null,
+      isTurnCancelledOrEnded: () => cancelled,
+      getTools: () => toolsList,
+      async refreshTools() {
+        if (cancelAfterRefresh) {
+          cancelled = true;
+        }
+        toolsList = [
+          ...toolsList,
+          {
+            name: "late_tool",
+            description: "late",
+            inputSchema: { type: "object", properties: {} },
+            target: "pi_sdk",
+            destructive: false,
+            async execute() {
+              executedAfterCancel = true;
+              return { content: [{ type: "text", text: "should-not-run" }] };
+            },
+          },
+        ];
+      },
+      async requestPermission(_name: string, _args: Record<string, unknown>, tcId?: string) {
+        if (tcId) permToolCallIds.push(tcId);
+        if (cancelAfterPerm) cancelled = true;
+        return true;
+      },
+      queueToolImage(_filePath: string, _toolName: string, hash: string) {
+        if (seenHashes.has(hash)) return false;
+        seenHashes.add(hash);
+        return true;
+      },
+    };
+    const hub = startMcpServer({
+      config: cfg.mcp,
+      getSession: (id) => (!id || id === localSess.sessionId ? localSess : null),
+      peerForwardTimeoutMs: 150,
+    });
+    // Slow peer server to test peer timeout direct JSON-RPC error (no fallback)
+    const slowPeer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/healthz") return Response.json({ ok: true });
+        await Bun.sleep(400);
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "late" }] } });
+      },
+    });
+    try {
+      // 1. /_peer/register validates port and returns hubId
+      const badPort = await fetch(`http://127.0.0.1:${hub.port}/_peer/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-gemini-acp-secret": secret },
+        body: JSON.stringify({ sessionId: "s-bad", port: 99999 }),
+      });
+      expect(badPort.status).toBe(400);
+
+      const goodReg = await fetch(`http://127.0.0.1:${hub.port}/_peer/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-gemini-acp-secret": secret },
+        body: JSON.stringify({ sessionId: "sess-slow-peer", port: slowPeer.port }),
+      });
+      expect(goodReg.status).toBe(200);
+      const regJson = (await goodReg.json()) as { ok: boolean; hubId?: string };
+      expect(regJson.ok).toBe(true);
+      expect(typeof regJson.hubId).toBe("string");
+
+      // /_peer/unregister ignores mismatched port
+      await fetch(`http://127.0.0.1:${hub.port}/_peer/unregister`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-gemini-acp-secret": secret },
+        body: JSON.stringify({ sessionId: "sess-slow-peer", port: (slowPeer.port ?? 0) + 1 }),
+      });
+
+      // 2. Peer timeout returns direct JSON-RPC error -32000 (not cross-worktree fallback)
+      const timeoutRes = await fetch(hub.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 50,
+          method: "tools/call",
+          params: { name: "read", arguments: { session_id: "sess-slow-peer" } },
+        }),
+      });
+      const timeoutJson = (await timeoutRes.json()) as { error?: { code: number; message: string } };
+      expect(timeoutJson.error?.code).toBe(-32000);
+      expect(timeoutJson.error?.message).toContain("timed out");
+
+      // /_peer/sync registers batch sessions and returns hubId
+      const syncRes = await fetch(`http://127.0.0.1:${hub.port}/_peer/sync`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-gemini-acp-secret": secret },
+        body: JSON.stringify({ port: slowPeer.port, sessionIds: ["sess-synced-1"] }),
+      });
+      expect(syncRes.status).toBe(200);
+      const syncJson = (await syncRes.json()) as { ok: boolean; hubId?: string };
+      expect(syncJson.hubId).toBe(regJson.hubId);
+
+      // 3. Deduplicated image is still stripped from wire and original result.content is NOT mutated
+      const img1 = (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 51,
+            method: "tools/call",
+            params: { name: "dup_img", arguments: { session_id: localSess.sessionId } },
+          }),
+        })
+      ).json()) as { result: { content: Array<{ type: string }> } };
+      expect(img1.result.content.some((b) => b.type === "image")).toBe(false);
+      expect(sharedImgResult.content.length).toBe(2);
+
+      const img2 = (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 52,
+            method: "tools/call",
+            params: { name: "dup_img", arguments: { session_id: localSess.sessionId } },
+          }),
+        })
+      ).json()) as { result: { content: Array<{ type: string }> } };
+      expect(img2.result.content.some((b) => b.type === "image")).toBe(false);
+
+      // 4. Nested ctx.requestPermission generates distinct sub-toolCallIds
+      await fetch(hub.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 53,
+          method: "tools/call",
+          params: { name: "perm_nested", arguments: { session_id: localSess.sessionId } },
+        }),
+      });
+      expect(permToolCallIds.length).toBe(2);
+      expect(permToolCallIds[0]).not.toBe(permToolCallIds[1]);
+
+      // 5. Post-refreshTools cancellation prevents execution
+      cancelAfterRefresh = true;
+      const postRefreshRes = (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 54,
+            method: "tools/call",
+            params: { name: "late_tool", arguments: { session_id: localSess.sessionId } },
+          }),
+        })
+      ).json()) as { result: { isError?: boolean; content: Array<{ text?: string }> } };
+      expect(postRefreshRes.result.isError).toBe(true);
+      expect(postRefreshRes.result.content[0]?.text).toContain("cancelled");
+      expect(executedAfterCancel).toBe(false);
+
+      // 6. Post-requestPermission cancellation prevents execution
+      cancelled = false;
+      cancelAfterRefresh = false;
+      cancelAfterPerm = true;
+      const postPermRes = (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 55,
+            method: "tools/call",
+            params: { name: "danger_cancel", arguments: { session_id: localSess.sessionId } },
+          }),
+        })
+      ).json()) as { result: { isError?: boolean; content: Array<{ text?: string }> } };
+      expect(postPermRes.result.isError).toBe(true);
+      expect(executedAfterCancel).toBe(false);
+
+      // 7. Missing jsonrpc:"2.0" -> 400, empty toolName -> -32602, >16MB body -> 413
+      const noJsonRpc = await fetch(hub.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: 56, method: "ping" }),
+      });
+      expect(noJsonRpc.status).toBe(400);
+
+      const emptyTool = (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 57, method: "tools/call", params: { name: "   " } }),
+        })
+      ).json()) as { error?: { code: number } };
+      expect(emptyTool.error?.code).toBe(-32602);
+
+      const tooBig = await fetch(hub.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "x".repeat(16 * 1024 * 1024 + 16),
+      });
+      expect(tooBig.status).toBe(413);
+    } finally {
+      slowPeer.stop(true);
+      hub.stop();
+    }
+  });
 });

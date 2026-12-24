@@ -2,7 +2,7 @@ import { logStderr } from "../config.ts";
 import type { BootstrapCache, WizGlobalData } from "./bootstrap.ts";
 import { computeMultiSapisidAuth, type GeminiHttpClient, type StoredCookie } from "./client.ts";
 import { encodeJSPBBase64 } from "./jspb.ts";
-import { buildModelExtensionHeader, nextReqId } from "./rpc.ts";
+import { buildModelExtensionHeader, patchCalibratedModelHeader } from "./rpc.ts";
 
 export const CHANNEL_URL = "https://geminiweb-pa.clients6.google.com/v1/processSession";
 export const CHANNEL_COMMITTED = "response_committed";
@@ -53,8 +53,9 @@ export interface ChannelRecord {
 
 export interface ChannelFrameResult {
   items: Array<{ id: number; content: unknown }>;
+  records: ChannelRecord[];
   rest: string;
-  done?: boolean;
+  done: boolean;
 }
 
 function randomInt(max: number): number {
@@ -71,7 +72,7 @@ function commas(lines: string[]): string {
   return lines.map((line) => `\r\n${line}`).join("");
 }
 
-function deepGet(value: unknown, path: number[]): unknown {
+export function deepGet(value: unknown, path: number[]): unknown {
   let cur: unknown = value;
   for (const index of path) {
     if (!Array.isArray(cur) || index < 0 || index >= cur.length) return undefined;
@@ -80,20 +81,23 @@ function deepGet(value: unknown, path: number[]): unknown {
   return cur;
 }
 
-function jspbField(container: unknown, index: number): unknown {
+export function jspbField(container: unknown, index: number): unknown {
   if (!Array.isArray(container) || container.length === 0) return undefined;
   const direct = container[index];
   if (direct !== null && direct !== undefined && !(Array.isArray(direct) && direct.length === 0)) {
-    return direct;
+    if (!(typeof direct === "object" && !Array.isArray(direct))) return direct;
   }
   const bundle = container[container.length - 1];
   if (bundle && typeof bundle === "object" && !Array.isArray(bundle)) {
-    return (bundle as Record<string, unknown>)[String(index + 1)];
+    const value = (bundle as Record<string, unknown>)[String(index + 1)];
+    if (value !== null && value !== undefined && !(Array.isArray(value) && value.length === 0)) {
+      return value;
+    }
   }
   return undefined;
 }
 
-function jspbString(container: unknown, index: number): string | null {
+export function jspbString(container: unknown, index: number): string | null {
   const value = jspbField(container, index);
   return typeof value === "string" && value.length > 0 ? value : null;
 }
@@ -165,6 +169,7 @@ export function drainChannelFrames(buffer: string): ChannelFrameResult {
   let pos = 0;
   const len = buffer.length;
   const items: Array<{ id: number; content: unknown }> = [];
+  const records: ChannelRecord[] = [];
   let done = false;
   while (pos < len) {
     while (pos < len) {
@@ -190,10 +195,9 @@ export function drainChannelFrames(buffer: string): ChannelFrameResult {
       else break;
     }
     if (pos === numStart) {
-      // If a complete non-frame line is present (not a partial ")]}'" prefix), skip it
-      // so unexpected server chatter cannot wedge the frame parser permanently.
+      // Always skip complete non-digit lines so unexpected server chatter cannot wedge the parser.
       const nl = buffer.indexOf("\n", numStart);
-      if (nl >= 0 && !")]}\'".startsWith(buffer.slice(numStart, nl).trim())) {
+      if (nl >= 0) {
         pos = nl + 1;
         continue;
       }
@@ -211,6 +215,16 @@ export function drainChannelFrames(buffer: string): ChannelFrameResult {
       }
     }
     if (bodyStart >= len) {
+      pos = numStart;
+      break;
+    }
+
+    if (buffer[bodyStart] !== "[" && buffer[bodyStart] !== "{") {
+      const nl = buffer.indexOf("\n", bodyStart);
+      if (nl >= 0) {
+        pos = nl + 1;
+        continue;
+      }
       pos = numStart;
       break;
     }
@@ -255,10 +269,11 @@ export function drainChannelFrames(buffer: string): ChannelFrameResult {
       const id = Number(rawItem[0]);
       const parsed = parseChannelContent(rawItem[1]);
       if (Number.isFinite(id)) items.push({ id, content: rawItem[1] });
+      if (parsed.records.length > 0) records.push(...parsed.records);
       if (parsed.done) done = true;
     }
   }
-  return { items, rest: pos > 0 ? buffer.slice(pos) : buffer, done };
+  return { items, records, rest: pos > 0 ? buffer.slice(pos) : buffer, done };
 }
 
 export function parseChannelFrameItems(buffer: string): {
@@ -267,15 +282,7 @@ export function parseChannelFrameItems(buffer: string): {
   rest: string;
   done: boolean;
 } {
-  const result = drainChannelFrames(buffer);
-  const records: ChannelRecord[] = [];
-  let done = Boolean(result.done);
-  for (const item of result.items) {
-    const parsed = parseChannelContent(item.content);
-    records.push(...parsed.records);
-    if (parsed.done) done = true;
-  }
-  return { records, items: result.items, rest: result.rest, done };
+  return drainChannelFrames(buffer);
 }
 
 export class ProcessSessionChannel {
@@ -308,12 +315,11 @@ export class ProcessSessionChannel {
     const auth = computeMultiSapisidAuth(cookies, "https://gemini.google.com");
     let modelHeader: unknown[] | null = null;
     if (this.params.calibrationHeader) {
-      try {
-        const parsed = JSON.parse(this.params.calibrationHeader) as unknown;
-        if (Array.isArray(parsed)) modelHeader = parsed;
-      } catch {
-        // Fall through to synthesized header.
-      }
+      modelHeader = patchCalibratedModelHeader(this.params.calibrationHeader, {
+        modelHash: this.params.modelHash,
+        modelMode: this.params.modelMode,
+        thinkingLevel: this.params.thinkingLevel,
+      });
     }
     if (!modelHeader) {
       const modelHeaderJson = buildModelExtensionHeader({
@@ -426,7 +432,7 @@ export class ProcessSessionChannel {
   }
 
   async end(signal?: AbortSignal): Promise<void> {
-    if (this.ended) return;
+    if (this.ended || !this.gsessionid || !this.sid) return;
     this.ended = true;
     try {
       await this.send([CHANNEL_END_MESSAGE], signal);
@@ -436,6 +442,7 @@ export class ProcessSessionChannel {
   }
 
   async terminate(): Promise<void> {
+    if (!this.gsessionid || !this.sid) return;
     const combined = combineSignalWithTimeout(undefined, 5_000);
     try {
       const query =
@@ -452,7 +459,7 @@ export class ProcessSessionChannel {
   }
 
   async readRecords(
-    onRecord: (record: ChannelRecord) => void | Promise<void>,
+    onRecord: (record: ChannelRecord) => boolean | void | Promise<boolean | void>,
     signal?: AbortSignal,
   ): Promise<void> {
     const idleTimeoutMs = this.params.idleTimeoutMs ?? DEFAULT_CHANNEL_IDLE_TIMEOUT_MS;
@@ -468,6 +475,7 @@ export class ProcessSessionChannel {
         `&SID=${encodeURIComponent(this.sid)}&AID=${this.aid}&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`;
       const pollController = new AbortController();
       let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      let readerDone = false;
       let timedOut = false;
       let idleTimer: ReturnType<typeof setTimeout> | null = null;
       const clearIdleTimer = () => {
@@ -519,7 +527,10 @@ export class ProcessSessionChannel {
         while (true) {
           armIdleTimer();
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            readerDone = true;
+            break;
+          }
           if (value && value.byteLength > 0) {
             receivedAnyBytes = true;
             consecutiveIdleTimeouts = 0;
@@ -533,7 +544,8 @@ export class ProcessSessionChannel {
           }
           for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
           for (const record of parsed.records) {
-            await onRecord(record);
+            const keepReading = await onRecord(record);
+            if (keepReading === false) return;
             if (record.kind === "payload") {
               const token = jspbString(record.payload, 25);
               if (token === CHANNEL_COMMITTED) await this.end(signal);
@@ -541,6 +553,7 @@ export class ProcessSessionChannel {
           }
           if (parsed.done) return;
         }
+        buffer += decoder.decode();
         if (buffer.trim()) {
           const parsed = parseChannelFrameItems(buffer);
           if (parsed.items.length > 0 || parsed.records.length > 0) {
@@ -548,7 +561,14 @@ export class ProcessSessionChannel {
             consecutiveIdleTimeouts = 0;
           }
           for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
-          for (const record of parsed.records) await onRecord(record);
+          for (const record of parsed.records) {
+            const keepReading = await onRecord(record);
+            if (keepReading === false) return;
+            if (record.kind === "payload") {
+              const token = jspbString(record.payload, 25);
+              if (token === CHANNEL_COMMITTED) await this.end(signal);
+            }
+          }
           if (parsed.done) return;
         }
       } catch (err) {
@@ -558,6 +578,9 @@ export class ProcessSessionChannel {
         if (!timedOut) throw err;
       } finally {
         clearIdleTimer();
+        if (activeReader && !readerDone) {
+          void activeReader.cancel().catch(() => {});
+        }
         activeReader = null;
         if (signal) signal.removeEventListener("abort", onAbort);
       }

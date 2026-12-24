@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadPiExtensions } from "../src/mcp/extensions.ts";
-import { assertPathAllowed, isProtectedPath, redactSecrets, SNAPSHOT_DIR, snapshotBeforeMutation } from "../src/mcp/guard.ts";
+import { assertPathAllowed, getSnapshotDir, isProtectedPath, redactSecrets, SNAPSHOT_DIR, snapshotBeforeMutation } from "../src/mcp/guard.ts";
 import { createPiBridge } from "../src/mcp/pi-bridge.ts";
 import { T3McpProxy } from "../src/mcp/t3-proxy.ts";
 
@@ -51,8 +51,10 @@ describe("pi-bridge & guard", () => {
         { path: "a.txt", edits: [{ oldText: "alpha line 1", newText: "ALPHA UPDATED" }] },
         ctx,
       );
-      expect(existsSync(join(cwd, SNAPSHOT_DIR))).toBe(true);
-      expect(readdirSync(join(cwd, SNAPSHOT_DIR)).length).toBeGreaterThan(0);
+      // Snapshots live under tmpdir() keyed by repo hash so repo git status is never dirtied.
+      expect(existsSync(join(cwd, SNAPSHOT_DIR))).toBe(false);
+      expect(existsSync(getSnapshotDir(cwd))).toBe(true);
+      expect(readdirSync(getSnapshotDir(cwd)).length).toBeGreaterThan(0);
 
       const batchTool = bridge.tools.find((t) => t.name === "read_files")!;
       const png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
@@ -128,7 +130,7 @@ describe("pi-bridge & guard", () => {
     expect(res.content[1]?.type).toBe("image");
     expect(res.content[1]?.mimeType).toBe("image/png");
 
-    // Snapshot retention bounds .gemini-acp-snapshots to maxSnapshots files.
+    // Snapshot retention bounds tmpdir snapshot dir to maxSnapshots files without dirtying repo.
     const snapCwd = mkdtempSync(join(tmpdir(), "gemini-acp-snap-"));
     try {
       writeFileSync(join(snapCwd, "f.txt"), "v1");
@@ -136,9 +138,11 @@ describe("pi-bridge & guard", () => {
         snapshotBeforeMutation(snapCwd, "f.txt", 3);
         await Bun.sleep(2);
       }
-      expect(readdirSync(join(snapCwd, SNAPSHOT_DIR)).length).toBeLessThanOrEqual(3);
+      expect(existsSync(join(snapCwd, SNAPSHOT_DIR))).toBe(false);
+      expect(readdirSync(getSnapshotDir(snapCwd)).length).toBeLessThanOrEqual(3);
     } finally {
       rmSync(snapCwd, { recursive: true, force: true });
+      rmSync(getSnapshotDir(snapCwd), { recursive: true, force: true });
     }
   });
 

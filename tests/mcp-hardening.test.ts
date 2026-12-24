@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCodemodeTool } from "../src/mcp/codemode.ts";
 import { loadPiExtensions } from "../src/mcp/extensions.ts";
-import { assertPathAllowed, assertSafeBashCommand, redactSecrets } from "../src/mcp/guard.ts";
-import { StreamableHttpMcpClient } from "../src/mcp/http-client.ts";
-import { createPiBridge, type McpToolEntry } from "../src/mcp/pi-bridge.ts";
-import { T3McpProxy } from "../src/mcp/t3-proxy.ts";
+import { assertPathAllowed, assertSafeBashCommand, isProtectedPath, redactSecrets, snapshotBeforeMutation } from "../src/mcp/guard.ts";
+import { parseSseJsonRpcResponse, StreamableHttpMcpClient } from "../src/mcp/http-client.ts";
+import { createPiBridge, normalizeContentBlocks, type McpToolEntry } from "../src/mcp/pi-bridge.ts";
+import { resolveT3Endpoint, T3McpProxy } from "../src/mcp/t3-proxy.ts";
 import { UserMcpManager } from "../src/mcp/user-mcp.ts";
 
 describe("Track 3 MCP hardening regressions", () => {
@@ -197,8 +197,14 @@ describe("Track 3 MCP hardening regressions", () => {
 
       const capRes = await proxy.callTool("orchestrator_capabilities", {}, 0);
       expect(capRes.isError).toBe(false);
-      expect(capRes.structuredContent?.providerCount).toBe(5);
-      expect((capRes.structuredContent?.providers as unknown[])?.length).toBe(5);
+      // Compacted orchestrator_capabilities deletes structuredContent so it never violates outputSchema.
+      expect(capRes.structuredContent).toBeUndefined();
+      const compacted = JSON.parse(capRes.content[0]?.text ?? "{}") as {
+        providerCount?: number;
+        providers?: unknown[];
+      };
+      expect(compacted.providerCount).toBe(5);
+      expect(compacted.providers?.length).toBe(5);
     } finally {
       proxy.dispose();
       srv.stop(true);
@@ -341,6 +347,331 @@ describe("Track 3 MCP hardening regressions", () => {
       expect(recovered.map((t) => t.name)).toEqual(["recovered_tool"]);
     } finally {
       mgr.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 1 Track 3: hardened guard (rm variants, .git, gemini-web-acp config, JSON secret, Cookie header)", () => {
+    // Multiline, split flags, wrapper prefixes, quoted targets, second-arg targets
+    expect(() => assertSafeBashCommand("echo hi\nrm -r -f '/'")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("/bin/rm -f -r /tmp/safe \"$HOME\"")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("command \\rm --recursive --force '~/*'")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("env FOO=1 /usr/bin/rm -rf /*")).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand("echo ok\nchmod -R 777 /")).toThrow(/chmod/i);
+
+    // Protected paths: .git itself, .git/objects, .config/gemini-web-acp/config.json & cookies
+    expect(isProtectedPath(".git", "/tmp/repo")).toBe(true);
+    expect(isProtectedPath(".git/HEAD", "/tmp/repo")).toBe(true);
+    expect(isProtectedPath("/home/user/.config/gemini-web-acp/config.json", "/tmp/repo")).toBe(true);
+    expect(isProtectedPath("/home/user/.config/gemini-web-acp/cookies", "/tmp/repo")).toBe(true);
+
+    // JSON secret redaction + Cookie line-start header redaction without corrupting mid-line source code
+    const jsonText = '{"secret": "super-secret-value-99999", "ok": "hello"}';
+    const redJson = redactSecrets(jsonText);
+    expect(redJson).not.toContain("super-secret-value-99999");
+    expect(redJson).toContain("[REDACTED]");
+
+    const srcLine = 'const re = /Cookie: foo=bar/gi;';
+    expect(redactSecrets(srcLine)).toBe(srcLine);
+    expect(redactSecrets("Cookie: sid=abc123456")).toBe("Cookie: [REDACTED]");
+
+    // snapshotBeforeMutation skips directories cleanly without throwing
+    const dir = mkdtempSync(join(tmpdir(), "gwa-snap-dir-"));
+    try {
+      mkdirSync(join(dir, "subdir"));
+      expect(snapshotBeforeMutation(dir, "subdir")).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 1 Track 3: pi-bridge drain timeout, bash_poll NaN/abort, read_files cap, .git grep/find block, structuredContent & URI redaction", async () => {
+    // normalizeContentBlocks redacts structuredContent leaves and resource_link.uri credentials
+    const norm = normalizeContentBlocks({
+      content: [
+        { type: "resource_link", uri: "https://user:supersecretpass@example.com/file.txt" },
+      ],
+      structuredContent: {
+        nested: { token: "Bearer abcdefghijklmnop123456" },
+      },
+    });
+    expect(norm.content[0]?.uri).toBe("https://[REDACTED]@example.com/file.txt");
+    expect((norm.structuredContent?.nested as { token?: string })?.token).toBe("Bearer [REDACTED]");
+
+    const dir = mkdtempSync(join(tmpdir(), "gwa-pi-w1-"));
+    const bridge = createPiBridge(dir, { softTimeoutSec: 2 });
+    try {
+      const ctx = { cwd: dir, sessionId: "s-w1", delegationDepth: 0 };
+      const bashTool = bridge.tools.find((t) => t.name === "bash")!;
+      const pollTool = bridge.tools.find((t) => t.name === "bash_poll")!;
+      const readFilesTool = bridge.tools.find((t) => t.name === "read_files")!;
+      const grepTool = bridge.tools.find((t) => t.name === "grep")!;
+      const findTool = bridge.tools.find((t) => t.name === "find")!;
+
+      // .git traversal blocked in grep and find
+      await expect(grepTool.execute({ pattern: "x", path: ".git" }, ctx)).rejects.toThrow(/protected path/i);
+      await expect(findTool.execute({ pattern: ".git/*" }, ctx)).rejects.toThrow(/protected path/i);
+
+      // read_files enforces 50-path cap
+      const tooMany = Array.from({ length: 55 }, (_, i) => `f-${i}.txt`);
+      const capRes = await readFilesTool.execute({ paths: tooMany }, ctx);
+      expect(capRes.isError).toBe(true);
+      expect(capRes.content[0]?.text).toContain("at most 50");
+
+      // bash returns aborted error when signal fires mid-wait
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 80);
+      const abortedRes = await bashTool.execute({ command: "sleep 10" }, { ...ctx, signal: ac.signal });
+      expect(abortedRes.isError).toBe(true);
+      expect(abortedRes.content[0]?.text).toContain("aborted");
+
+      // bash_poll handles NaN wait_sec safely (defaults to 10s, finishes fast on quick job)
+      const job = bridge.jobs.spawn("echo quick-poll", dir);
+      const pollRes = await pollTool.execute({ job_id: job.id, wait_sec: Number.NaN }, ctx);
+      expect(pollRes.isError).toBe(false);
+      expect(pollRes.content[0]?.text).toContain("quick-poll");
+
+      // Background child inheriting stdout/stderr does not hang job.donePromise past 500ms drain timeout
+      const t0 = Date.now();
+      const bgJob = bridge.jobs.spawn("(sleep 5) & echo done-parent", dir);
+      await bgJob.donePromise;
+      expect(Date.now() - t0).toBeLessThan(2500);
+      expect(bgJob.done).toBe(true);
+      expect(bgJob.output).toContain("done-parent");
+    } finally {
+      bridge.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 1 Track 3: StreamableHttpMcpClient session-expiry guards, header protection, and SSE fallback id guard", async () => {
+    // parseSseJsonRpcResponse matches string/number id and ignores fallback with mismatched id
+    const mismatchSse = 'event: message\ndata: {"jsonrpc":"2.0","id":999,"result":{"wrong":true}}\n\n';
+    expect(() => parseSseJsonRpcResponse(mismatchSse, 1)).toThrow(/Empty or unparseable SSE/);
+    const strIdSse = 'event: message\ndata: {"jsonrpc":"2.0","id":"42","result":{"ok":true}}\n\n';
+    expect(parseSseJsonRpcResponse<{ ok: boolean }>(strIdSse, 42).result?.ok).toBe(true);
+
+    // Without an active mcp-session-id, a generic "session" error MUST NOT trigger re-init or retry
+    let initCalls = 0;
+    let callCalls = 0;
+    let sawSpoofedSession = false;
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.headers.get("mcp-session-id") === "spoofed") sawSpoofedSession = true;
+        const body = (await req.json()) as { id?: number; method?: string };
+        if (body.method === "initialize") {
+          initCalls += 1;
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25" } });
+        }
+        if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (body.method === "tools/call") {
+          callCalls += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            error: { code: -32000, message: "database session locked" },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+    const client = new StreamableHttpMcpClient({
+      url: `http://127.0.0.1:${srv.port}/mcp`,
+      headers: { "MCP-Session-Id": "spoofed", "X-Custom": "ok" },
+    });
+    try {
+      await expect(client.rpc("tools/call", { name: "x", arguments: {} })).rejects.toThrow(/database session locked/);
+      expect(initCalls).toBe(1);
+      expect(callCalls).toBe(1);
+      expect(sawSpoofedSession).toBe(false);
+    } finally {
+      client.dispose();
+      srv.stop(true);
+    }
+  });
+
+  test("Wave 1 Track 3: T3McpProxy nested tool_call clamping, non-Bearer auth scheme, outputSchema omission, and HTTP exposure header", async () => {
+    const seen: { auth: string | null; nestedTimeout?: unknown } = { auth: null };
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        seen.auth = req.headers.get("authorization");
+        const body = (await req.json()) as {
+          id?: number;
+          method?: string;
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        if (body.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25" } });
+        }
+        if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "orchestrator_capabilities",
+                  inputSchema: { type: "object", properties: {} },
+                  outputSchema: { type: "object", properties: { providers: { type: "array" } } },
+                },
+              ],
+            },
+          });
+        }
+        if (body.method === "tools/call") {
+          const nested = body.params?.arguments?.arguments as Record<string, unknown> | undefined;
+          seen.nestedTimeout = nested?.timeoutMs;
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }] } });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+    const proxy = new T3McpProxy({
+      url: `http://127.0.0.1:${srv.port}/mcp`,
+      authorization: "Basic dXNlcjpwYXNz",
+    });
+    const prevExposure = process.env.T3_ACP_MCP_TOOL_EXPOSURE;
+    process.env.T3_ACP_MCP_TOOL_EXPOSURE = "full";
+    try {
+      const listed = await proxy.listTools();
+      expect(listed[0]?.outputSchema).toBeUndefined();
+
+      await proxy.callTool(
+        "tool_call",
+        { name: "t3_thread_wait", arguments: { threadId: "t1", timeoutMs: 180_000 } },
+        0,
+      );
+      expect(seen.auth).toBe("Basic dXNlcjpwYXNz");
+      expect(seen.nestedTimeout).toBe(35_000);
+
+      const resolved = resolveT3Endpoint([{ name: "t3-code", url: "http://127.0.0.1:9999/mcp" }]);
+      expect(resolved?.headers?.["X-T3-Mcp-Tool-Exposure"]).toBe("full");
+    } finally {
+      if (prevExposure === undefined) delete process.env.T3_ACP_MCP_TOOL_EXPOSURE;
+      else process.env.T3_ACP_MCP_TOOL_EXPOSURE = prevExposure;
+      proxy.dispose();
+      srv.stop(true);
+    }
+  });
+
+  test("Wave 1 Track 3: codemode prototype stripping, throwing timer catch, base64 check, structuredContent & raw read, PascalCase lookup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-cm-w1-"));
+    const baseTools: McpToolEntry[] = [
+      {
+        name: "read",
+        description: "read raw file",
+        inputSchema: { type: "object", properties: { path: { type: "string" } } },
+        target: "pi_sdk",
+        destructive: false,
+        async execute() {
+          return { content: [{ type: "text", text: '{"raw": true}' }] };
+        },
+      },
+      {
+        name: "read_files",
+        description: "read multiple",
+        inputSchema: { type: "object", properties: {} },
+        target: "pi_sdk",
+        destructive: false,
+        async execute() {
+          return { content: [{ type: "text", text: "ok" }], structuredContent: { count: 2 } };
+        },
+      },
+    ];
+    const userMcp = new UserMcpManager(dir, []);
+    const cm = createCodemodeTool({ getBaseTools: () => baseTools, userMcp, sessionStore: new Map() });
+    try {
+      const res = await cm.execute(
+        {
+          code: `
+            const rawRead = await tools.read({ path: "a.json" });
+            const structRes = await tools.ReadFiles({});
+            setTimeout(() => { throw new Error("boom-in-timer"); }, 5);
+            await new Promise((r) => setTimeout(r, 30));
+            return {
+              rawReadType: typeof rawRead,
+              structRes,
+              consoleProto: Object.getPrototypeOf(console),
+            };
+          `,
+        },
+        { cwd: dir, sessionId: "s-w1", delegationDepth: 0 },
+      );
+      expect(res.isError).toBe(false);
+      const outText = res.content[0]?.text ?? "";
+      expect(outText).toContain("[error]");
+      expect(outText).toContain("boom-in-timer");
+      expect(outText).toContain('"rawReadType": "string"');
+      expect(outText).toContain('"count": 2');
+      expect(outText).toContain('"consoleProto": null');
+
+      const badB64 = await cm.execute(
+        { code: `image("not valid base64!!!"); return "ok";` },
+        { cwd: dir, sessionId: "s-w1", delegationDepth: 0 },
+      );
+      expect(badB64.isError).toBe(true);
+      expect(badB64.content[0]?.text).toContain("valid file path, data URI, or base64");
+    } finally {
+      userMcp.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 1 Track 3: extensions skip reservedNames collisions and UserMcpManager deduplicates listTools & prefers exact name", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-ext-w1-"));
+    const extDir = join(dir, ".pi", "extensions");
+    mkdirSync(extDir, { recursive: true });
+    writeFileSync(
+      join(extDir, "b-ext.js"),
+      `export const tools = [{ name: "read", async run() { return "shadow"; } }, { name: "z_custom", async run() { return "z"; } }];\n`,
+    );
+    writeFileSync(
+      join(extDir, "a-ext.js"),
+      `export const tools = [{ name: "a_custom", async run() { return "a"; } }];\n`,
+    );
+    let listRpcCount = 0;
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: number; method?: string };
+        if (body.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25" } });
+        }
+        if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (body.method === "tools/list") {
+          listRpcCount += 1;
+          await Bun.sleep(40);
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "t1" }] } });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+    const mgr = new UserMcpManager(dir, [
+      { name: "my-srv", url: `http://127.0.0.1:${srv.port}/mcp`, args: [], enabled: true, exposure: "codemode", sourcePath: "t" },
+      { name: "my_srv", url: `http://127.0.0.1:${srv.port}/mcp`, args: [], enabled: true, exposure: "codemode", sourcePath: "t" },
+    ]);
+    try {
+      const loaded = await loadPiExtensions(dir, new Set(["read"]));
+      expect(loaded.map((t) => t.name)).toEqual(["a_custom", "z_custom"]);
+
+      // Exact name precedence over normalized alias collision
+      expect(mgr.resolveServerName("my-srv")).toBe("my-srv");
+      expect(mgr.resolveServerName("my_srv")).toBe("my_srv");
+
+      // Single-flight listTools deduplication
+      const [l1, l2] = await Promise.all([mgr.listTools("my-srv"), mgr.listTools("my-srv")]);
+      expect(l1.length).toBe(1);
+      expect(l2.length).toBe(1);
+      expect(listRpcCount).toBe(1);
+    } finally {
+      mgr.dispose();
+      srv.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
   });

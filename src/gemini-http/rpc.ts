@@ -6,6 +6,7 @@ export interface BatchExecuteFrame {
   rpcId: string;
   payloadJson: string | null;
   parsed: unknown;
+  errorCode?: number | null;
 }
 
 export interface ParsedUsageWindow {
@@ -52,13 +53,31 @@ export const ACCOUNT_STATUS_REASONS: Record<number, string> = {
   1060: "Gemini is unavailable in this country or region",
 };
 
-const THINKING_LEVEL_SLOT: Record<ThinkingLevel, number> = {
+export const THINKING_LEVEL_SLOT: Record<ThinkingLevel, number> = {
   low: 1,
   medium: 4,
   high: 2,
 };
 
 const CLIENT_FEATURES = [4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41, 43, 52];
+
+export function patchCalibratedModelHeader(
+  rawHeaderJson: string,
+  params: { modelHash: string; modelMode: number; thinkingLevel: ThinkingLevel },
+): unknown[] | null {
+  try {
+    const parsed = JSON.parse(rawHeaderJson) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const patched = [...parsed];
+    while (patched.length <= 15) patched.push(null);
+    patched[4] = params.modelHash;
+    patched[14] = params.modelMode;
+    patched[15] = THINKING_LEVEL_SLOT[params.thinkingLevel] ?? 2;
+    return patched;
+  } catch {
+    return null;
+  }
+}
 
 export function buildModelExtensionHeader(params: {
   modelHash: string;
@@ -153,6 +172,8 @@ export function parseBatchexecuteResponse(rawText: string): BatchExecuteFrame[] 
       if (!Array.isArray(item) || item[0] !== "wrb.fr") continue;
       const rpcId = typeof item[1] === "string" ? item[1] : "";
       const payloadJson = typeof item[2] === "string" ? item[2] : null;
+      const errorCode =
+        Array.isArray(item[5]) && typeof item[5][0] === "number" ? item[5][0] : null;
       let parsed: unknown = null;
       if (payloadJson) {
         try {
@@ -161,7 +182,7 @@ export function parseBatchexecuteResponse(rawText: string): BatchExecuteFrame[] 
           parsed = null;
         }
       }
-      frames.push({ rpcId, payloadJson, parsed });
+      frames.push({ rpcId, payloadJson, parsed, errorCode });
     }
   }
   return frames;
@@ -170,10 +191,13 @@ export function parseBatchexecuteResponse(rawText: string): BatchExecuteFrame[] 
 // Live jSf9Qc payload shape:
 // [tierCode, [[remainingUnits, usedFraction, windowCode, [[resetEpochSec, resetNanos]], null, null, totalUnits], ...], isLimited]
 export function parseUsageRpcPayload(rawInnerJson: string): ParsedUsageResult {
-  const parsed = JSON.parse(rawInnerJson) as unknown[];
-  const tierCode = typeof parsed?.[0] === "number" ? parsed[0] : null;
-  const rows = Array.isArray(parsed?.[1]) ? (parsed[1] as unknown[]) : [];
-  const isLimited = Boolean(parsed?.[2]);
+  const parsed = JSON.parse(rawInnerJson) as unknown;
+  if (!Array.isArray(parsed)) {
+    return { tierCode: null, isLimited: false, windows: [], rawJson: rawInnerJson };
+  }
+  const tierCode = typeof parsed[0] === "number" ? parsed[0] : null;
+  const rows = Array.isArray(parsed[1]) ? (parsed[1] as unknown[]) : [];
+  const isLimited = Boolean(parsed[2]);
   const windows: ParsedUsageWindow[] = [];
 
   for (const entry of rows) {
@@ -219,8 +243,11 @@ export function parseUsageRpcPayload(rawInnerJson: string): ParsedUsageResult {
 }
 
 export function parseModelCatalogFull(rawInnerJson: string): ModelCatalogFullResult {
-  const parsed = JSON.parse(rawInnerJson) as unknown[];
-  const list = Array.isArray(parsed?.[15]) ? (parsed[15] as unknown[]) : [];
+  const parsed = JSON.parse(rawInnerJson) as unknown;
+  if (!Array.isArray(parsed)) {
+    return { models: [], accountStatusCode: null, accountStatusReason: null, tierCode: null };
+  }
+  const list = Array.isArray(parsed[15]) ? (parsed[15] as unknown[]) : [];
   const models: ModelCatalogEntry[] = [];
   for (const item of list) {
     if (!Array.isArray(item)) continue;
@@ -266,10 +293,6 @@ export function parseModelCatalogFull(rawInnerJson: string): ModelCatalogFullRes
   }
 
   return { models, accountStatusCode, accountStatusReason, tierCode };
-}
-
-export function parseModelCatalogPayload(rawInnerJson: string): ModelCatalogEntry[] {
-  return parseModelCatalogFull(rawInnerJson).models;
 }
 
 export function parseAccountPrefsPayload(rawInnerJson: string): AccountPrefsResult {
@@ -357,8 +380,13 @@ export async function callBatchExecute(params: {
   let wiz = params.wiz ?? (await params.bootstrap.get(params.account));
   let { res, text } = await executeOnce(wiz);
 
-  // Refresh stale SNlM0e/f.sid/bl on 401/403 (when caller didn't pin wiz), or retry once on transient 502/503/504.
+  // Refresh stale cookies + SNlM0e/f.sid/bl on 401/403 (when caller didn't pin wiz), or retry once on transient 502/503/504.
   if (!res.ok && (res.status === 401 || res.status === 403) && !params.wiz) {
+    try {
+      await params.client.rotateCookies(params.account.profile);
+    } catch {
+      // best effort
+    }
     params.bootstrap.invalidate(params.account);
     wiz = await params.bootstrap.get(params.account, true);
     ({ res, text } = await executeOnce(wiz));
@@ -373,7 +401,10 @@ export async function callBatchExecute(params: {
   const frames = parseBatchexecuteResponse(text);
   const frame = frames.find((f) => f.rpcId === params.rpcId) ?? frames[0];
   if (!frame || !frame.payloadJson) {
-    throw new Error(`batchexecute ${params.rpcId} returned empty payload for ${params.account.id}`);
+    const codeSuffix = frame?.errorCode !== null && frame?.errorCode !== undefined
+      ? ` (errorCode=${frame.errorCode})`
+      : "";
+    throw new Error(`batchexecute ${params.rpcId} returned empty payload${codeSuffix} for ${params.account.id}`);
   }
   return frame;
 }
@@ -392,52 +423,4 @@ export async function fetchAccountUsage(
     sourcePath: `/u/${account.user_index}/usage`,
   });
   return parseUsageRpcPayload(frame.payloadJson!);
-}
-
-export async function fetchModelCatalog(
-  client: GeminiHttpClient,
-  bootstrap: BootstrapCache,
-  account: Pick<AccountEntry, "id" | "profile" | "user_index">,
-): Promise<ModelCatalogEntry[]> {
-  const frame = await callBatchExecute({
-    client,
-    bootstrap,
-    account,
-    rpcId: "otAQ7b",
-    reqPayloadJson: "[1]",
-    sourcePath: `/u/${account.user_index}/app`,
-  });
-  return parseModelCatalogPayload(frame.payloadJson!);
-}
-
-export async function fetchAccountPrefs(
-  client: GeminiHttpClient,
-  bootstrap: BootstrapCache,
-  account: Pick<AccountEntry, "id" | "profile" | "user_index">,
-): Promise<AccountPrefsResult> {
-  const frame = await callBatchExecute({
-    client,
-    bootstrap,
-    account,
-    rpcId: "ESY5D",
-    reqPayloadJson: "[]",
-    sourcePath: `/u/${account.user_index}/app`,
-  });
-  return parseAccountPrefsPayload(frame.payloadJson!);
-}
-
-export async function fetchUsageWarnings(
-  client: GeminiHttpClient,
-  bootstrap: BootstrapCache,
-  account: Pick<AccountEntry, "id" | "profile" | "user_index">,
-): Promise<string[]> {
-  const frame = await callBatchExecute({
-    client,
-    bootstrap,
-    account,
-    rpcId: "GPRiHf",
-    reqPayloadJson: "[]",
-    sourcePath: `/u/${account.user_index}/app`,
-  });
-  return parseWarningsPayload(frame.payloadJson!);
 }

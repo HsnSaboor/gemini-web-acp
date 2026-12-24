@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
+import pkg from "../package.json";
 import { AcpServer } from "./acp/server.ts";
 import { SessionContext } from "./acp/session.ts";
 import { exportArdiaCookies, readArdiaDevtoolsUrl } from "./browser/ardia-fallback.ts";
@@ -27,7 +28,7 @@ import {
   formatWindowStats,
 } from "./telemetry/cli-report.ts";
 import { TelemetryDB } from "./telemetry/db.ts";
-import { countTokens } from "./telemetry/tokenizer.ts";
+import { countTokens, getActiveTokenizerId } from "./telemetry/tokenizer.ts";
 
 function parseFlag(args: string[], name: string): string | undefined {
   const prefix = `${name}=`;
@@ -44,6 +45,66 @@ function parseFlag(args: string[], name: string): string | undefined {
     }
   }
   return undefined;
+}
+
+function hasFlagOrAssigned(args: string[], name: string): boolean {
+  const prefix = `${name}=`;
+  return args.some((a) => a === name || a.startsWith(prefix));
+}
+
+function parseFormatFlag<T extends string>(
+  args: string[],
+  allowed: readonly T[],
+  defaultValue: T,
+): T {
+  if (!hasFlagOrAssigned(args, "--format")) return defaultValue;
+  const raw = parseFlag(args, "--format")?.trim().toLowerCase();
+  if (!raw || !(allowed as readonly string[]).includes(raw)) {
+    console.error(
+      `Invalid --format value: ${raw ?? "(empty)"} (expected one of: ${allowed.join(", ")})`,
+    );
+    process.exit(1);
+  }
+  return raw as T;
+}
+
+function parseWindowHoursFlag(args: string[]): number | undefined {
+  if (!hasFlagOrAssigned(args, "--window")) return undefined;
+  const raw = parseFlag(args, "--window")?.trim();
+  if (!raw || !/^\d+h?$/i.test(raw)) {
+    console.error(`Invalid --window value: ${raw ?? "(empty)"} (expected positive hours like 5 or 5h)`);
+    process.exit(1);
+  }
+  const hours = Number(raw.replace(/h$/i, ""));
+  if (!Number.isInteger(hours) || hours < 1 || hours > 168) {
+    console.error(`Invalid --window value: ${raw} (expected integer hours between 1 and 168)`);
+    process.exit(1);
+  }
+  return hours;
+}
+
+const TZ_ALIASES: Record<string, string> = {
+  PKT: "Asia/Karachi",
+  UTC: "UTC",
+  GMT: "UTC",
+};
+
+function parseTimeZoneFlag(args: string[]): string {
+  const defaultTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  if (!hasFlagOrAssigned(args, "--tz")) return defaultTz;
+  const raw = parseFlag(args, "--tz")?.trim();
+  if (!raw) {
+    console.error("Invalid --tz value: (empty) (expected IANA timezone, PKT, or UTC)");
+    process.exit(1);
+  }
+  const resolved = TZ_ALIASES[raw.toUpperCase()] ?? raw;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: resolved });
+    return resolved;
+  } catch {
+    console.error(`Invalid --tz value: ${raw} (expected valid IANA timezone, PKT, or UTC)`);
+    process.exit(1);
+  }
 }
 
 function hasFlag(args: string[], name: string): boolean {
@@ -137,18 +198,8 @@ async function runAcp(): Promise<void> {
     telemetry.close();
   };
 
-  // Detect on-disk binary upgrades and exit cleanly once completely idle (2 consecutive ticks).
-  stopBinaryWatcher = startBinaryUpgradeWatcher(
-    "acp",
-    () => Boolean(acpServer?.isIdle()) && !mcpServer.hasInFlightRequests(),
-    () => {
-      cleanup();
-      process.exit(0);
-    },
-  );
-
   let shuttingDown = false;
-  const onSignal = () => {
+  const beginShutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
     void (acpServer ? acpServer.shutdown(2000) : Promise.resolve())
@@ -158,8 +209,16 @@ async function runAcp(): Promise<void> {
         process.exit(0);
       });
   };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+
+  // Detect on-disk binary upgrades and exit cleanly once completely idle (2 consecutive ticks).
+  stopBinaryWatcher = startBinaryUpgradeWatcher(
+    "acp",
+    () => Boolean(acpServer?.isIdle()) && !mcpServer.hasInFlightRequests(),
+    beginShutdown,
+  );
+
+  process.once("SIGINT", beginShutdown);
+  process.once("SIGTERM", beginShutdown);
 
   try {
     await acpServer.startStdio();
@@ -227,11 +286,11 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
 async function runUsage(args: string[]): Promise<void> {
   const config = loadConfig();
   const accounts = loadAccounts();
-  const telemetry = new TelemetryDB(config.telemetry.db_path);
   const account = parseFlag(args, "--account");
   const live = hasFlag(args, "--live") || hasFlag(args, "--refresh");
-  const fmtRaw = (parseFlag(args, "--format") ?? "table").toLowerCase();
-  const fmt: "table" | "json" | "md" = fmtRaw === "json" ? "json" : fmtRaw === "md" ? "md" : "table";
+  const fmt = parseFormatFlag(args, ["table", "md", "json"] as const, "table");
+  const tz = parseTimeZoneFlag(args);
+  const telemetry = new TelemetryDB(config.telemetry.db_path);
   try {
     if (live) {
       const httpClient = new GeminiHttpClient({ cookiesDir: config.gemini_http.cookies_dir });
@@ -244,7 +303,7 @@ async function runUsage(args: string[]): Promise<void> {
         pool.dispose();
       }
     }
-    console.log(formatAccountUsage(telemetry.getAccountUsageSummaries(accounts, account), fmt));
+    console.log(formatAccountUsage(telemetry.getAccountUsageSummaries(accounts, account), fmt, tz));
   } finally {
     telemetry.close();
   }
@@ -288,9 +347,8 @@ async function runCalibrateDevmode(args: string[]): Promise<void> {
 function runAccounts(args: string[]): void {
   const config = loadConfig();
   const accounts = loadAccounts();
+  const fmt = parseFormatFlag(args, ["table", "json"] as const, "table");
   const telemetry = new TelemetryDB(config.telemetry.db_path);
-  const fmt: "table" | "json" =
-    (parseFlag(args, "--format") ?? "table").toLowerCase() === "json" ? "json" : "table";
   try {
     console.log(formatAccountsList(telemetry.getAccountUsageSummaries(accounts), fmt));
   } finally {
@@ -300,10 +358,9 @@ function runAccounts(args: string[]): void {
 
 function runSessions(args: string[]): void {
   const config = loadConfig();
-  const telemetry = new TelemetryDB(config.telemetry.db_path);
   const cwd = parseFlag(args, "--cwd");
-  const fmt: "table" | "json" =
-    (parseFlag(args, "--format") ?? "table").toLowerCase() === "json" ? "json" : "table";
+  const fmt = parseFormatFlag(args, ["table", "json"] as const, "table");
+  const telemetry = new TelemetryDB(config.telemetry.db_path);
   try {
     console.log(formatSessionsList(telemetry.listSessions(cwd), fmt));
   } finally {
@@ -313,17 +370,17 @@ function runSessions(args: string[]): void {
 
 function runStats(args: string[]): void {
   const config = loadConfig();
-  const telemetry = new TelemetryDB(config.telemetry.db_path);
   const account = parseFlag(args, "--account");
-  const windowArg = parseFlag(args, "--window");
-  const fmt = (parseFlag(args, "--format") ?? "table").toLowerCase();
+  const windowHours = parseWindowHoursFlag(args);
+  const fmt = parseFormatFlag(args, ["table", "json"] as const, "table");
+  const tz = parseTimeZoneFlag(args);
+  const telemetry = new TelemetryDB(config.telemetry.db_path);
   try {
-    if (windowArg) {
-      const hours = Number(windowArg.replace(/h$/i, "")) || 5;
-      const rows = telemetry.getWindowStats(account, hours);
+    if (windowHours !== undefined) {
+      const rows = telemetry.getWindowStats(account, windowHours, tz);
       console.log(fmt === "json" ? JSON.stringify(rows, null, 2) : formatWindowStats(rows));
     } else {
-      const rows = telemetry.getDailyStats(account);
+      const rows = telemetry.getDailyStats(account, tz);
       console.log(fmt === "json" ? JSON.stringify(rows, null, 2) : formatDailyStats(rows));
     }
   } finally {
@@ -333,11 +390,36 @@ function runStats(args: string[]): void {
 
 function runExport(args: string[]): void {
   const config = loadConfig();
-  const telemetry = new TelemetryDB(config.telemetry.db_path);
   const account = parseFlag(args, "--account");
-  const fmt = (parseFlag(args, "--format") ?? "csv").toLowerCase() === "json" ? "json" : "csv";
+  const fmt = parseFormatFlag(args, ["csv", "json"] as const, "csv");
+  const telemetry = new TelemetryDB(config.telemetry.db_path);
   try {
     console.log(formatExport(telemetry.getExportRows(account), fmt));
+  } finally {
+    telemetry.close();
+  }
+}
+
+function runTelemetry(args: string[]): void {
+  const [sub = ""] = args;
+  if (sub !== "backfill") {
+    console.error(`Unknown telemetry subcommand: ${sub || "(none)"} (expected: backfill)`);
+    process.exit(1);
+  }
+  const config = loadConfig();
+  const accounts = loadAccounts();
+  const accountsMap = new Map<string, { billing_kind?: string }>();
+  for (const a of accounts) {
+    accountsMap.set(a.id, {
+      billing_kind: a.billing_kind ?? (a.tier === "free" ? "free" : "paid_pro"),
+    });
+  }
+  const telemetry = new TelemetryDB(config.telemetry.db_path);
+  try {
+    const res = telemetry.backfillTelemetry(accountsMap);
+    console.log(
+      `Backfilled ${res.updated} turn(s) across ${res.sessions} (account, session) timeline(s).`,
+    );
   } finally {
     telemetry.close();
   }
@@ -386,11 +468,11 @@ async function runDoctor(): Promise<void> {
   });
 
   const t0 = performance.now();
-  const tok = countTokens("gemini-web-acp v2 browserless rust wasm simd tokenizer probe");
+  const tok = countTokens("gemini-web-acp v2 browserless gemma4 tokenizer probe");
   checks.push({
     name: "tokenizer",
     ok: tok > 0,
-    detail: `o200k_base rust-wasm-simd (${tok} tok in ${(performance.now() - t0).toFixed(1)}ms)`,
+    detail: `${getActiveTokenizerId()} (${tok} tok in ${(performance.now() - t0).toFixed(1)}ms)`,
   });
 
   const ardiaUrl = readArdiaDevtoolsUrl();
@@ -408,16 +490,17 @@ async function runDoctor(): Promise<void> {
 }
 
 function printHelp(): void {
-  console.log(`gemini-web-acp v2.0.0 (Pure-Browserless HTTP/2 + Bun AOT)
+  console.log(`gemini-web-acp v${pkg.version} (Pure-Browserless HTTP/2 + Bun AOT)
 
 Usage:
   gemini-web-acp [acp]                       Run ACP v1 stdio server + embedded MCP HTTP server
   gemini-web-acp mcp [--cwd DIR] [--port N]  Run standalone Streamable HTTP MCP server
-  gemini-web-acp usage [--account ID] [--live] [--format table|md|json]
+  gemini-web-acp usage [--account ID] [--live] [--format table|md|json] [--tz TZ]
   gemini-web-acp accounts [--format table|json]
   gemini-web-acp sessions [--cwd DIR] [--format table|json]
-  gemini-web-acp stats [--account ID] [--daily | --window 5h] [--format table|json]
+  gemini-web-acp stats [--account ID] [--daily | --window 5h] [--format table|json] [--tz TZ]
   gemini-web-acp export [--account ID] [--format csv|json]
+  gemini-web-acp telemetry backfill          Recompute KV-cache, hidden-thinking, and API cost telemetry
   gemini-web-acp import-cookies [--profile P] Extract live cookies from Ardia CDP into local jar
   gemini-web-acp calibrate-devmode [--file F] Parse DevTools 'Copy as cURL' into calibration JSON
   gemini-web-acp doctor                      Check binaries, cookie jars, tokenizer, and config
@@ -455,6 +538,9 @@ async function main(): Promise<void> {
       break;
     case "export":
       runExport(rest);
+      break;
+    case "telemetry":
+      runTelemetry(rest);
       break;
     case "doctor":
       await runDoctor();

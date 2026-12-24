@@ -52,13 +52,23 @@ export function parseSseJsonRpcResponse<T>(text: string, expectedId: number | st
       continue;
     }
     if (parsed && typeof parsed === "object") {
-      if (parsed.id === expectedId) return parsed;
-      if ("result" in parsed || "error" in parsed) fallback = parsed;
+      if (
+        parsed.id === expectedId ||
+        (parsed.id !== undefined && parsed.id !== null && String(parsed.id) === String(expectedId))
+      ) {
+        return parsed;
+      }
+      if ((parsed.id === undefined || parsed.id === null) && ("result" in parsed || "error" in parsed)) {
+        fallback = parsed;
+      }
     }
   }
   if (fallback) return fallback;
   throw new Error("Empty or unparseable SSE response from MCP endpoint");
 }
+
+const MCP_SESSION_EXPIRED_RE =
+  /\b(?:unknown|invalid|expired|missing)\s+mcp\s+session|session\s+(?:not found|expired)/i;
 
 const IDEMPOTENT_RETRY_METHODS = new Set([
   "initialize",
@@ -78,7 +88,7 @@ function isTransientNetworkError(err: unknown): boolean {
   return /ECONNRESET|ECONNREFUSED|socket|fetch failed|connection reset/i.test(msg);
 }
 
-function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
     return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
@@ -130,7 +140,13 @@ export class StreamableHttpMcpClient {
 
   constructor(opts: StreamableHttpClientOptions) {
     this.url = opts.url;
-    this.staticHeaders = { ...(opts.headers ?? {}) };
+    const normalized: Record<string, string> = {};
+    for (const [k, v] of Object.entries(opts.headers ?? {})) {
+      const lower = k.toLowerCase();
+      if (lower === "mcp-session-id" || lower === "mcp-protocol-version") continue;
+      normalized[lower] = v;
+    }
+    this.staticHeaders = normalized;
     this.clientName = opts.clientName ?? "gemini-web-acp";
     this.clientVersion = opts.clientVersion ?? "2.0.0";
     this.protocolVersion = opts.protocolVersion ?? "2025-06-18";
@@ -169,6 +185,7 @@ export class StreamableHttpMcpClient {
   ): Promise<T> {
     const id = this.nextId++;
     const gen = this.generation;
+    const hadSession = this.sessionId !== null;
     let res: Response;
     try {
       res = await fetch(this.url, {
@@ -181,15 +198,18 @@ export class StreamableHttpMcpClient {
       if (!retried && !signal?.aborted && IDEMPOTENT_RETRY_METHODS.has(method) && isTransientNetworkError(err)) {
         logStderr(this.logTag, `Transient network error on ${method}; retrying once`);
         await Bun.sleep(150);
+        if (signal?.aborted) throw err;
         return this.rawRpc<T>(method, params, timeoutMs, signal, true);
       }
       throw err;
     }
 
-    const sid = res.headers.get("mcp-session-id");
-    if (sid) this.sessionId = sid;
-    const pver = res.headers.get("mcp-protocol-version");
-    if (pver) this.protocolVersion = pver;
+    if (this.generation === gen) {
+      const sid = res.headers.get("mcp-session-id");
+      if (sid) this.sessionId = sid;
+      const pver = res.headers.get("mcp-protocol-version");
+      if (pver) this.protocolVersion = pver;
+    }
 
     if (!res.ok) {
       const errBody = await res.text();
@@ -199,9 +219,15 @@ export class StreamableHttpMcpClient {
       if (!retried && !signal?.aborted && IDEMPOTENT_RETRY_METHODS.has(method) && isTransientStatus(res.status)) {
         logStderr(this.logTag, `Transient HTTP ${res.status} on ${method}; retrying once`);
         await Bun.sleep(150);
+        if (signal?.aborted) {
+          throw new Error(`MCP HTTP ${res.status}: aborted during retry`);
+        }
         return this.rawRpc<T>(method, params, timeoutMs, signal, true);
       }
-      if (!retried && method !== "initialize" && (res.status === 404 || /session/i.test(errBody))) {
+      const sessionExpired =
+        hadSession &&
+        (res.status === 404 || (method !== "tools/call" && MCP_SESSION_EXPIRED_RE.test(errBody)));
+      if (!retried && method !== "initialize" && sessionExpired) {
         logStderr(this.logTag, `MCP session expired (${res.status}); re-initializing`);
         this.resetSession(gen);
         await this.ensureInitialized(Math.min(timeoutMs, 10_000), signal);
@@ -224,7 +250,13 @@ export class StreamableHttpMcpClient {
     }
 
     if (payload.error) {
-      if (!retried && method !== "initialize" && /session/i.test(payload.error.message)) {
+      if (
+        !retried &&
+        method !== "initialize" &&
+        method !== "tools/call" &&
+        hadSession &&
+        MCP_SESSION_EXPIRED_RE.test(payload.error.message)
+      ) {
         logStderr(this.logTag, `MCP session error (${payload.error.message}); re-initializing`);
         this.resetSession(gen);
         await this.ensureInitialized(Math.min(timeoutMs, 10_000), signal);
@@ -253,13 +285,14 @@ export class StreamableHttpMcpClient {
         this.protocolVersion = result.protocolVersion;
       }
       if (this.generation !== gen) return;
-      this.initialized = true;
       await fetch(this.url, {
         method: "POST",
-        headers: this.buildHeaders(),
+        headers: { ...this.buildHeaders(), "mcp-protocol-version": this.protocolVersion },
         body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
         signal: AbortSignal.timeout(Math.min(timeoutMs, 3_000)),
       }).catch(() => {});
+      if (this.generation !== gen) return;
+      this.initialized = true;
     })().finally(() => {
       if (this.initPromise === promise) {
         this.initPromise = null;

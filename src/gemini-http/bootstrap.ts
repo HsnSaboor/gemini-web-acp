@@ -27,9 +27,14 @@ export class AuthExpiredError extends Error {
 }
 
 function extractQuotedKey(html: string, key: string): string | null {
-  const re = new RegExp(`"${key}"\\s*:\\s*"([^"]+)"`);
+  const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)+)"`);
   const m = re.exec(html);
-  return m?.[1] ?? null;
+  if (!m?.[1]) return null;
+  try {
+    return JSON.parse(`"${m[1]}"`) as string;
+  } catch {
+    return m[1];
+  }
 }
 
 export function detectAuthRedirect(url: string, status: number, html: string): boolean {
@@ -70,25 +75,37 @@ export function parseWizGlobalData(html: string, userIndex: number): WizGlobalDa
 export class BootstrapCache {
   private readonly cache = new Map<string, WizGlobalData>();
   private readonly inFlight = new Map<string, Promise<WizGlobalData>>();
+  private readonly keyGen = new Map<string, number>();
+  private globalGen = 0;
   private readonly ttlMs: number;
+  private readonly ardiaProfile: string;
 
   constructor(
     private readonly client: GeminiHttpClient,
     ttlMs = 15 * 60 * 1000,
+    opts?: { ardiaProfile?: string },
   ) {
     this.ttlMs = ttlMs;
+    this.ardiaProfile = opts?.ardiaProfile ?? "default";
   }
 
   private key(account: Pick<AccountEntry, "profile" | "user_index">): string {
     return `${account.profile}:${account.user_index}`;
   }
 
+  private getGen(k: string): number {
+    return this.globalGen + (this.keyGen.get(k) ?? 0);
+  }
+
   invalidate(account: Pick<AccountEntry, "profile" | "user_index">): void {
-    this.cache.delete(this.key(account));
+    const k = this.key(account);
+    this.cache.delete(k);
+    this.keyGen.set(k, (this.keyGen.get(k) ?? 0) + 1);
   }
 
   clear(): void {
     this.cache.clear();
+    this.globalGen += 1;
   }
 
   async get(account: Pick<AccountEntry, "id" | "profile" | "user_index">, forceRefresh = false): Promise<WizGlobalData> {
@@ -97,17 +114,25 @@ export class BootstrapCache {
     if (!forceRefresh && cached && Date.now() - cached.fetchedAtMs < this.ttlMs) {
       return cached;
     }
-    const pending = this.inFlight.get(k);
-    if (pending) return pending;
+    if (!forceRefresh) {
+      const pending = this.inFlight.get(k);
+      if (pending) return pending;
+    }
 
-    const promise = this.fetchFresh(account).finally(() => {
-      this.inFlight.delete(k);
+    const gen = this.getGen(k);
+    const promise = this.fetchFresh(account, gen).finally(() => {
+      if (this.inFlight.get(k) === promise) {
+        this.inFlight.delete(k);
+      }
     });
     this.inFlight.set(k, promise);
     return promise;
   }
 
-  private async fetchFresh(account: Pick<AccountEntry, "id" | "profile" | "user_index">): Promise<WizGlobalData> {
+  private async fetchFresh(
+    account: Pick<AccountEntry, "id" | "profile" | "user_index">,
+    gen: number,
+  ): Promise<WizGlobalData> {
     if (!this.client.hasAuthCookies(account.profile)) {
       throw new AuthExpiredError(
         account.id,
@@ -126,56 +151,68 @@ export class BootstrapCache {
       const html = await res.text();
       return { res, html };
     };
-    let { res, html } = await loadPage();
-    if (detectAuthRedirect(res.url || url, res.status, html)) {
-      // Attempt one cookie rotation before giving up — stale __Secure-1PSIDTS can cause 401/403 or signin redirect.
+
+    const tryRecoverPage = async (): Promise<{ res: Response; html: string; parsed: WizGlobalData | null }> => {
+      // 1. Rotate cookies once on the same profile.
       try {
-        const rotated = await this.client.rotateCookies(account.profile);
-        if (rotated.ok && rotated.updated > 0) {
-          ({ res, html } = await loadPage());
-        }
+        await this.client.rotateCookies(account.profile);
       } catch {
         // best effort
       }
+      let next = await loadPage();
+      if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
+        const parsed = parseWizGlobalData(next.html, account.user_index);
+        if (parsed) return { ...next, parsed };
+      }
+      // 2. Only import cookies from Ardia when the account explicitly matches the configured Ardia profile.
+      if (account.profile === this.ardiaProfile) {
+        try {
+          const { exportArdiaCookies } = await import("../browser/ardia-fallback.ts");
+          const fresh = await exportArdiaCookies();
+          if (fresh.length > 0) {
+            this.client.setProfileCookies(account.profile, fresh, true);
+            next = await loadPage();
+            if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
+              const parsed = parseWizGlobalData(next.html, account.user_index);
+              if (parsed) return { ...next, parsed };
+            }
+          }
+        } catch {
+          // Ardia may not be running; report original auth failure below.
+        }
+      }
+      return { ...next, parsed: null };
+    };
+
+    let { res, html } = await loadPage();
+    let parsed: WizGlobalData | null = detectAuthRedirect(res.url || url, res.status, html)
+      ? null
+      : parseWizGlobalData(html, account.user_index);
+
+    if (!parsed) {
+      const recovered = await tryRecoverPage();
+      res = recovered.res;
+      html = recovered.html;
+      parsed = recovered.parsed;
+    }
+
+    if (!parsed) {
       if (detectAuthRedirect(res.url || url, res.status, html)) {
         throw new AuthExpiredError(
           account.id,
           `Google session expired for ${account.id} (/u/${account.user_index}). Run "gemini-web-acp import-cookies".`,
         );
       }
-    }
-    let parsed = parseWizGlobalData(html, account.user_index);
-    if (!parsed) {
-      // Stale __Secure-1PSIDTS/PSIDCC cookies can yield HTTP 200 with a guest page.
-      // Rotate cookies once, then fall back to a live Ardia cookie refresh if available.
-      try {
-        await this.client.rotateCookies(account.profile);
-      } catch {
-        // best effort
-      }
-      ({ res, html } = await loadPage());
-      parsed = parseWizGlobalData(html, account.user_index);
-      if (!parsed) {
-        try {
-          const { exportArdiaCookies } = await import("../browser/ardia-fallback.ts");
-          const fresh = await exportArdiaCookies();
-          if (fresh.length > 0) {
-            this.client.setProfileCookies(account.profile, fresh, true);
-            ({ res, html } = await loadPage());
-            parsed = parseWizGlobalData(html, account.user_index);
-          }
-        } catch {
-          // Ardia may not be running; report the original auth failure below.
-        }
-      }
-    }
-    if (!parsed) {
       throw new AuthExpiredError(
         account.id,
         `Could not parse WIZ_global_data (SNlM0e/cfb2h) for ${account.id} (HTTP ${res.status}). Refresh cookies via "gemini-web-acp import-cookies".`,
       );
     }
-    this.cache.set(this.key(account), parsed);
+
+    const k = this.key(account);
+    if (this.getGen(k) === gen) {
+      this.cache.set(k, parsed);
+    }
     return parsed;
   }
 }

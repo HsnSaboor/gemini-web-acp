@@ -10,7 +10,7 @@ import { buildDevmodePrompt, CHAT_MODE_PREAMBLE, TASK_MODE_GUARDRAIL } from "../
 import { defaultConfig } from "../src/config.ts";
 import { createCodemodeTool } from "../src/mcp/codemode.ts";
 import { createPiBridge } from "../src/mcp/pi-bridge.ts";
-import { expandMcpValue, loadUserMcpConfigs, UserMcpManager } from "../src/mcp/user-mcp.ts";
+import { expandMcpValue, expandMcpValueAsync, loadUserMcpConfigs, UserMcpManager } from "../src/mcp/user-mcp.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
 
 describe("Pi-Bolt parity: codemode, user-mcp, skills, AGENTS.md context & stuck-chat fixes", () => {
@@ -155,11 +155,11 @@ describe("Pi-Bolt parity: codemode, user-mcp, skills, AGENTS.md context & stuck-
     expect(block).toContain("Use Bun.");
   });
 
-  test("expands !command and ${VAR:-default} in mcp.json and merges project over global", () => {
+  test("expands !command and ${VAR:-default} in mcp.json and merges project over global", async () => {
     process.env.GWA_TEST_TOKEN = "tok-xyz";
     expect(expandMcpValue("Bearer ${GWA_TEST_TOKEN}")).toBe("Bearer tok-xyz");
     expect(expandMcpValue("${GWA_UNSET_VAR:-fallback123}")).toBe("fallback123");
-    expect(expandMcpValue("!echo hello-from-cmd")).toBe("hello-from-cmd");
+    expect(await expandMcpValueAsync("!echo hello-from-cmd")).toBe("hello-from-cmd");
     delete process.env.GWA_TEST_TOKEN;
 
     const globalFile = join(rootDir, "global-mcp.json");
@@ -289,7 +289,6 @@ describe("Pi-Bolt parity: codemode, user-mcp, skills, AGENTS.md context & stuck-
   });
 
   test("optimized prompts allow native Google Search & YouTube Search while prioritizing MCP/codemode", () => {
-    expect(CHAT_MODE_PREAMBLE).toContain("codemode");
     expect(CHAT_MODE_PREAMBLE).toContain("codemode");
     expect(TASK_MODE_GUARDRAIL).toContain("codemode");
 

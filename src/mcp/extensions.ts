@@ -53,7 +53,9 @@ export async function loadPiExtensions(cwd: string, reservedNames?: ReadonlySet<
     if (!existsSync(dir)) continue;
     let files: string[];
     try {
-      files = readdirSync(dir).filter((f) => f.endsWith(".ts") || f.endsWith(".js"));
+      files = readdirSync(dir)
+        .filter((f) => f.endsWith(".ts") || f.endsWith(".js"))
+        .sort();
     } catch {
       continue;
     }
@@ -88,7 +90,8 @@ export async function loadPiExtensions(cwd: string, reservedNames?: ReadonlySet<
           const entry = adaptExtensionTool(c);
           if (entry && !seenNames.has(entry.name)) {
             if (reservedNames?.has(entry.name)) {
-              logStderr("extensions", `Extension tool '${entry.name}' from ${fullPath} collides with built-in tool name`);
+              logStderr("extensions", `Extension tool '${entry.name}' from ${fullPath} collides with built-in tool name; skipping`);
+              continue;
             }
             seenNames.add(entry.name);
             loaded.push(entry);

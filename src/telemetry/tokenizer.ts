@@ -1,26 +1,146 @@
-import { readFileSync } from "node:fs";
-import { getEncoding, initSync, type Encoding } from "@goliapkg/tiktoken-wasm";
-import wasmFilePath from "@goliapkg/tiktoken-wasm/tiktoken_wasm_bg.wasm" with { type: "file" };
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { dlopen, FFIType, ptr, type Pointer } from "bun:ffi";
+import { getEncoding, initSync as initTiktokenSync, type Encoding } from "@goliapkg/tiktoken-wasm";
+import tiktokenWasmPath from "@goliapkg/tiktoken-wasm/tiktoken_wasm_bg.wasm" with { type: "file" };
+import { Kitoken, initSync as initKitokenSync } from "kitoken/web";
+import kitokenWasmPath from "../../node_modules/kitoken/dist/web_bg.wasm" with { type: "file" };
+import gemma4KitGzPath from "../../assets/gemma4-262k.kit.gz" with { type: "file" };
 
-let encoder: Encoding | null = null;
+export type TokenizerId = "gemma4-262k-sp-ffi" | "gemma4-262k-kitoken" | "o200k-fallback";
 
-function getEncoder(): Encoding {
-  if (!encoder) {
-    initSync({ module: readFileSync(wasmFilePath) });
-    encoder = getEncoding("o200k_base");
-    // Pre-build lookup tables once so hot-path count() calls never stall.
-    encoder.prepare();
-  }
-  return encoder;
+const O200K_GEMMA4_MULTIPLIER = 1.18;
+
+interface TokenizerBackend {
+  readonly id: TokenizerId;
+  count(text: string): number;
 }
 
-/** Zero-allocation BPE token counting via Rust WASM SIMD (@goliapkg/tiktoken-wasm). */
+let activeBackend: TokenizerBackend | null = null;
+let tiktokenEncoder: Encoding | null = null;
+
+const DEFAULT_SP_LIB_CANDIDATES = [
+  "/usr/lib/libsentencepiece_c.so",
+  "/usr/lib/x86_64-linux-gnu/libsentencepiece_c.so",
+  "/usr/local/lib/libsentencepiece_c.so",
+];
+
+const DEFAULT_SP_MODEL_CANDIDATES = [
+  join(homedir(), ".local", "share", "gemini-web-acp", "gemma4-262k.model"),
+  "/usr/local/share/gemini-web-acp/gemma4-262k.model",
+];
+
+function tryLoadSentencePieceFfi(): TokenizerBackend | null {
+  const libCandidates = process.env.GEMINI_SP_LIB_PATH
+    ? [process.env.GEMINI_SP_LIB_PATH]
+    : DEFAULT_SP_LIB_CANDIDATES;
+  const modelCandidates = process.env.GEMINI_GEMMA4_SP_MODEL_PATH
+    ? [process.env.GEMINI_GEMMA4_SP_MODEL_PATH]
+    : DEFAULT_SP_MODEL_CANDIDATES;
+
+  const libPath = libCandidates.find((p) => p && existsSync(p));
+  const modelPath = modelCandidates.find((p) => p && existsSync(p));
+  if (!libPath || !modelPath) return null;
+
+  try {
+    const lib = dlopen(libPath, {
+      sp_load: { args: [FFIType.cstring], returns: FFIType.ptr },
+      sp_count_tokens: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+    });
+    const modelBytes = Buffer.from(`${modelPath}\0`, "utf8");
+    const handle = lib.symbols.sp_load(ptr(modelBytes)) as Pointer | null;
+    if (!handle) {
+      lib.close();
+      return null;
+    }
+    const textEncoder = new TextEncoder();
+    return {
+      id: "gemma4-262k-sp-ffi",
+      count(text: string): number {
+        const bytes = textEncoder.encode(text);
+        if (bytes.byteLength === 0) return 0;
+        const n = lib.symbols.sp_count_tokens(handle, ptr(bytes), bytes.byteLength);
+        return n >= 0 ? n : 0;
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function tryLoadGemma4Kitoken(): TokenizerBackend | null {
+  try {
+    initKitokenSync({ module: readFileSync(kitokenWasmPath) });
+    const compressed = readFileSync(gemma4KitGzPath);
+    const decompressed = Bun.gunzipSync(compressed);
+    const kitoken = new Kitoken(decompressed);
+    return {
+      id: "gemma4-262k-kitoken",
+      count(text: string): number {
+        return kitoken.encode(text, false).length;
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function loadO200kFallback(): TokenizerBackend {
+  if (!tiktokenEncoder) {
+    initTiktokenSync({ module: readFileSync(tiktokenWasmPath) });
+    tiktokenEncoder = getEncoding("o200k_base");
+    tiktokenEncoder.prepare();
+  }
+  const enc = tiktokenEncoder;
+  return {
+    id: "o200k-fallback",
+    count(text: string): number {
+      const raw = enc.count(text);
+      return raw === 0 ? 0 : Math.round(raw * O200K_GEMMA4_MULTIPLIER);
+    },
+  };
+}
+
+function getBackend(): TokenizerBackend {
+  if (activeBackend) return activeBackend;
+
+  const forced = (process.env.GEMINI_TOKENIZER_FORCE ?? "").trim().toLowerCase();
+  if (forced === "o200k" || forced === "o200k-fallback") {
+    activeBackend = loadO200kFallback();
+    return activeBackend;
+  }
+
+  if (forced !== "kitoken" && forced !== "gemma4-262k-kitoken") {
+    const sp = tryLoadSentencePieceFfi();
+    if (sp) {
+      activeBackend = sp;
+      return activeBackend;
+    }
+  }
+
+  const kt = tryLoadGemma4Kitoken();
+  if (kt) {
+    activeBackend = kt;
+    return activeBackend;
+  }
+
+  activeBackend = loadO200kFallback();
+  return activeBackend;
+}
+
+/** Returns the identifier of the active 3-tier tokenizer backend. */
+export function getActiveTokenizerId(): TokenizerId {
+  return getBackend().id;
+}
+
+/** Counts tokens using Gemma 4 262k (SP FFI -> bundled kitoken -> o200k*1.18 fallback). */
 export function countTokens(input: string | null | undefined): number {
   if (!input) return 0;
-  return getEncoder().count(input);
+  return getBackend().count(input);
 }
 
-/** Counts BPE tokens for any JSON-serializable payload (safe on BigInt/circular values). */
+/** Counts tokens for any JSON-serializable payload (safe on BigInt/circular values). */
 export function countJsonTokens(value: unknown): number {
   if (value === undefined || value === null) return 0;
   if (typeof value === "string") return countTokens(value);

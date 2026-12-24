@@ -21,6 +21,7 @@ import { UserMcpManager, type UserMcpServerConfig } from "../mcp/user-mcp.ts";
 import type { ConversationSlotRecord, McpToolTarget, SessionRecord } from "../telemetry/db.ts";
 import { countTokens } from "../telemetry/tokenizer.ts";
 import type { HandoffReason } from "./handoff.ts";
+import { RpcError } from "./types.ts";
 
 export interface ConversationSlot {
   accountId: string;
@@ -41,16 +42,6 @@ export interface TurnCounters {
   textOutputChunks: string[];
   thoughtChunks: string[];
   toolSummaries: string[];
-}
-
-export interface AppliedTabState {
-  tabId: string;
-  accountId: string;
-  mode: InteractionMode;
-  expectedBadge: string;
-  observedBadge: string;
-  thinking: ThinkingLevel;
-  mention: string;
 }
 
 export type PermissionDecision = "allow_once" | "allow_always" | "reject_once" | "reject_always";
@@ -263,7 +254,6 @@ export class SessionContext implements McpSessionLike {
   hasUpgradedTitleFromGemini = false;
   hasSentFirstTurn = false;
   assignedAccountId: string | null = null;
-  assignedTabId: string | null = null;
   conversationUrl: string | null = null;
   activeTurnUuid: string | null = null;
   activeTurn: TurnCounters | null = null;
@@ -271,7 +261,6 @@ export class SessionContext implements McpSessionLike {
   cumulativeContextTokens = 0;
   inFlightToolCalls = 0;
   lastToolFinishedAt = 0;
-  appliedTabState: AppliedTabState | null = null;
   pendingCompactionSummary: string | null = null;
   pendingModeHandoff: { fromMode: InteractionMode; toMode: InteractionMode } | null = null;
   pendingHandoffReason: HandoffReason | null = null;
@@ -316,7 +305,8 @@ export class SessionContext implements McpSessionLike {
     this.explicitMcpServers = Boolean(opts.mcpServers && opts.mcpServers.length > 0);
     // Explicit `null` (e.g. session/fork without a new threadId) must NOT fall back to process.env.T3CODE_THREAD_ID.
     this.threadId = opts.threadId !== undefined ? opts.threadId : (process.env.T3CODE_THREAD_ID ?? null);
-    this.delegationDepth = opts.delegationDepth ?? Number(process.env.GEMINI_ACP_DELEGATION_DEPTH ?? 0);
+    const rawDepth = opts.delegationDepth ?? Number(process.env.GEMINI_ACP_DELEGATION_DEPTH ?? 0);
+    this.delegationDepth = Number.isFinite(rawDepth) && rawDepth >= 0 ? Math.floor(rawDepth) : 0;
     this.permissionMode =
       opts.permissionMode ??
       process.env.GEMINI_ACP_PERMISSION_MODE ??
@@ -407,16 +397,26 @@ export class SessionContext implements McpSessionLike {
       opts.config.mcp.max_delegation_depth,
     );
     const t3Proxy = t3Endpoint ? new T3McpProxy(t3Endpoint) : null;
-    const builtinNames = new Set(piBridge.tools.map((t) => t.name));
+    const builtinNames = new Set([...piBridge.tools.map((t) => t.name), "codemode"]);
     // Session creation is latency-sensitive in T3 Code; load extension tools, user MCP
     // servers and the T3 MCP tool inventory concurrently instead of serially.
-    const [extensionTools, userDirectTools, t3Tools] = await Promise.all([
-      opts.config.mcp.load_pi_extensions ? loadPiExtensions(opts.cwd, builtinNames) : Promise.resolve([]),
-      opts.config.mcp.load_user_mcp === false && !(opts.mcpServers?.some((s) => s.name && s.name !== "t3-code"))
-        ? Promise.resolve([])
-        : userMcp.loadDirectTools(),
-      t3Proxy ? t3Proxy.listTools() : Promise.resolve([]),
-    ]);
+    let extensionTools: McpToolEntry[];
+    let userDirectTools: McpToolEntry[];
+    let t3Tools: McpToolEntry[];
+    try {
+      [extensionTools, userDirectTools, t3Tools] = await Promise.all([
+        opts.config.mcp.load_pi_extensions ? loadPiExtensions(opts.cwd, builtinNames) : Promise.resolve([]),
+        opts.config.mcp.load_user_mcp === false && !(opts.mcpServers?.some((s) => s.name && s.name !== "t3-code"))
+          ? Promise.resolve([])
+          : userMcp.loadDirectTools(),
+        t3Proxy ? t3Proxy.listTools() : Promise.resolve([]),
+      ]);
+    } catch (err) {
+      t3Proxy?.dispose();
+      userMcp.dispose();
+      piBridge.dispose();
+      throw err;
+    }
     return new SessionContext(
       sessionId,
       opts,
@@ -450,13 +450,14 @@ export class SessionContext implements McpSessionLike {
     if (!slot.accountId || !slot.conversationUrl) return;
     const key = SessionContext.slotKey(slot.accountId, slot.interactionMode);
     const prev = this.conversationSlots.get(key);
+    const sameConversation = prev?.conversationUrl === slot.conversationUrl;
     this.conversationSlots.set(key, {
       accountId: slot.accountId,
       interactionMode: slot.interactionMode,
       conversationUrl: slot.conversationUrl,
       lastSyncedMessageId: Math.max(0, Math.floor(slot.lastSyncedMessageId)),
-      cursorRid: slot.cursorRid ?? prev?.cursorRid ?? null,
-      cursorRcid: slot.cursorRcid ?? prev?.cursorRcid ?? null,
+      cursorRid: slot.cursorRid ?? (sameConversation ? (prev?.cursorRid ?? null) : null),
+      cursorRcid: slot.cursorRcid ?? (sameConversation ? (prev?.cursorRcid ?? null) : null),
     });
   }
 
@@ -483,7 +484,6 @@ export class SessionContext implements McpSessionLike {
 
   private transitionInteractionMode(prevMode: InteractionMode, nextMode: InteractionMode): void {
     if (nextMode === prevMode) return;
-    this.appliedTabState = null;
     if (!this.hasSentFirstTurn) return;
     // Preserve the previous mode's Gemini chat URL in its per-(account, mode) slot so
     // returning later (e.g. chat -> task -> chat) reuses the warm cached chat with only
@@ -499,18 +499,36 @@ export class SessionContext implements McpSessionLike {
     this.pendingModeHandoff = { fromMode: prevMode, toMode: nextMode };
     const existingTarget = this.getSlot(this.assignedAccountId, nextMode);
     this.conversationUrl = existingTarget?.conversationUrl ?? null;
-    this.assignedTabId = null;
   }
 
   setModel(modelId: string): ModelSpec {
     const prevMode = this.interactionMode;
-    const prevModelId = this.model.id;
+    const prevModel = this.model;
     this.model = resolveModelSpec(modelId);
     if (this.model.interactionMode === "task") {
       this.interactionMode = "task";
     }
-    if (this.model.id !== prevModelId || this.interactionMode !== prevMode) {
-      this.appliedTabState = null;
+    const tierChanged = this.model.tier !== prevModel.tier;
+    const pinnedConflict = Boolean(
+      this.model.pinnedAccountId &&
+        this.assignedAccountId &&
+        this.assignedAccountId !== this.model.pinnedAccountId,
+    );
+    if (tierChanged || pinnedConflict) {
+      if (this.assignedAccountId && this.conversationUrl && !this.getSlot(this.assignedAccountId, prevMode)) {
+        this.setSlot({
+          accountId: this.assignedAccountId,
+          interactionMode: prevMode,
+          conversationUrl: this.conversationUrl,
+          lastSyncedMessageId: 0,
+        });
+      }
+      this.assignedAccountId = this.model.pinnedAccountId ?? null;
+      const existingTarget = this.getSlot(this.assignedAccountId, this.interactionMode);
+      this.conversationUrl = existingTarget?.conversationUrl ?? null;
+      if (this.hasSentFirstTurn && !this.conversationUrl && !this.pendingHandoffReason) {
+        this.pendingHandoffReason = "account_failover";
+      }
     }
     this.transitionInteractionMode(prevMode, this.interactionMode);
     return this.model;
@@ -540,7 +558,6 @@ export class SessionContext implements McpSessionLike {
     const next = resolveThinkingLevel(level);
     if (next !== this.thinkingLevel) {
       this.thinkingLevel = next;
-      this.appliedTabState = null;
     }
     return this.thinkingLevel;
   }
@@ -632,8 +649,6 @@ export class SessionContext implements McpSessionLike {
   resetForCompaction(summary: string): void {
     this.conversationUrl = null;
     this.hasSentFirstTurn = false;
-    this.assignedTabId = null;
-    this.appliedTabState = null;
     this.pendingModeHandoff = null;
     this.pendingHandoffReason = null;
     this.clearSlots();
@@ -654,6 +669,7 @@ export class SessionContext implements McpSessionLike {
       if (this.pendingToolImages[i]!.toolName !== toolName) continue;
       const [item] = this.pendingToolImages.splice(i, 1);
       if (item) {
+        this.seenToolImageHashes.delete(item.hash);
         removed += 1;
         try {
           unlinkSync(item.path);
@@ -693,6 +709,27 @@ export class SessionContext implements McpSessionLike {
     this.cleanupPendingImages();
   }
 
+  getPreEditText(
+    toolCallId?: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+  ): string | undefined {
+    const cached = toolCallId ? this.preEditByToolCall.get(toolCallId) : undefined;
+    if (cached !== undefined) return cached;
+    if ((toolName === "write" || toolName === "edit") && typeof args?.path === "string") {
+      return readPreEditText(args.path, this.cwd);
+    }
+    return undefined;
+  }
+
+  getToolTarget(toolName: string): McpToolTarget {
+    if (toolName === "codemode") return "codemode";
+    if (this.t3Tools.some((t) => t.name === toolName)) return "t3_mcp";
+    if (this.userDirectTools.some((t) => t.name === toolName)) return "user_mcp";
+    if (this.extensionTools.some((t) => t.name === toolName)) return "custom_ext";
+    return "pi_sdk";
+  }
+
   async requestPermission(
     toolName: string,
     args: Record<string, unknown>,
@@ -714,7 +751,9 @@ export class SessionContext implements McpSessionLike {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isAborted = Boolean(this.abortController?.signal.aborted) || /cancel|abort/i.test(msg);
-      const isHandlerFailure = /request handler failed|method not found|-32601|not implemented/i.test(msg);
+      const isHandlerFailure =
+        (err instanceof RpcError && err.code === -32601) ||
+        /request handler failed|method not found|-32601|not implemented/i.test(msg);
       if (!isAborted && isHandlerFailure && this.permissionMode === "client-boundary") {
         logStderr(
           "session",

@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildContextHandoffBlock,
-  buildModeTransitionNote,
   deriveSessionTitle,
   isMeaningfulGeminiTitle,
   parseInboundHandoff,
@@ -75,21 +74,9 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
     session.hasSentFirstTurn = true;
     session.conversationUrl = "https://gemini.google.com/u/1/devmode/abcdef1234567890?pageId=none";
-    session.assignedTabId = "tab-old";
-    session.appliedTabState = {
-      tabId: "tab-old",
-      accountId: "pro-a",
-      mode: "chat",
-      expectedBadge: "Neon",
-      observedBadge: "Neon",
-      thinking: "medium",
-      mention: "@GeminiACP",
-    };
     session.setMode("task");
     expect(session.interactionMode).toBe("task");
     expect(session.conversationUrl).toBeNull();
-    expect(session.assignedTabId).toBeNull();
-    expect(session.appliedTabState).toBeNull();
     expect(session.consumePendingModeHandoff()).toEqual({ fromMode: "chat", toMode: "task" });
     session.dispose();
   });

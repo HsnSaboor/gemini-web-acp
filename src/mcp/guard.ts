@@ -1,5 +1,6 @@
-import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { resolveFsPath } from "../config.ts";
 
@@ -14,32 +15,101 @@ const PROTECTED_BASENAMES = new Set([
 ]);
 
 const PROTECTED_PATH_RE =
-  /(?:^|\/)(?:\.git\/config|\.ssh(?:\/|$)|\.aws\/credentials|\.npmrc|\.pypirc|\.env(?:\.[^/]+)?$|.*\.(?:pem|key|p12|pfx)$)/i;
+  /(?:^|\/)(?:\.git(?:\/|$)|\.ssh(?:\/|$)|\.aws\/credentials|\.config\/gemini-web-acp\/(?:config\.json|cookies)(?:\/|$)|\.npmrc|\.pypirc|\.env(?:\.[^/]+)?$|.*\.(?:pem|key|p12|pfx)$)/i;
 
 const SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1[REDACTED]"],
-  // Require whitespace + key=value cookie syntax so source-code regex literals containing "Cookie:" are not corrupted.
-  [/\b((?:Set-)?Cookie:\s+)[A-Za-z0-9_.-]+=[^\r\n]+/gi, "$1[REDACTED]"],
-  [/\b(SAPISID|__Secure-[13]PSID(?:TS)?|SSID|HSID|APISID)(=)[^;\s"']+/gi, "$1$2[REDACTED]"],
+  // Restrict Cookie/Set-Cookie header redaction to line-start HTTP header lines so source-code regex literals aren't corrupted.
+  [/(^|\r?\n)((?:Set-)?Cookie:\s+)[A-Za-z0-9_.-]+=[^\r\n]+/gi, "$1$2[REDACTED]"],
+  [/\b(SAPISID|__Secure-[13]PSID(?:TS|CC)?|SSID|HSID|APISID|NID)(=)[^;\s"']+/gi, "$1$2[REDACTED]"],
+  [/("(?:secret|cookie|cookies|access_token|refresh_token|session_token|api_key|apiKey|client_secret|password)"\s*:\s*")[^"]{8,}(")/gi, "$1[REDACTED]$2"],
   [/\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password)\s*[:=]\s*["']?)[^\s"',;}{]{8,}/gi, "$1[REDACTED]"],
   [/\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{15,}|npm_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED_TOKEN]"],
 ];
 
+const CMD_PREFIX = String.raw`(?:^|[;&|\n]\s*)(?:(?:sudo|command|env|nohup|time)\s+)*(?:\\|(?:\/usr)?\/bin\/)?`;
+
 const CATASTROPHIC_BASH_PATTERNS: readonly [RegExp, string][] = [
-  // rm with recursive+force targeting root (/ or /*) or home (~ or $HOME)
-  [/(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive)\s+(?:--no-preserve-root\s+)?(?:\/(?:\*|\s|$|[;&|])|~(?:\/\*|\/|\s|$|[;&|])|\$HOME(?:\/\*|\/|\s|$|[;&|]))/, "destructive rm targeting root or home directory"],
   // Classic bash fork bomb
   [/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, "fork bomb"],
   // Filesystem format or raw block-device overwrite
-  [/(?:^|[;&|]\s*)(?:sudo\s+)?mkfs(?:\.[a-z0-9]+)?\b/, "mkfs filesystem format"],
-  [/(?:^|[;&|]\s*)(?:sudo\s+)?dd\b[^;&|]*\bof=\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|mmcblk\d+|disk\d+)/, "raw block device overwrite via dd"],
+  [new RegExp(`${CMD_PREFIX}mkfs(?:\\.[a-z0-9]+)?\\b`, "m"), "mkfs filesystem format"],
+  [new RegExp(`${CMD_PREFIX}dd\\b[^;&|\\n]*\\bof=\\/dev\\/(?:sd[a-z]|nvme\\d+n\\d+|hd[a-z]|vd[a-z]|mmcblk\\d+|disk\\d+)`, "m"), "raw block device overwrite via dd"],
   [/>\s*\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|mmcblk\d+)/, "raw block device redirect"],
   // Recursive world-writable chmod on root
-  [/(?:^|[;&|]\s*)(?:sudo\s+)?chmod\s+(?:-R|--recursive)\s+777\s+\/(?:\s|$|[;&|])/, "recursive chmod 777 on /"],
+  [new RegExp(`${CMD_PREFIX}chmod\\s+(?:-[a-zA-Z]*R[a-zA-Z]*|--recursive)\\s+777\\s+["']?\\/(?:\\*)?["']?(?:\\s|$|[;&|\\n])`, "m"), "recursive chmod 777 on /"],
 ];
 
+function stripQuotes(token: string): string {
+  if (token.length >= 2 && ((token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'")))) {
+    return token.slice(1, -1);
+  }
+  return token;
+}
+
+function isDangerousRmTarget(rawToken: string): boolean {
+  const tok = stripQuotes(rawToken);
+  return /^(?:\/\*?|~(?:\/\*?)?|\$HOME(?:\/\*?)?|\$\{HOME\}(?:\/\*?)?)$/.test(tok);
+}
+
+function hasCatastrophicRm(command: string): boolean {
+  const segments = command.split(/[;&|\n]+/);
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    const tokens = seg.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
+    let idx = 0;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (tok === "sudo" || tok === "command" || tok === "env" || tok === "nohup" || tok === "time") {
+        idx += 1;
+        // Skip wrapper flags/env assignments like `env FOO=1` or `sudo -u root`
+        while (idx < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!) || tokens[idx]!.startsWith("-"))) {
+          idx += 1;
+        }
+        continue;
+      }
+      break;
+    }
+    const cmdTok = tokens[idx];
+    if (!cmdTok) continue;
+    const normalizedCmd = cmdTok.replace(/^\\/, "").replace(/^\/(?:usr\/)?bin\//, "");
+    if (normalizedCmd !== "rm") continue;
+
+    let hasRecursive = false;
+    let hasForce = false;
+    let endOfFlags = false;
+    const targets: string[] = [];
+    for (let i = idx + 1; i < tokens.length; i += 1) {
+      const t = tokens[i]!;
+      if (!endOfFlags && t === "--") {
+        endOfFlags = true;
+        continue;
+      }
+      if (!endOfFlags && t.startsWith("--")) {
+        if (t === "--recursive") hasRecursive = true;
+        else if (t === "--force") hasForce = true;
+        continue;
+      }
+      if (!endOfFlags && t.startsWith("-") && t.length > 1) {
+        if (/[rR]/.test(t)) hasRecursive = true;
+        if (/f/.test(t)) hasForce = true;
+        continue;
+      }
+      targets.push(t);
+    }
+    if (hasRecursive && hasForce && targets.some(isDangerousRmTarget)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function assertSafeBashCommand(command: string): void {
+  if (hasCatastrophicRm(command)) {
+    throw new Error("Blocked catastrophic bash command (destructive rm targeting root or home directory)");
+  }
   for (const [re, reason] of CATASTROPHIC_BASH_PATTERNS) {
     if (re.test(command)) {
       throw new Error(`Blocked catastrophic bash command (${reason})`);
@@ -111,33 +181,45 @@ export function redactSecrets(text: string): string {
 
 export const SNAPSHOT_DIR = ".gemini-acp-snapshots";
 export const MAX_SNAPSHOTS = 50;
+const MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024;
+
+export function getSnapshotDir(cwd: string): string {
+  const repoHash = createHash("sha256").update(cwd).digest("hex").slice(0, 12);
+  return join(tmpdir(), SNAPSHOT_DIR, repoHash);
+}
 
 /**
- * Copies an existing target file into <cwd>/.gemini-acp-snapshots/ before mutation,
- * pruning oldest snapshots beyond `maxSnapshots` to keep disk usage bounded.
+ * Copies an existing target file into an OS temp directory keyed by repo hash before mutation,
+ * skipping non-files and files >10MB, and pruning oldest snapshots beyond `maxSnapshots`.
  */
 export function snapshotBeforeMutation(cwd: string, targetPath: string, maxSnapshots = MAX_SNAPSHOTS): string | null {
   const abs = resolveFsPath(targetPath, cwd);
   if (!existsSync(abs)) return null;
-  const rel = relative(cwd, abs);
-  const safeName = (rel.startsWith("..") ? basename(abs) : rel).replace(/[/\\]/g, "__");
-  const snapDir = join(cwd, SNAPSHOT_DIR);
-  mkdirSync(snapDir, { recursive: true });
-  const dest = join(snapDir, `${Date.now()}-${randomBytes(3).toString("hex")}-${safeName}`);
-  copyFileSync(abs, dest);
   try {
-    const entries = readdirSync(snapDir).sort();
-    if (entries.length > maxSnapshots) {
-      for (const old of entries.slice(0, entries.length - maxSnapshots)) {
-        try {
-          unlinkSync(join(snapDir, old));
-        } catch {
-          // Ignore individual cleanup error.
+    const st = statSync(abs);
+    if (!st.isFile() || st.size > MAX_SNAPSHOT_FILE_BYTES) return null;
+    const rel = relative(cwd, abs);
+    const safeName = (rel.startsWith("..") ? basename(abs) : rel).replace(/[/\\]/g, "__");
+    const snapDir = getSnapshotDir(cwd);
+    mkdirSync(snapDir, { recursive: true });
+    const dest = join(snapDir, `${Date.now()}-${randomBytes(3).toString("hex")}-${safeName}`);
+    copyFileSync(abs, dest);
+    try {
+      const entries = readdirSync(snapDir).sort();
+      if (entries.length > maxSnapshots) {
+        for (const old of entries.slice(0, entries.length - maxSnapshots)) {
+          try {
+            unlinkSync(join(snapDir, old));
+          } catch {
+            // Ignore individual cleanup error.
+          }
         }
       }
+    } catch {
+      // Best-effort retention pruning.
     }
+    return dest;
   } catch {
-    // Best-effort retention pruning.
+    return null;
   }
-  return dest;
 }

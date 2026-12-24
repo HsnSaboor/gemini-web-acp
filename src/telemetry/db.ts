@@ -12,6 +12,12 @@ import {
   type InteractionMode,
   type ThinkingLevel,
 } from "../config.ts";
+import {
+  computeTurnAccounting,
+  type McpCallForAccounting,
+  type SessionKvState,
+  type ThinkingEstimationMethod,
+} from "./accounting.ts";
 
 export type TurnStatus =
   | "ok"
@@ -33,7 +39,7 @@ export interface TurnRecord {
   account_tier: AccountTier;
   driver?: DriverMode;
   interaction_mode: InteractionMode;
-  thinking_level?: ThinkingLevel;
+  thinking_level?: ThinkingLevel | string;
   requested_model: string;
   observed_model?: string | null;
   prompt_tokens: number;
@@ -46,6 +52,28 @@ export interface TurnRecord {
   latency_ms: number;
   usage_5h_delta_pct?: number | null;
   status: TurnStatus;
+  created_at?: string;
+  // Optional S-tier telemetry fields (auto-computed on recordTurn if omitted)
+  tokenizer_id?: string;
+  account_billing_kind?: string;
+  llm_step_count?: number;
+  context_tokens_before?: number;
+  context_tokens_after?: number;
+  fresh_input_tokens?: number;
+  cached_input_tokens?: number;
+  cache_hit_rate?: number;
+  cache_warm?: boolean | number;
+  estimated_thinking_tokens?: number;
+  thinking_ratio_used?: number;
+  thinking_estimation_method?: ThinkingEstimationMethod;
+  total_effective_output_tokens?: number;
+  total_effective_tokens?: number;
+  cost_cached_input_usd?: number;
+  cost_fresh_input_usd?: number;
+  cost_output_usd?: number;
+  cost_thinking_usd?: number;
+  estimated_api_cost_usd?: number;
+  usage_weekly_delta_pct?: number | null;
 }
 
 export interface McpCallRecord {
@@ -56,6 +84,8 @@ export interface McpCallRecord {
   result_tokens: number;
   duration_ms: number;
   is_error: boolean;
+  round_step?: number | null;
+  created_at?: string;
 }
 
 export interface QuotaSnapshotRecord {
@@ -82,6 +112,12 @@ export interface DailyStatsRow {
   rate_limit_hits: number;
   peak_usage_pct: number | null;
   usage_5h_delta_sum: number | null;
+  fresh_input_tokens: number;
+  cached_input_tokens: number;
+  cache_hit_rate: number;
+  estimated_thinking_tokens: number;
+  total_effective_tokens: number;
+  estimated_api_cost_usd: number;
 }
 
 export interface WindowStatsRow {
@@ -92,6 +128,12 @@ export interface WindowStatsRow {
   total_output_tokens: number;
   total_tokens: number;
   rate_limit_hits: number;
+  fresh_input_tokens: number;
+  cached_input_tokens: number;
+  cache_hit_rate: number;
+  estimated_thinking_tokens: number;
+  total_effective_tokens: number;
+  estimated_api_cost_usd: number;
 }
 
 export interface AccountUsageSummary {
@@ -104,6 +146,12 @@ export interface AccountUsageSummary {
   total_input_tokens: number;
   total_output_tokens: number;
   total_tokens: number;
+  fresh_input_tokens: number;
+  cached_input_tokens: number;
+  cache_hit_rate: number;
+  estimated_thinking_tokens: number;
+  total_effective_tokens: number;
+  estimated_api_cost_usd: number;
   rate_limit_hits: number;
   last_turn_at: string | null;
   five_hour_used_pct: number | null;
@@ -120,20 +168,40 @@ export interface ExportRow {
   created_at: string;
   account_id: string;
   account_tier: string;
+  account_billing_kind: string | null;
   driver: string;
   interaction_mode: string;
   thinking_level: string;
   requested_model: string;
   observed_model: string | null;
+  tokenizer_id: string | null;
+  llm_step_count: number;
+  context_tokens_before: number;
+  context_tokens_after: number;
   prompt_tokens: number;
   mcp_result_tokens: number;
   total_input_tokens: number;
+  fresh_input_tokens: number;
+  cached_input_tokens: number;
+  cache_hit_rate: number;
+  cache_warm: number;
   text_output_tokens: number;
   mcp_call_tokens: number;
   total_output_tokens: number;
+  estimated_thinking_tokens: number;
+  thinking_ratio_used: number;
+  thinking_estimation_method: string;
+  total_effective_output_tokens: number;
+  total_effective_tokens: number;
+  cost_cached_input_usd: number;
+  cost_fresh_input_usd: number;
+  cost_output_usd: number;
+  cost_thinking_usd: number;
+  estimated_api_cost_usd: number;
   mcp_call_count: number;
   latency_ms: number;
   usage_5h_delta_pct: number | null;
+  usage_weekly_delta_pct: number | null;
   status: string;
   latest_5h_used_pct: number | null;
 }
@@ -162,6 +230,11 @@ export interface ConversationSlotRecord {
   cursor_rid?: string | null;
   cursor_rcid?: string | null;
   updated_at?: string;
+}
+
+export interface BackfillResult {
+  updated: number;
+  sessions: number;
 }
 
 const SCHEMA_SQL = `
@@ -205,7 +278,27 @@ CREATE TABLE IF NOT EXISTS turns (
   latency_ms INTEGER NOT NULL,
   usage_5h_delta_pct REAL,
   status TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  tokenizer_id TEXT,
+  account_billing_kind TEXT,
+  llm_step_count INTEGER NOT NULL DEFAULT 1,
+  context_tokens_before INTEGER NOT NULL DEFAULT 0,
+  context_tokens_after INTEGER NOT NULL DEFAULT 0,
+  fresh_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_hit_rate REAL NOT NULL DEFAULT 0,
+  cache_warm INTEGER NOT NULL DEFAULT 0,
+  estimated_thinking_tokens INTEGER NOT NULL DEFAULT 0,
+  thinking_ratio_used REAL NOT NULL DEFAULT 0,
+  thinking_estimation_method TEXT NOT NULL DEFAULT 'none',
+  total_effective_output_tokens INTEGER NOT NULL DEFAULT 0,
+  total_effective_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_cached_input_usd REAL NOT NULL DEFAULT 0,
+  cost_fresh_input_usd REAL NOT NULL DEFAULT 0,
+  cost_output_usd REAL NOT NULL DEFAULT 0,
+  cost_thinking_usd REAL NOT NULL DEFAULT 0,
+  estimated_api_cost_usd REAL NOT NULL DEFAULT 0,
+  usage_weekly_delta_pct REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_turns_account_created ON turns(account_id, created_at);
@@ -221,6 +314,7 @@ CREATE TABLE IF NOT EXISTS mcp_calls (
   result_tokens INTEGER NOT NULL,
   duration_ms INTEGER NOT NULL,
   is_error INTEGER NOT NULL DEFAULT 0,
+  round_step INTEGER,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
@@ -263,12 +357,50 @@ CREATE TABLE IF NOT EXISTS session_conversations (
   interaction_mode TEXT NOT NULL,
   conversation_url TEXT NOT NULL,
   last_synced_message_id INTEGER NOT NULL DEFAULT 0,
+  cursor_rid TEXT,
+  cursor_rcid TEXT,
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   PRIMARY KEY (session_id, account_id, interaction_mode)
 );
 
 CREATE INDEX IF NOT EXISTS idx_session_conversations_session ON session_conversations(session_id);
 `;
+
+function formatDateInTz(isoTimestamp: string, timeZone: string): string {
+  const ms = Date.parse(isoTimestamp);
+  if (!Number.isFinite(ms)) return isoTimestamp.slice(0, 10);
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(ms));
+  const y = parts.find((p) => p.type === "year")?.value ?? "1970";
+  const m = parts.find((p) => p.type === "month")?.value ?? "01";
+  const d = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${y}-${m}-${d}`;
+}
+
+function formatWindowInTz(isoTimestamp: string, timeZone: string): string {
+  const ms = Date.parse(isoTimestamp);
+  if (!Number.isFinite(ms)) return isoTimestamp;
+  if (timeZone === "UTC") return isoTimestamp;
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date(ms));
+  const y = parts.find((p) => p.type === "year")?.value ?? "1970";
+  const m = parts.find((p) => p.type === "month")?.value ?? "01";
+  const d = parts.find((p) => p.type === "day")?.value ?? "01";
+  const hh = parts.find((p) => p.type === "hour")?.value ?? "00";
+  const mm = parts.find((p) => p.type === "minute")?.value ?? "00";
+  return `${y}-${m}-${d} ${hh === "24" ? "00" : hh}:${mm}`;
+}
 
 export class TelemetryDB {
   readonly db: Database;
@@ -286,6 +418,11 @@ export class TelemetryDB {
   private readonly upsertConversationSlotStmt;
   private readonly getConversationSlotsStmt;
   private readonly deleteConversationSlotsStmt;
+  private readonly getPrevTurnKvStmt;
+  private readonly getMcpCallsForTurnStmt;
+  private readonly updateSessionTitleStmt;
+  private readonly accountAggStmt;
+  private readonly accountSnapStmt;
 
   constructor(dbPath = DEFAULT_DB_PATH) {
     const resolved = dbPath === ":memory:" ? dbPath : expandHome(dbPath);
@@ -332,11 +469,33 @@ export class TelemetryDB {
       DELETE FROM sessions WHERE session_id = $session_id
     `);
 
+    this.updateSessionTitleStmt = this.db.prepare(`
+      UPDATE sessions SET title = $title, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE session_id = $session_id
+    `);
+
     this.getSessionTokensStmt = this.db.prepare(`
       SELECT COALESCE(SUM(total_input_tokens + total_output_tokens), 0) AS used
       FROM turns
       WHERE session_id = $session_id
         AND status IN ('ok', 'downgraded', 'cancelled')
+    `);
+
+    this.getPrevTurnKvStmt = this.db.prepare(`
+      SELECT context_tokens_after, total_input_tokens, total_output_tokens, created_at
+      FROM turns
+      WHERE account_id = $account_id
+        AND session_id = $session_id
+        AND turn_uuid != $turn_uuid
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1
+    `);
+
+    this.getMcpCallsForTurnStmt = this.db.prepare(`
+      SELECT arg_tokens, result_tokens, duration_ms, created_at, round_step
+      FROM mcp_calls
+      WHERE turn_uuid = $turn_uuid
+      ORDER BY id ASC
     `);
 
     this.insertTurnStmt = this.db.prepare(`
@@ -345,13 +504,28 @@ export class TelemetryDB {
         driver, interaction_mode, thinking_level, requested_model, observed_model,
         prompt_tokens, mcp_result_tokens, total_input_tokens,
         text_output_tokens, mcp_call_tokens, total_output_tokens,
-        mcp_call_count, latency_ms, usage_5h_delta_pct, status
+        mcp_call_count, latency_ms, usage_5h_delta_pct, status, created_at,
+        tokenizer_id, account_billing_kind, llm_step_count,
+        context_tokens_before, context_tokens_after,
+        fresh_input_tokens, cached_input_tokens, cache_hit_rate, cache_warm,
+        estimated_thinking_tokens, thinking_ratio_used, thinking_estimation_method,
+        total_effective_output_tokens, total_effective_tokens,
+        cost_cached_input_usd, cost_fresh_input_usd, cost_output_usd,
+        cost_thinking_usd, estimated_api_cost_usd, usage_weekly_delta_pct
       ) VALUES (
         $turn_uuid, $session_id, $thread_id, $account_id, $account_tier,
         $driver, $interaction_mode, $thinking_level, $requested_model, $observed_model,
         $prompt_tokens, $mcp_result_tokens, $total_input_tokens,
         $text_output_tokens, $mcp_call_tokens, $total_output_tokens,
-        $mcp_call_count, $latency_ms, $usage_5h_delta_pct, $status
+        $mcp_call_count, $latency_ms, $usage_5h_delta_pct, $status,
+        COALESCE($created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        $tokenizer_id, $account_billing_kind, $llm_step_count,
+        $context_tokens_before, $context_tokens_after,
+        $fresh_input_tokens, $cached_input_tokens, $cache_hit_rate, $cache_warm,
+        $estimated_thinking_tokens, $thinking_ratio_used, $thinking_estimation_method,
+        $total_effective_output_tokens, $total_effective_tokens,
+        $cost_cached_input_usd, $cost_fresh_input_usd, $cost_output_usd,
+        $cost_thinking_usd, $estimated_api_cost_usd, $usage_weekly_delta_pct
       )
       ON CONFLICT(turn_uuid) DO UPDATE SET
         driver = excluded.driver,
@@ -365,14 +539,35 @@ export class TelemetryDB {
         mcp_call_count = excluded.mcp_call_count,
         latency_ms = excluded.latency_ms,
         usage_5h_delta_pct = excluded.usage_5h_delta_pct,
-        status = excluded.status
+        status = excluded.status,
+        tokenizer_id = excluded.tokenizer_id,
+        account_billing_kind = excluded.account_billing_kind,
+        llm_step_count = excluded.llm_step_count,
+        context_tokens_before = excluded.context_tokens_before,
+        context_tokens_after = excluded.context_tokens_after,
+        fresh_input_tokens = excluded.fresh_input_tokens,
+        cached_input_tokens = excluded.cached_input_tokens,
+        cache_hit_rate = excluded.cache_hit_rate,
+        cache_warm = excluded.cache_warm,
+        estimated_thinking_tokens = excluded.estimated_thinking_tokens,
+        thinking_ratio_used = excluded.thinking_ratio_used,
+        thinking_estimation_method = excluded.thinking_estimation_method,
+        total_effective_output_tokens = excluded.total_effective_output_tokens,
+        total_effective_tokens = excluded.total_effective_tokens,
+        cost_cached_input_usd = excluded.cost_cached_input_usd,
+        cost_fresh_input_usd = excluded.cost_fresh_input_usd,
+        cost_output_usd = excluded.cost_output_usd,
+        cost_thinking_usd = excluded.cost_thinking_usd,
+        estimated_api_cost_usd = excluded.estimated_api_cost_usd,
+        usage_weekly_delta_pct = COALESCE(excluded.usage_weekly_delta_pct, turns.usage_weekly_delta_pct)
     `);
 
     this.insertMcpCallStmt = this.db.prepare(`
       INSERT INTO mcp_calls (
-        turn_uuid, tool_name, target, arg_tokens, result_tokens, duration_ms, is_error
+        turn_uuid, tool_name, target, arg_tokens, result_tokens, duration_ms, is_error, round_step, created_at
       ) VALUES (
-        $turn_uuid, $tool_name, $target, $arg_tokens, $result_tokens, $duration_ms, $is_error
+        $turn_uuid, $tool_name, $target, $arg_tokens, $result_tokens, $duration_ms, $is_error, $round_step,
+        COALESCE($created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
       )
     `);
 
@@ -392,18 +587,22 @@ export class TelemetryDB {
       )
     `);
 
+    // P0 #1: Return the most recent $limit rows in chronological order.
     this.getSessionMessagesStmt = this.db.prepare(`
-      SELECT id, session_id, turn_uuid, role, content, tool_summary, model_id, account_id, interaction_mode, created_at
-      FROM session_messages
-      WHERE session_id = $session_id
-      ORDER BY id ASC
-      LIMIT $limit
+      SELECT * FROM (
+        SELECT id, session_id, turn_uuid, role, content, tool_summary, model_id, account_id, interaction_mode, created_at
+        FROM session_messages
+        WHERE session_id = $session_id
+        ORDER BY id DESC
+        LIMIT $limit
+      ) ORDER BY id ASC
     `);
 
     this.deleteSessionMessagesStmt = this.db.prepare(`
       DELETE FROM session_messages WHERE session_id = $session_id
     `);
 
+    // P1 #2: Only preserve existing cursor_rid/cursor_rcid when conversation_url is unchanged.
     this.upsertConversationSlotStmt = this.db.prepare(`
       INSERT INTO session_conversations (
         session_id, account_id, interaction_mode, conversation_url, last_synced_message_id, cursor_rid, cursor_rcid, updated_at
@@ -414,8 +613,16 @@ export class TelemetryDB {
       ON CONFLICT(session_id, account_id, interaction_mode) DO UPDATE SET
         conversation_url = excluded.conversation_url,
         last_synced_message_id = excluded.last_synced_message_id,
-        cursor_rid = COALESCE(excluded.cursor_rid, session_conversations.cursor_rid),
-        cursor_rcid = COALESCE(excluded.cursor_rcid, session_conversations.cursor_rcid),
+        cursor_rid = CASE
+          WHEN excluded.conversation_url = session_conversations.conversation_url
+            THEN COALESCE(excluded.cursor_rid, session_conversations.cursor_rid)
+          ELSE excluded.cursor_rid
+        END,
+        cursor_rcid = CASE
+          WHEN excluded.conversation_url = session_conversations.conversation_url
+            THEN COALESCE(excluded.cursor_rcid, session_conversations.cursor_rcid)
+          ELSE excluded.cursor_rcid
+        END,
         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     `);
 
@@ -429,21 +636,84 @@ export class TelemetryDB {
     this.deleteConversationSlotsStmt = this.db.prepare(`
       DELETE FROM session_conversations WHERE session_id = $session_id
     `);
+
+    this.accountAggStmt = this.db.prepare(`
+      SELECT
+        COUNT(*) AS turns,
+        COALESCE(SUM(total_input_tokens), 0) AS total_input_tokens,
+        COALESCE(SUM(total_output_tokens), 0) AS total_output_tokens,
+        COALESCE(SUM(total_input_tokens + total_output_tokens), 0) AS total_tokens,
+        COALESCE(SUM(fresh_input_tokens), 0) AS fresh_input_tokens,
+        COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+        COALESCE(SUM(estimated_thinking_tokens), 0) AS estimated_thinking_tokens,
+        COALESCE(SUM(total_effective_tokens), 0) AS total_effective_tokens,
+        COALESCE(SUM(estimated_api_cost_usd), 0) AS estimated_api_cost_usd,
+        COALESCE(SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END), 0) AS rate_limit_hits,
+        MAX(created_at) AS last_turn_at
+      FROM turns
+      WHERE account_id = $account_id
+    `);
+
+    this.accountSnapStmt = this.db.prepare(`
+      SELECT used_percent, remaining_percent, resets_at, captured_at
+      FROM quota_snapshots
+      WHERE account_id = $account_id AND window_type = $window_type
+      ORDER BY captured_at DESC, id DESC
+      LIMIT 1
+    `);
   }
 
   private migrateSchema(): void {
+    const tableColsCache = new Map<string, Set<string>>();
     const addColIfMissing = (table: string, col: string, ddl: string) => {
-      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-      if (!cols.some((c) => c.name === col)) {
+      let cols = tableColsCache.get(table);
+      if (!cols) {
+        const stmt = this.db.prepare(`PRAGMA table_info(${table})`);
+        try {
+          const rows = stmt.all() as Array<{ name: string }>;
+          cols = new Set(rows.map((r) => r.name));
+          tableColsCache.set(table, cols);
+        } finally {
+          stmt.finalize();
+        }
+      }
+      if (!cols.has(col)) {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+        cols.add(col);
       }
     };
+
+    // Wave 1 & prior columns
     addColIfMissing("turns", "driver", "TEXT NOT NULL DEFAULT 'http_utls'");
     addColIfMissing("turns", "thinking_level", "TEXT NOT NULL DEFAULT 'high'");
     addColIfMissing("turns", "usage_5h_delta_pct", "REAL");
     addColIfMissing("quota_snapshots", "source_rpc", "TEXT DEFAULT 'jSf9Qc'");
     addColIfMissing("session_conversations", "cursor_rid", "TEXT");
     addColIfMissing("session_conversations", "cursor_rcid", "TEXT");
+
+    // S-Tier Telemetry: 20 new columns on turns + round_step on mcp_calls
+    addColIfMissing("turns", "tokenizer_id", "TEXT");
+    addColIfMissing("turns", "account_billing_kind", "TEXT");
+    addColIfMissing("turns", "llm_step_count", "INTEGER NOT NULL DEFAULT 1");
+    addColIfMissing("turns", "context_tokens_before", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "context_tokens_after", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "fresh_input_tokens", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "cached_input_tokens", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "cache_hit_rate", "REAL NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "cache_warm", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "estimated_thinking_tokens", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "thinking_ratio_used", "REAL NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "thinking_estimation_method", "TEXT NOT NULL DEFAULT 'none'");
+    addColIfMissing("turns", "total_effective_output_tokens", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "total_effective_tokens", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "cost_cached_input_usd", "REAL NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "cost_fresh_input_usd", "REAL NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "cost_output_usd", "REAL NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "cost_thinking_usd", "REAL NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "estimated_api_cost_usd", "REAL NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "usage_weekly_delta_pct", "REAL");
+
+    addColIfMissing("mcp_calls", "round_step", "INTEGER");
   }
 
   private mapSessionRow(row: Record<string, unknown> | null): SessionRecord | null {
@@ -489,12 +759,6 @@ export class TelemetryDB {
     return this.mapSessionRow(row);
   }
 
-  /**
-   * Finds the most recent session for `threadId` that actually has a saved Gemini
-   * conversation URL, conversation slot, or recorded history (falling back to the
-   * latest session row). Used when T3 Code creates a fresh ACP session on the same
-   * thread (e.g. `pi -> gemini -> pi -> gemini` or restart).
-   */
   findLatestReusableSessionByThreadId(threadId: string, cwd?: string): SessionRecord | null {
     const sql = cwd
       ? `
@@ -522,10 +786,15 @@ export class TelemetryDB {
         ORDER BY s.updated_at DESC
         LIMIT 1
       `;
-    const row = this.db
-      .prepare(sql)
-      .get(cwd ? { $thread_id: threadId, $cwd: cwd } : { $thread_id: threadId }) as Record<string, unknown> | null;
-    return this.mapSessionRow(row);
+    const stmt = this.db.prepare(sql);
+    try {
+      const row = stmt.get(
+        cwd ? { $thread_id: threadId, $cwd: cwd } : { $thread_id: threadId },
+      ) as Record<string, unknown> | null;
+      return this.mapSessionRow(row);
+    } finally {
+      stmt.finalize();
+    }
   }
 
   listSessions(cwd?: string, limit = 100, offset = 0): SessionRecord[] {
@@ -533,18 +802,19 @@ export class TelemetryDB {
     const sql = cwd
       ? `SELECT * FROM sessions WHERE cwd = $cwd ORDER BY updated_at DESC LIMIT $limit OFFSET $offset`
       : `SELECT * FROM sessions ORDER BY updated_at DESC LIMIT $limit OFFSET $offset`;
-    const rows = this.db.prepare(sql).all(
-      cwd ? { $cwd: cwd, $limit: limit, $offset: safeOffset } : { $limit: limit, $offset: safeOffset },
-    ) as Record<string, unknown>[];
-    return rows.map((r) => this.mapSessionRow(r)!).filter(Boolean);
+    const stmt = this.db.prepare(sql);
+    try {
+      const rows = stmt.all(
+        cwd ? { $cwd: cwd, $limit: limit, $offset: safeOffset } : { $limit: limit, $offset: safeOffset },
+      ) as Record<string, unknown>[];
+      return rows.map((r) => this.mapSessionRow(r)!).filter(Boolean);
+    } finally {
+      stmt.finalize();
+    }
   }
 
   updateSessionTitle(sessionId: string, title: string | null): boolean {
-    const info = this.db
-      .prepare(
-        `UPDATE sessions SET title = $title, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE session_id = $session_id`,
-      )
-      .run({ $session_id: sessionId, $title: title });
+    const info = this.updateSessionTitleStmt.run({ $session_id: sessionId, $title: title });
     return info.changes > 0;
   }
 
@@ -569,6 +839,28 @@ export class TelemetryDB {
       $interaction_mode: msg.interaction_mode ?? null,
     });
     return Number(info.lastInsertRowid ?? 0);
+  }
+
+  /**
+   * P1 #8 support: atomically replaces all session_messages for `sessionId`
+   * with a single compacted summary message inside a transaction.
+   */
+  replaceSessionMessages(sessionId: string, summaryText: string): void {
+    this.db.transaction(() => {
+      this.deleteSessionMessagesStmt.run({ $session_id: sessionId });
+      if (summaryText.trim().length > 0) {
+        this.insertSessionMessageStmt.run({
+          $session_id: sessionId,
+          $turn_uuid: null,
+          $role: "assistant",
+          $content: summaryText,
+          $tool_summary: "compacted_summary",
+          $model_id: null,
+          $account_id: null,
+          $interaction_mode: null,
+        });
+      }
+    })();
   }
 
   upsertConversationSlot(slot: Omit<ConversationSlotRecord, "updated_at">): void {
@@ -602,30 +894,31 @@ export class TelemetryDB {
   }
 
   /**
-   * Copies recorded messages from `fromSessionId` into `toSessionId`, returning a
-   * map from old message IDs to newly inserted message IDs so inherited conversation
-   * slots keep exact `last_synced_message_id` watermarks for delta handoffs.
+   * P3 #26: Wrapped in a transaction. Copies recorded messages from `fromSessionId`
+   * into `toSessionId`, returning a map from old message IDs to newly inserted IDs.
    */
   copySessionMessages(fromSessionId: string, toSessionId: string, limit = 100): Map<number, number> {
-    const idMap = new Map<number, number>();
-    const history = this.getSessionMessages(fromSessionId, limit);
-    for (const entry of history) {
-      if (!entry.content.trim()) continue;
-      const newId = this.recordSessionMessage({
-        session_id: toSessionId,
-        turn_uuid: entry.turn_uuid ?? null,
-        role: entry.role,
-        content: entry.content,
-        tool_summary: entry.tool_summary ?? null,
-        model_id: entry.model_id ?? null,
-        account_id: entry.account_id ?? null,
-        interaction_mode: entry.interaction_mode ?? null,
-      });
-      if (typeof entry.id === "number" && newId > 0) {
-        idMap.set(entry.id, newId);
+    return this.db.transaction(() => {
+      const idMap = new Map<number, number>();
+      const history = this.getSessionMessages(fromSessionId, limit);
+      for (const entry of history) {
+        if (!entry.content.trim()) continue;
+        const newId = this.recordSessionMessage({
+          session_id: toSessionId,
+          turn_uuid: entry.turn_uuid ?? null,
+          role: entry.role,
+          content: entry.content,
+          tool_summary: entry.tool_summary ?? null,
+          model_id: entry.model_id ?? null,
+          account_id: entry.account_id ?? null,
+          interaction_mode: entry.interaction_mode ?? null,
+        });
+        if (typeof entry.id === "number" && newId > 0) {
+          idMap.set(entry.id, newId);
+        }
       }
-    }
-    return idMap;
+      return idMap;
+    })();
   }
 
   getSessionMessages(sessionId: string, limit = 100): SessionHistoryMessage[] {
@@ -653,11 +946,6 @@ export class TelemetryDB {
     return Math.min(maxTokens, Math.max(0, Math.floor(row?.used ?? 0)));
   }
 
-  /**
-   * Returns accounts whose latest 5h quota snapshot shows exhaustion (`remaining_percent <= 1`
-   * or `trigger_reason = 'rate_limit'`) within the last 5 hours so AccountPool avoids retrying
-   * already-exhausted accounts across process restarts.
-   */
   getRecentExhaustedAccounts(): Array<{ account_id: string; resets_at: string | null; captured_at: string }> {
     const sql = `
       SELECT q.account_id, q.resets_at, q.captured_at, q.remaining_percent, q.trigger_reason
@@ -672,11 +960,17 @@ export class TelemetryDB {
         AND (q.trigger_reason = 'rate_limit' OR (q.remaining_percent IS NOT NULL AND q.remaining_percent <= 1))
         AND datetime(q.captured_at) >= datetime('now', '-5 hours')
     `;
-    const rows = this.db.prepare(sql).all() as Array<{
+    const stmt = this.db.prepare(sql);
+    let rows: Array<{
       account_id: string;
       resets_at: string | null;
       captured_at: string;
     }>;
+    try {
+      rows = stmt.all() as typeof rows;
+    } finally {
+      stmt.finalize();
+    }
     const now = Date.now();
     return rows.filter((r) => {
       const capMs = Date.parse(r.captured_at);
@@ -689,6 +983,59 @@ export class TelemetryDB {
   }
 
   recordTurn(turn: TurnRecord): void {
+    const prevRow = this.getPrevTurnKvStmt.get({
+      $account_id: turn.account_id,
+      $session_id: turn.session_id,
+      $turn_uuid: turn.turn_uuid,
+    }) as {
+      context_tokens_after: number | null;
+      total_input_tokens: number;
+      total_output_tokens: number;
+      created_at: string;
+    } | null;
+
+    const prevState: SessionKvState = prevRow
+      ? {
+          contextTokens:
+            prevRow.context_tokens_after && prevRow.context_tokens_after > 0
+              ? prevRow.context_tokens_after
+              : Math.max(0, (prevRow.total_input_tokens ?? 0) + (prevRow.total_output_tokens ?? 0)),
+          lastTurnEndMs: Number.isFinite(Date.parse(prevRow.created_at))
+            ? Date.parse(prevRow.created_at)
+            : null,
+        }
+      : { contextTokens: 0, lastTurnEndMs: null };
+
+    const mcpCalls = this.getMcpCallsForTurnStmt.all({
+      $turn_uuid: turn.turn_uuid,
+    }) as McpCallForAccounting[];
+
+    const createdAtIso = turn.created_at ?? new Date().toISOString();
+    const acct = computeTurnAccounting(
+      {
+        observed_model: turn.observed_model,
+        requested_model: turn.requested_model,
+        account_tier: turn.account_tier,
+        account_billing_kind: turn.account_billing_kind,
+        thinking_level: turn.thinking_level ?? "high",
+        prompt_tokens: turn.prompt_tokens,
+        mcp_result_tokens: turn.mcp_result_tokens,
+        text_output_tokens: turn.text_output_tokens,
+        mcp_call_tokens: turn.mcp_call_tokens,
+        total_output_tokens: turn.total_output_tokens,
+        mcp_call_count: turn.mcp_call_count,
+        latency_ms: turn.latency_ms,
+        created_at: createdAtIso,
+        usage_weekly_delta_pct: turn.usage_weekly_delta_pct,
+        tokenizer_id: turn.tokenizer_id,
+        mcp_calls: mcpCalls,
+      },
+      prevState,
+    );
+
+    const cacheWarmInt =
+      turn.cache_warm !== undefined ? (turn.cache_warm ? 1 : 0) : acct.cache_warm ? 1 : 0;
+
     this.insertTurnStmt.run({
       $turn_uuid: turn.turn_uuid,
       $session_id: turn.session_id,
@@ -699,7 +1046,7 @@ export class TelemetryDB {
       $interaction_mode: turn.interaction_mode,
       $thinking_level: turn.thinking_level ?? "high",
       $requested_model: turn.requested_model,
-      $observed_model: turn.observed_model ?? null,
+      $observed_model: acct.canonical_model,
       $prompt_tokens: turn.prompt_tokens,
       $mcp_result_tokens: turn.mcp_result_tokens,
       $total_input_tokens: turn.total_input_tokens,
@@ -710,6 +1057,28 @@ export class TelemetryDB {
       $latency_ms: turn.latency_ms,
       $usage_5h_delta_pct: turn.usage_5h_delta_pct ?? null,
       $status: turn.status,
+      $created_at: turn.created_at ?? null,
+      $tokenizer_id: turn.tokenizer_id ?? acct.tokenizer_id,
+      $account_billing_kind: turn.account_billing_kind ?? acct.account_billing_kind,
+      $llm_step_count: turn.llm_step_count ?? acct.llm_step_count,
+      $context_tokens_before: turn.context_tokens_before ?? acct.context_tokens_before,
+      $context_tokens_after: turn.context_tokens_after ?? acct.context_tokens_after,
+      $fresh_input_tokens: turn.fresh_input_tokens ?? acct.fresh_input_tokens,
+      $cached_input_tokens: turn.cached_input_tokens ?? acct.cached_input_tokens,
+      $cache_hit_rate: turn.cache_hit_rate ?? acct.cache_hit_rate,
+      $cache_warm: cacheWarmInt,
+      $estimated_thinking_tokens: turn.estimated_thinking_tokens ?? acct.estimated_thinking_tokens,
+      $thinking_ratio_used: turn.thinking_ratio_used ?? acct.thinking_ratio_used,
+      $thinking_estimation_method: turn.thinking_estimation_method ?? acct.thinking_estimation_method,
+      $total_effective_output_tokens:
+        turn.total_effective_output_tokens ?? acct.total_effective_output_tokens,
+      $total_effective_tokens: turn.total_effective_tokens ?? acct.total_effective_tokens,
+      $cost_cached_input_usd: turn.cost_cached_input_usd ?? acct.cost_cached_input_usd,
+      $cost_fresh_input_usd: turn.cost_fresh_input_usd ?? acct.cost_fresh_input_usd,
+      $cost_output_usd: turn.cost_output_usd ?? acct.cost_output_usd,
+      $cost_thinking_usd: turn.cost_thinking_usd ?? acct.cost_thinking_usd,
+      $estimated_api_cost_usd: turn.estimated_api_cost_usd ?? acct.estimated_api_cost_usd,
+      $usage_weekly_delta_pct: turn.usage_weekly_delta_pct ?? acct.usage_weekly_delta_pct,
     });
   }
 
@@ -722,6 +1091,8 @@ export class TelemetryDB {
       $result_tokens: call.result_tokens,
       $duration_ms: call.duration_ms,
       $is_error: call.is_error ? 1 : 0,
+      $round_step: call.round_step ?? null,
+      $created_at: call.created_at ?? null,
     });
   }
 
@@ -738,9 +1109,159 @@ export class TelemetryDB {
     });
   }
 
-  getDailyStats(accountId?: string): DailyStatsRow[] {
+  /**
+   * Idempotently recomputes all 20 S-tier telemetry fields for every historical turn
+   * in chronological order per `(account_id, session_id)` inside a single transaction.
+   */
+  backfillTelemetry(accountsMap?: Map<string, { billing_kind?: string }>): BackfillResult {
+    return this.db.transaction(() => {
+      const turnsStmt = this.db.prepare(`
+        SELECT
+          id, turn_uuid, session_id, account_id, account_tier, thinking_level,
+          requested_model, observed_model, prompt_tokens, mcp_result_tokens,
+          text_output_tokens, mcp_call_tokens, total_output_tokens, mcp_call_count,
+          latency_ms, created_at, usage_weekly_delta_pct, tokenizer_id
+        FROM turns
+        ORDER BY created_at ASC, id ASC
+      `);
+      const callsStmt = this.db.prepare(`
+        SELECT turn_uuid, arg_tokens, result_tokens, duration_ms, created_at, round_step
+        FROM mcp_calls
+        ORDER BY id ASC
+      `);
+      const updateStmt = this.db.prepare(`
+        UPDATE turns SET
+          observed_model = $observed_model,
+          tokenizer_id = $tokenizer_id,
+          account_billing_kind = $account_billing_kind,
+          llm_step_count = $llm_step_count,
+          context_tokens_before = $context_tokens_before,
+          context_tokens_after = $context_tokens_after,
+          fresh_input_tokens = $fresh_input_tokens,
+          cached_input_tokens = $cached_input_tokens,
+          cache_hit_rate = $cache_hit_rate,
+          cache_warm = $cache_warm,
+          estimated_thinking_tokens = $estimated_thinking_tokens,
+          thinking_ratio_used = $thinking_ratio_used,
+          thinking_estimation_method = $thinking_estimation_method,
+          total_effective_output_tokens = $total_effective_output_tokens,
+          total_effective_tokens = $total_effective_tokens,
+          cost_cached_input_usd = $cost_cached_input_usd,
+          cost_fresh_input_usd = $cost_fresh_input_usd,
+          cost_output_usd = $cost_output_usd,
+          cost_thinking_usd = $cost_thinking_usd,
+          estimated_api_cost_usd = $estimated_api_cost_usd,
+          usage_weekly_delta_pct = $usage_weekly_delta_pct
+        WHERE id = $id
+      `);
+
+      try {
+        const allTurns = turnsStmt.all() as Array<{
+          id: number;
+          turn_uuid: string;
+          session_id: string;
+          account_id: string;
+          account_tier: AccountTier;
+          thinking_level: string;
+          requested_model: string;
+          observed_model: string | null;
+          prompt_tokens: number;
+          mcp_result_tokens: number;
+          text_output_tokens: number;
+          mcp_call_tokens: number;
+          total_output_tokens: number;
+          mcp_call_count: number;
+          latency_ms: number;
+          created_at: string;
+          usage_weekly_delta_pct: number | null;
+          tokenizer_id: string | null;
+        }>;
+        const allCalls = callsStmt.all() as Array<McpCallForAccounting & { turn_uuid: string }>;
+
+        const callsByTurn = new Map<string, McpCallForAccounting[]>();
+        for (const c of allCalls) {
+          const list = callsByTurn.get(c.turn_uuid) ?? [];
+          list.push(c);
+          callsByTurn.set(c.turn_uuid, list);
+        }
+
+        const kvBySession = new Map<string, SessionKvState>();
+        let updated = 0;
+
+        for (const t of allTurns) {
+          const kvKey = `${t.account_id}\0${t.session_id}`;
+          const prevState = kvBySession.get(kvKey) ?? { contextTokens: 0, lastTurnEndMs: null };
+          const billingKindOverride = accountsMap?.get(t.account_id)?.billing_kind;
+
+          const acct = computeTurnAccounting(
+            {
+              observed_model: t.observed_model,
+              requested_model: t.requested_model,
+              account_tier: t.account_tier,
+              account_billing_kind: billingKindOverride,
+              thinking_level: t.thinking_level,
+              prompt_tokens: t.prompt_tokens,
+              mcp_result_tokens: t.mcp_result_tokens,
+              text_output_tokens: t.text_output_tokens,
+              mcp_call_tokens: t.mcp_call_tokens,
+              total_output_tokens: t.total_output_tokens,
+              mcp_call_count: t.mcp_call_count,
+              latency_ms: t.latency_ms,
+              created_at: t.created_at,
+              usage_weekly_delta_pct: t.usage_weekly_delta_pct,
+              tokenizer_id: t.tokenizer_id ?? undefined,
+              mcp_calls: callsByTurn.get(t.turn_uuid) ?? [],
+            },
+            prevState,
+          );
+
+          kvBySession.set(kvKey, acct.next_kv_state);
+
+          updateStmt.run({
+            $id: t.id,
+            $observed_model: acct.canonical_model,
+            $tokenizer_id: acct.tokenizer_id,
+            $account_billing_kind: acct.account_billing_kind,
+            $llm_step_count: acct.llm_step_count,
+            $context_tokens_before: acct.context_tokens_before,
+            $context_tokens_after: acct.context_tokens_after,
+            $fresh_input_tokens: acct.fresh_input_tokens,
+            $cached_input_tokens: acct.cached_input_tokens,
+            $cache_hit_rate: acct.cache_hit_rate,
+            $cache_warm: acct.cache_warm ? 1 : 0,
+            $estimated_thinking_tokens: acct.estimated_thinking_tokens,
+            $thinking_ratio_used: acct.thinking_ratio_used,
+            $thinking_estimation_method: acct.thinking_estimation_method,
+            $total_effective_output_tokens: acct.total_effective_output_tokens,
+            $total_effective_tokens: acct.total_effective_tokens,
+            $cost_cached_input_usd: acct.cost_cached_input_usd,
+            $cost_fresh_input_usd: acct.cost_fresh_input_usd,
+            $cost_output_usd: acct.cost_output_usd,
+            $cost_thinking_usd: acct.cost_thinking_usd,
+            $estimated_api_cost_usd: acct.estimated_api_cost_usd,
+            $usage_weekly_delta_pct: acct.usage_weekly_delta_pct,
+          });
+          updated += 1;
+        }
+
+        return { updated, sessions: kvBySession.size };
+      } finally {
+        turnsStmt.finalize();
+        callsStmt.finalize();
+        updateStmt.finalize();
+      }
+    })();
+  }
+
+  getDailyStats(accountId?: string, timeZone?: string): DailyStatsRow[] {
+    if (timeZone && timeZone !== "UTC") {
+      return this.getDailyStatsInTimeZone(accountId, timeZone);
+    }
     const where = accountId ? "WHERE t.account_id = $account_id" : "";
-    const quotaWhere = accountId ? "WHERE account_id = $account_id" : "";
+    // P2 #20: Filter daily_quota CTE to 5h window_type only (plus account_id when filtered).
+    const quotaWhere = accountId
+      ? "WHERE window_type = '5h' AND account_id = $account_id"
+      : "WHERE window_type = '5h'";
     const sql = `
       WITH daily_quota AS (
         SELECT substr(captured_at, 1, 10) AS day, MAX(used_percent) AS peak_usage_pct
@@ -760,18 +1281,149 @@ export class TelemetryDB {
         SUM(t.mcp_call_count) AS mcp_calls,
         SUM(CASE WHEN t.status = 'rate_limited' THEN 1 ELSE 0 END) AS rate_limit_hits,
         dq.peak_usage_pct,
-        SUM(t.usage_5h_delta_pct) AS usage_5h_delta_sum
+        SUM(t.usage_5h_delta_pct) AS usage_5h_delta_sum,
+        COALESCE(SUM(t.fresh_input_tokens), 0) AS fresh_input_tokens,
+        COALESCE(SUM(t.cached_input_tokens), 0) AS cached_input_tokens,
+        CASE
+          WHEN COALESCE(SUM(t.fresh_input_tokens + t.cached_input_tokens), 0) > 0
+            THEN CAST(COALESCE(SUM(t.cached_input_tokens), 0) AS REAL) / SUM(t.fresh_input_tokens + t.cached_input_tokens)
+          ELSE 0
+        END AS cache_hit_rate,
+        COALESCE(SUM(t.estimated_thinking_tokens), 0) AS estimated_thinking_tokens,
+        COALESCE(SUM(t.total_effective_tokens), 0) AS total_effective_tokens,
+        COALESCE(SUM(t.estimated_api_cost_usd), 0) AS estimated_api_cost_usd
       FROM turns t
       LEFT JOIN daily_quota dq ON dq.day = substr(t.created_at, 1, 10)
       ${where}
       GROUP BY day, t.interaction_mode
       ORDER BY day DESC, t.interaction_mode ASC
     `;
-    return this.db.prepare(sql).all(accountId ? { $account_id: accountId } : {}) as DailyStatsRow[];
+    const stmt = this.db.prepare(sql);
+    try {
+      return stmt.all(accountId ? { $account_id: accountId } : {}) as DailyStatsRow[];
+    } finally {
+      stmt.finalize();
+    }
   }
 
-  /** Aggregates token burn in 5-hour buckets. */
-  getWindowStats(accountId?: string, windowHours = 5): WindowStatsRow[] {
+  private getDailyStatsInTimeZone(accountId: string | undefined, timeZone: string): DailyStatsRow[] {
+    const turnWhere = accountId ? "WHERE account_id = $account_id" : "";
+    const quotaWhere = accountId
+      ? "WHERE window_type = '5h' AND account_id = $account_id"
+      : "WHERE window_type = '5h'";
+    const turnsStmt = this.db.prepare(`
+      SELECT
+        created_at, interaction_mode, prompt_tokens, mcp_result_tokens,
+        total_input_tokens, total_output_tokens, mcp_call_count, status,
+        usage_5h_delta_pct, fresh_input_tokens, cached_input_tokens,
+        estimated_thinking_tokens, total_effective_tokens, estimated_api_cost_usd
+      FROM turns
+      ${turnWhere}
+    `);
+    const quotaStmt = this.db.prepare(`
+      SELECT captured_at, used_percent
+      FROM quota_snapshots
+      ${quotaWhere}
+    `);
+    try {
+      const params: Record<string, string> = accountId ? { $account_id: accountId } : {};
+      const quotaRows = quotaStmt.all(params) as Array<{ captured_at: string; used_percent: number | null }>;
+      const peakByDay = new Map<string, number>();
+      for (const q of quotaRows) {
+        if (q.used_percent === null || q.used_percent === undefined) continue;
+        const day = formatDateInTz(q.captured_at, timeZone);
+        const cur = peakByDay.get(day);
+        if (cur === undefined || q.used_percent > cur) {
+          peakByDay.set(day, q.used_percent);
+        }
+      }
+
+      const turnRows = turnsStmt.all(params) as Array<{
+        created_at: string;
+        interaction_mode: InteractionMode;
+        prompt_tokens: number;
+        mcp_result_tokens: number;
+        total_input_tokens: number;
+        total_output_tokens: number;
+        mcp_call_count: number;
+        status: string;
+        usage_5h_delta_pct: number | null;
+        fresh_input_tokens: number;
+        cached_input_tokens: number;
+        estimated_thinking_tokens: number;
+        total_effective_tokens: number;
+        estimated_api_cost_usd: number;
+      }>;
+
+      const buckets = new Map<string, DailyStatsRow & { hasDelta: boolean }>();
+      for (const t of turnRows) {
+        const day = formatDateInTz(t.created_at, timeZone);
+        const key = `${day}\0${t.interaction_mode}`;
+        let row = buckets.get(key);
+        if (!row) {
+          row = {
+            day,
+            interaction_mode: t.interaction_mode,
+            turns: 0,
+            prompt_tokens: 0,
+            mcp_result_tokens: 0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_tokens: 0,
+            mcp_calls: 0,
+            rate_limit_hits: 0,
+            peak_usage_pct: peakByDay.get(day) ?? null,
+            usage_5h_delta_sum: null,
+            fresh_input_tokens: 0,
+            cached_input_tokens: 0,
+            cache_hit_rate: 0,
+            estimated_thinking_tokens: 0,
+            total_effective_tokens: 0,
+            estimated_api_cost_usd: 0,
+            hasDelta: false,
+          };
+          buckets.set(key, row);
+        }
+        row.turns += 1;
+        row.prompt_tokens += t.prompt_tokens;
+        row.mcp_result_tokens += t.mcp_result_tokens;
+        row.total_input_tokens += t.total_input_tokens;
+        row.total_output_tokens += t.total_output_tokens;
+        row.total_tokens += t.total_input_tokens + t.total_output_tokens;
+        row.mcp_calls += t.mcp_call_count;
+        if (t.status === "rate_limited") row.rate_limit_hits += 1;
+        if (t.usage_5h_delta_pct !== null && t.usage_5h_delta_pct !== undefined) {
+          row.usage_5h_delta_sum = (row.usage_5h_delta_sum ?? 0) + t.usage_5h_delta_pct;
+          row.hasDelta = true;
+        }
+        row.fresh_input_tokens += t.fresh_input_tokens ?? 0;
+        row.cached_input_tokens += t.cached_input_tokens ?? 0;
+        row.estimated_thinking_tokens += t.estimated_thinking_tokens ?? 0;
+        row.total_effective_tokens += t.total_effective_tokens ?? 0;
+        row.estimated_api_cost_usd += t.estimated_api_cost_usd ?? 0;
+      }
+
+      const result: DailyStatsRow[] = [];
+      for (const r of buckets.values()) {
+        const denom = r.fresh_input_tokens + r.cached_input_tokens;
+        const { hasDelta: _, ...clean } = r;
+        clean.cache_hit_rate = denom > 0 ? r.cached_input_tokens / denom : 0;
+        result.push(clean);
+      }
+      result.sort((a, b) =>
+        a.day !== b.day
+          ? b.day.localeCompare(a.day)
+          : a.interaction_mode.localeCompare(b.interaction_mode),
+      );
+      return result;
+    } finally {
+      turnsStmt.finalize();
+      quotaStmt.finalize();
+    }
+  }
+
+  /** Aggregates token burn in N-hour buckets (default 5h). */
+  getWindowStats(accountId?: string, windowHours = 5, timeZone?: string): WindowStatsRow[] {
     const safeHours = Number.isFinite(windowHours) ? Math.max(1, Math.floor(windowHours)) : 5;
     const seconds = safeHours * 3600;
     const where = accountId ? "WHERE account_id = $account_id" : "";
@@ -783,59 +1435,71 @@ export class TelemetryDB {
         SUM(total_input_tokens) AS total_input_tokens,
         SUM(total_output_tokens) AS total_output_tokens,
         SUM(total_input_tokens + total_output_tokens) AS total_tokens,
-        SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END) AS rate_limit_hits
+        SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END) AS rate_limit_hits,
+        COALESCE(SUM(fresh_input_tokens), 0) AS fresh_input_tokens,
+        COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+        CASE
+          WHEN COALESCE(SUM(fresh_input_tokens + cached_input_tokens), 0) > 0
+            THEN CAST(COALESCE(SUM(cached_input_tokens), 0) AS REAL) / SUM(fresh_input_tokens + cached_input_tokens)
+          ELSE 0
+        END AS cache_hit_rate,
+        COALESCE(SUM(estimated_thinking_tokens), 0) AS estimated_thinking_tokens,
+        COALESCE(SUM(total_effective_tokens), 0) AS total_effective_tokens,
+        COALESCE(SUM(estimated_api_cost_usd), 0) AS estimated_api_cost_usd
       FROM turns
       ${where}
       GROUP BY window_start, interaction_mode
       ORDER BY window_start DESC, interaction_mode ASC
     `;
-    return this.db.prepare(sql).all(accountId ? { $account_id: accountId } : {}) as WindowStatsRow[];
+    const stmt = this.db.prepare(sql);
+    try {
+      const rows = stmt.all(accountId ? { $account_id: accountId } : {}) as WindowStatsRow[];
+      if (timeZone && timeZone !== "UTC") {
+        return rows.map((r) => ({
+          ...r,
+          window_start: formatWindowInTz(r.window_start, timeZone),
+        }));
+      }
+      return rows;
+    } finally {
+      stmt.finalize();
+    }
   }
 
   getAccountUsageSummaries(accounts: AccountEntry[], filterAccountId?: string): AccountUsageSummary[] {
     const selected = filterAccountId
       ? accounts.filter((a) => a.id === filterAccountId)
       : accounts;
-    const aggStmt = this.db.prepare(`
-      SELECT
-        COUNT(*) AS turns,
-        COALESCE(SUM(total_input_tokens), 0) AS total_input_tokens,
-        COALESCE(SUM(total_output_tokens), 0) AS total_output_tokens,
-        COALESCE(SUM(total_input_tokens + total_output_tokens), 0) AS total_tokens,
-        COALESCE(SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END), 0) AS rate_limit_hits,
-        MAX(created_at) AS last_turn_at
-      FROM turns
-      WHERE account_id = $account_id
-    `);
-    const snapStmt = this.db.prepare(`
-      SELECT used_percent, remaining_percent, resets_at, captured_at
-      FROM quota_snapshots
-      WHERE account_id = $account_id AND window_type = $window_type
-      ORDER BY captured_at DESC, id DESC
-      LIMIT 1
-    `);
     return selected.map((a) => {
-      const agg = aggStmt.get({ $account_id: a.id }) as {
+      const agg = this.accountAggStmt.get({ $account_id: a.id }) as {
         turns: number;
         total_input_tokens: number;
         total_output_tokens: number;
         total_tokens: number;
+        fresh_input_tokens: number;
+        cached_input_tokens: number;
+        estimated_thinking_tokens: number;
+        total_effective_tokens: number;
+        estimated_api_cost_usd: number;
         rate_limit_hits: number;
         last_turn_at: string | null;
       };
-      const w5 = snapStmt.get({ $account_id: a.id, $window_type: "5h" }) as {
+      const w5 = this.accountSnapStmt.get({ $account_id: a.id, $window_type: "5h" }) as {
         used_percent: number | null;
         remaining_percent: number | null;
         resets_at: string | null;
         captured_at: string;
       } | null;
-      const ww = snapStmt.get({ $account_id: a.id, $window_type: "weekly" }) as {
+      const ww = this.accountSnapStmt.get({ $account_id: a.id, $window_type: "weekly" }) as {
         used_percent: number | null;
         remaining_percent: number | null;
         resets_at: string | null;
         captured_at: string;
       } | null;
       const capturedAt = [w5?.captured_at, ww?.captured_at].filter(Boolean).sort().at(-1) ?? null;
+      const freshIn = agg.fresh_input_tokens ?? 0;
+      const cachedIn = agg.cached_input_tokens ?? 0;
+      const hitRate = freshIn + cachedIn > 0 ? cachedIn / (freshIn + cachedIn) : 0;
       return {
         account_id: a.id,
         tier: a.tier,
@@ -846,6 +1510,12 @@ export class TelemetryDB {
         total_input_tokens: agg.total_input_tokens ?? 0,
         total_output_tokens: agg.total_output_tokens ?? 0,
         total_tokens: agg.total_tokens ?? 0,
+        fresh_input_tokens: freshIn,
+        cached_input_tokens: cachedIn,
+        cache_hit_rate: hitRate,
+        estimated_thinking_tokens: agg.estimated_thinking_tokens ?? 0,
+        total_effective_tokens: agg.total_effective_tokens ?? 0,
+        estimated_api_cost_usd: agg.estimated_api_cost_usd ?? 0,
         rate_limit_hits: agg.rate_limit_hits ?? 0,
         last_turn_at: agg.last_turn_at ?? null,
         five_hour_used_pct: w5?.used_percent ?? null,
@@ -867,20 +1537,40 @@ export class TelemetryDB {
         t.created_at,
         t.account_id,
         t.account_tier,
+        t.account_billing_kind,
         t.driver,
         t.interaction_mode,
         t.thinking_level,
         t.requested_model,
         t.observed_model,
+        t.tokenizer_id,
+        t.llm_step_count,
+        t.context_tokens_before,
+        t.context_tokens_after,
         t.prompt_tokens,
         t.mcp_result_tokens,
         t.total_input_tokens,
+        t.fresh_input_tokens,
+        t.cached_input_tokens,
+        t.cache_hit_rate,
+        t.cache_warm,
         t.text_output_tokens,
         t.mcp_call_tokens,
         t.total_output_tokens,
+        t.estimated_thinking_tokens,
+        t.thinking_ratio_used,
+        t.thinking_estimation_method,
+        t.total_effective_output_tokens,
+        t.total_effective_tokens,
+        t.cost_cached_input_usd,
+        t.cost_fresh_input_usd,
+        t.cost_output_usd,
+        t.cost_thinking_usd,
+        t.estimated_api_cost_usd,
         t.mcp_call_count,
         t.latency_ms,
         t.usage_5h_delta_pct,
+        t.usage_weekly_delta_pct,
         t.status,
         (
           SELECT q.used_percent
@@ -895,7 +1585,12 @@ export class TelemetryDB {
       ${where}
       ORDER BY t.created_at ASC
     `;
-    return this.db.prepare(sql).all(accountId ? { $account_id: accountId } : {}) as ExportRow[];
+    const stmt = this.db.prepare(sql);
+    try {
+      return stmt.all(accountId ? { $account_id: accountId } : {}) as ExportRow[];
+    } finally {
+      stmt.finalize();
+    }
   }
 
   close(): void {

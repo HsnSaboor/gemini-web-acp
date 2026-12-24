@@ -1,7 +1,5 @@
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname } from "node:path";
 import vm from "node:vm";
 import { resolveFsPath } from "../config.ts";
 import { assertPathAllowed, redactSecrets } from "./guard.ts";
@@ -17,6 +15,7 @@ import { normalizeNamespaceName, type UserMcpManager, type UserMcpToolSpec } fro
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_TIMEOUT_MS = 45_000;
 const MAX_OUTPUT_CHARS = 32_000;
+const MAX_IMAGE_FILE_BYTES = 15 * 1024 * 1024;
 
 const EXT_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -50,6 +49,7 @@ function formatAny(val: unknown): string {
 function unwrapToolResult(
   result: McpToolResult,
   collectedImages: Array<{ data: string; mimeType: string }>,
+  opts?: { preserveRawText?: boolean },
 ): unknown {
   const texts: string[] = [];
   for (const b of result.content) {
@@ -70,7 +70,13 @@ function unwrapToolResult(
   if (result.isError) {
     throw new Error(combined || "Tool call failed");
   }
-  if ((combined.startsWith("{") && combined.endsWith("}")) || (combined.startsWith("[") && combined.endsWith("]"))) {
+  if (result.structuredContent !== undefined) {
+    return result.structuredContent;
+  }
+  if (
+    !opts?.preserveRawText &&
+    ((combined.startsWith("{") && combined.endsWith("}")) || (combined.startsWith("[") && combined.endsWith("]")))
+  ) {
     try {
       return JSON.parse(combined);
     } catch {
@@ -93,9 +99,13 @@ function summarizeSchemaParams(schema: Record<string, unknown>): string {
 }
 
 /**
- * Pi-Bolt-parity `codemode` MCP tool: executes short async JavaScript scripts in a sandboxed
- * `node:vm` context with full access to local `pi` tools, T3 Code tools, and all configured
+ * Pi-Bolt-parity `codemode` MCP tool: executes short async JavaScript scripts in a `node:vm`
+ * context with full access to local `pi` tools, T3 Code tools, and all configured
  * `~/.pi/agent/mcp.json` + `<cwd>/.pi/mcp.json` MCP servers (`search`, `n8n`, `android-pilot`, `sheet`, ...).
+ *
+ * Security model: `codemode` runs at the **same trust boundary as `bash`** (single-threaded
+ * `node:vm` is a convenience/scoping layer, not an OS-level isolation boundary against hostile
+ * code or runaway async microtask loops).
  */
 export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
   const configuredNs = deps.userMcp.getConfigs().map((c) => normalizeNamespaceName(c.name));
@@ -160,7 +170,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
           if (!ok) throw new Error(`Permission denied for '${tool.name}'`);
         }
         const res = await tool.execute(cleanArgs, scriptCtx);
-        return unwrapToolResult(res, collectedImages);
+        return unwrapToolResult(res, collectedImages, { preserveRawText: tool.name === "read" });
       };
 
       const invokeUserMcpTool = async (
@@ -179,7 +189,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
 
       const makeNamespaceProxy = (serverName: string) =>
         new Proxy(
-          {},
+          Object.create(null) as Record<string, unknown>,
           {
             get(_target, prop) {
               if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
@@ -189,29 +199,31 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
           },
         );
 
-      const toolsProxy = new Proxy(
-        {
-          call: async (name: string, toolArgs: Record<string, unknown> = {}) => {
-            const direct = baseByName.get(name);
-            if (direct) return invokeBaseTool(direct, toolArgs);
-            const mcpMatch = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/.exec(name);
-            if (mcpMatch?.[1] && mcpMatch[2]) {
-              const resolved = deps.userMcp.resolveServerName(mcpMatch[1]);
-              if (resolved) return invokeUserMcpTool(resolved, mcpMatch[2], toolArgs);
-            }
-            const dot = name.indexOf(".");
-            if (dot > 0) {
-              const ns = name.slice(0, dot);
-              const tn = name.slice(dot + 1);
-              return invokeUserMcpTool(ns, tn, toolArgs);
-            }
-            throw new Error(`Unknown tool '${name}'. Use api() or searchTools() to inspect available tools.`);
-          },
+      const toolsTarget = Object.assign(Object.create(null) as Record<string, unknown>, {
+        call: async (name: string, toolArgs: Record<string, unknown> = {}) => {
+          const direct = baseByName.get(name);
+          if (direct) return invokeBaseTool(direct, toolArgs);
+          const mcpMatch = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/.exec(name);
+          if (mcpMatch?.[1] && mcpMatch[2]) {
+            const resolved = deps.userMcp.resolveServerName(mcpMatch[1]);
+            if (resolved) return invokeUserMcpTool(resolved, mcpMatch[2], toolArgs);
+          }
+          const dot = name.indexOf(".");
+          if (dot > 0) {
+            const ns = name.slice(0, dot);
+            const tn = name.slice(dot + 1);
+            return invokeUserMcpTool(ns, tn, toolArgs);
+          }
+          throw new Error(`Unknown tool '${name}'. Use api() or searchTools() to inspect available tools.`);
         },
+      });
+
+      const toolsProxy = new Proxy(
+        toolsTarget,
         {
           get(target, prop) {
             if (typeof prop !== "string") return undefined;
-            if (prop in target) return (target as Record<string, unknown>)[prop];
+            if (Object.prototype.hasOwnProperty.call(target, prop)) return target[prop];
             const direct = baseByName.get(prop);
             if (direct) {
               return (toolArgs?: Record<string, unknown>) => invokeBaseTool(direct, toolArgs ?? {});
@@ -230,7 +242,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
               return makeNamespaceProxy(resolvedServer);
             }
             // Support camelCase lookup for snake_case core/T3 tools (e.g. readFiles -> read_files).
-            const snake = prop.replace(/([A-Z])/g, "_$1").toLowerCase();
+            const snake = prop.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
             const snakeTool = baseByName.get(snake);
             if (snakeTool) {
               return (toolArgs?: Record<string, unknown>) => invokeBaseTool(snakeTool, toolArgs ?? {});
@@ -452,12 +464,14 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         if (!pathOrBase64) throw new Error("image() requires a file path or base64 data");
         let b64 = pathOrBase64;
         let mime = mimeType ?? "image/png";
+        let fromFile = false;
         if (pathOrBase64.startsWith("data:")) {
-          const m = /^data:([^;]+);base64,(.+)$/.exec(pathOrBase64);
-          if (m?.[1] && m[2]) {
-            mime = m[1];
-            b64 = m[2];
+          const m = /^data:([^;]+);base64,(.+)$/s.exec(pathOrBase64);
+          if (!m?.[1] || !m[2]) {
+            throw new Error("image() received malformed data URI (expected data:<mime>;base64,<data>)");
           }
+          mime = m[1];
+          b64 = m[2];
         } else if (!pathOrBase64.includes("\n") && pathOrBase64.length < 1024) {
           const maybePath = resolveFsPath(pathOrBase64, ctx.cwd);
           let fileExists = false;
@@ -468,8 +482,16 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
           }
           if (fileExists) {
             assertPathAllowed(maybePath, ctx.cwd, deps.allowlist);
+            const st = statSync(maybePath);
+            if (!st.isFile()) {
+              throw new Error(`Image path is not a file: ${pathOrBase64}`);
+            }
+            if (st.size > MAX_IMAGE_FILE_BYTES) {
+              throw new Error(`Image file exceeds ${MAX_IMAGE_FILE_BYTES / (1024 * 1024)}MB limit: ${pathOrBase64}`);
+            }
             b64 = readFileSync(maybePath).toString("base64");
             mime = mimeType ?? EXT_MIME[extname(maybePath).toLowerCase()] ?? "image/png";
+            fromFile = true;
           } else if (
             /^(?:\/|\.\.?\/|~\/)/.test(pathOrBase64) ||
             /\.(?:png|jpe?g|webp|gif|avif|svg)$/i.test(pathOrBase64)
@@ -477,16 +499,23 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
             throw new Error(`Image file not found: ${pathOrBase64}`);
           }
         }
+        if (!fromFile) {
+          const trimmed = b64.trim();
+          if (!trimmed || !/^[A-Za-z0-9+/=\s]+$/.test(trimmed)) {
+            throw new Error("image() expects a valid file path, data URI, or base64 string");
+          }
+          b64 = trimmed;
+        }
         collectedImages.push({ data: b64, mimeType: mime });
         return `[queued image: ${mime}]`;
       };
 
-      const sandboxConsole = {
+      const sandboxConsole = Object.assign(Object.create(null) as Record<string, (...a: unknown[]) => void>, {
         log: (...a: unknown[]) => logs.push(a.map(formatAny).join(" ")),
         info: (...a: unknown[]) => logs.push(a.map(formatAny).join(" ")),
         warn: (...a: unknown[]) => logs.push("[warn] " + a.map(formatAny).join(" ")),
         error: (...a: unknown[]) => logs.push("[error] " + a.map(formatAny).join(" ")),
-      };
+      });
 
       let finished = false;
       const activeScriptTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -494,7 +523,13 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         if (finished) return 0 as unknown as ReturnType<typeof setTimeout>;
         const t = setTimeout(() => {
           activeScriptTimers.delete(t);
-          if (!finished) fn(...rest);
+          if (!finished) {
+            try {
+              fn(...rest);
+            } catch (err) {
+              sandboxConsole.error(err instanceof Error ? err.message : String(err));
+            }
+          }
         }, ms);
         activeScriptTimers.add(t);
         return t;
@@ -504,7 +539,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         clearTimeout(t);
       };
 
-      const sandbox = vm.createContext({
+      const sandboxGlobals = Object.assign(Object.create(null) as Record<string, unknown>, {
         tools: toolsProxy,
         api,
         searchTools,
@@ -533,6 +568,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         TextDecoder,
         Buffer,
       });
+      const sandbox = vm.createContext(sandboxGlobals);
 
       const wrapped = `(async () => {\n${code}\n})()`;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -541,6 +577,8 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
       try {
         const script = new vm.Script(wrapped, { filename: "codemode.js" });
         const runPromise = Promise.resolve(script.runInContext(sandbox, { timeout: Math.min(timeoutMs, 10_000) }));
+        // Swallow any late rejection if timeout/abort settles the outer promise first.
+        runPromise.catch(() => {});
 
         const resultValue = await new Promise<unknown>((resolve, reject) => {
           timer = setTimeout(() => {
@@ -598,15 +636,4 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
       }
     },
   };
-}
-
-/** Optional helper to persist a base64 image block to a temp path (used in tests/debug). */
-export function writeTempCodemodeImage(base64: string, mimeType = "image/png"): string {
-  const dir = join(tmpdir(), "gemini-web-acp-codemode-images");
-  mkdirSync(dir, { recursive: true });
-  const hash = createHash("sha256").update(base64).digest("hex").slice(0, 12);
-  const ext = mimeType === "image/jpeg" ? ".jpg" : mimeType === "image/webp" ? ".webp" : ".png";
-  const p = join(dir, `cm-${Date.now()}-${randomBytes(3).toString("hex")}-${hash}${ext}`);
-  writeFileSync(p, Buffer.from(base64, "base64"));
-  return p;
 }
