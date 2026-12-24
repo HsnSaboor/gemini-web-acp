@@ -11,3 +11,5 @@ artifacts/
 .env
 .env.*
 .DS_Store
+
+.tmp/
