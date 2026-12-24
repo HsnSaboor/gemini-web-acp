@@ -152,7 +152,9 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
   const mcpServer = startMcpServer({
     config: config.mcp,
     telemetry,
-    getSession: () => session,
+    // The standalone hub must never hijack explicit ACP session tool calls.
+    getSession: (sid) => (sid ? null : session),
+    preferPeers: true,
   });
 
   console.log(`MCP server ready: ${mcpServer.url}`);

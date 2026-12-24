@@ -44,6 +44,7 @@ export interface McpServerOptions {
   config: McpConfig;
   telemetry?: TelemetryDB;
   getSession: (sessionId?: string) => McpSessionLike | null;
+  preferPeers?: boolean;
 }
 
 const SERVER_INFO = { name: "gemini-web-acp", version: "0.1.0" } as const;
@@ -194,7 +195,7 @@ export interface RunningMcpServer {
  * primary hub so `tools/call` routes transparently by `session_id`.
  */
 export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
-  const { config, telemetry, getSession } = opts;
+  const { config, telemetry, getSession, preferPeers } = opts;
   const peers = new Map<string, number>(); // sessionId -> peer localhost port
   const ownSessions = new Set<string>(); // sessions owned by this process
   const registeredWithHubId = new Map<string, string>(); // sessionId -> last primary hubId that acked
@@ -363,7 +364,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
 
       if (method === "tools/list") {
         const session = getSession();
-        if (!session && isPrimary && peers.size > 0) {
+        if ((preferPeers || !session) && isPrimary && peers.size > 0) {
           for (const [peerSid, peerPort] of [...peers.entries()].reverse()) {
             const forwarded = await forwardToPeer(peerSid, peerPort, rawBodyText, req.headers);
             if (forwarded) return forwarded;

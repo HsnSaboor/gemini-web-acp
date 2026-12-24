@@ -128,9 +128,11 @@ export function buildDevmodePrompt(params: {
     parts.push(
       `${params.mention} [acp_session_id=${params.sessionId} mode=${params.mode} thinking=${params.thinkingLevel}]`,
     );
+    parts.push(`MCP routing: pass session_id="${params.sessionId}" in every ${params.mention} tool call (including codemode).`);
     parts.push(params.mode === "task" && params.includeTaskGuardrail ? TASK_MODE_GUARDRAIL : CHAT_MODE_PREAMBLE);
   } else {
     parts.push(`[acp_session_id=${params.sessionId}]`);
+    parts.push(`MCP routing: pass session_id="${params.sessionId}" in every ${params.mention} tool call.`);
   }
   if (params.systemContext?.trim()) parts.push(params.systemContext.trim());
   if (params.handoffBlock?.trim()) parts.push(params.handoffBlock.trim());
