@@ -10,7 +10,11 @@ import {
   PERF_STYLE_SHIM,
 } from "../src/browser/ardia-client.ts";
 import { computeStreamDelta } from "../src/browser/markdown.ts";
-import { defaultConfig } from "../src/config.ts";
+import { defaultAccounts, defaultConfig } from "../src/config.ts";
+import { AccountPool } from "../src/browser/pool.ts";
+import { DevmodeDriver } from "../src/browser/devmode-driver.ts";
+import type { BrowserClient } from "../src/browser/ardia-client.ts";
+import { SessionContext } from "../src/acp/session.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
 
 describe("S-tier performance, streaming fidelity, titles, usage & handoff regressions", () => {
@@ -160,6 +164,132 @@ describe("S-tier performance, streaming fidelity, titles, usage & handoff regres
     // Slot was cleared prior to Turn 3 (and then repopulated by the fresh Turn 3 result)
     expect(emitted.find((m) => m.id === 3)?.result).toBeTruthy();
 
+    db.close();
+  });
+
+  test("DevmodeDriver ignores previous-turn model-response when Angular wipes data-gwa-stale or node precedes latest user-query", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-prev-reply-"));
+    const cfg = defaultConfig("test-secret");
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+    const db = new TelemetryDB(join(dir, "telemetry.db"));
+    const prevReply = "Previous turn final response that must NEVER be re-emitted.";
+    const prevSig = `${prevReply.length}:${prevReply.slice(0, 48)}:${prevReply.slice(-48)}`;
+    const convUrl = "https://gemini.google.com/u/1/devmode/abc?pageId=none";
+    let poll = 0;
+
+    const mockClient: BrowserClient = {
+      listTabs: async () => [],
+      openTabInGroup: async () => "tab-stale-1",
+      navigate: async () => {},
+      closeTab: async () => {},
+      listGroups: async () => [],
+      holdTabs: async () => {},
+      releaseTabs: async () => {},
+      dispose: () => {},
+      evalInTab: async <T>(_tabId: string, expr: string): Promise<T> => {
+        if (expr.includes("Change app:")) return { state: "selected", label: "GeminiACP" } as T;
+        if (expr.includes("Open mode picker") && expr.includes("hasBadge")) return { clicked: false, hasBadge: true, badge: "Neon" } as T;
+        if (expr.includes("appliedThinking")) return { badge: "Neon", appliedThinking: "high" } as T;
+        if (expr.includes("Developer Mode") && expr.includes("ACTIVE")) return "ACTIVE:99/99" as T;
+        if (expr.includes("tools/i.exec")) return 99 as T;
+        if (expr.includes("mat-progress-bar") && expr.includes("hasStop")) return { busy: false, hasStop: false } as T;
+        if (expr.includes("modalState") && expr.includes("stopEnabled")) {
+          return { modalState: "NONE", stopEnabled: false, stopDisabled: false, busyIndicator: false } as T;
+        }
+        if (expr.includes("prevLastSig") && expr.includes("execCommand")) {
+          return { prevCount: 9, prevUserQueryCount: 9, prevLastTextLen: prevReply.length, prevLastSig: prevSig, editorLen: 12 } as T;
+        }
+        if (expr.includes("EDITOR_EMPTY") && expr.includes("CLICKED")) return { state: "CLICKED" } as T;
+        if (expr.includes("MODAL_SEEN") && expr.includes("SUBMITTED")) return "SUBMITTED" as T;
+        if (expr.includes("window.__gwaSnapKey")) {
+          poll += 1;
+          if (poll === 1) {
+            // Angular wiped data-gwa-stale on the previous turn's response before new response mounted
+            return {
+              count: 9,
+              freshCount: 1,
+              text: prevReply,
+              thoughtText: "",
+              generating: false,
+              hasCompletedActions: true,
+              hasArtifacts: false,
+              userQueryCount: 9,
+              lastAllTextLen: prevReply.length,
+              lastAllSig: prevSig,
+              lastAllAfterLatestUq: false,
+              alertText: "",
+              badge: "Neon",
+              sendReady: true,
+            } as T;
+          }
+          if (poll === 2) {
+            // New user-query mounted, previous model-response precedes latestUq and mutated slightly
+            return {
+              count: 9,
+              freshCount: 0,
+              text: "",
+              thoughtText: "",
+              generating: true,
+              hasCompletedActions: false,
+              hasArtifacts: false,
+              userQueryCount: 10,
+              lastAllTextLen: prevReply.length + 2,
+              lastAllSig: `${prevReply.length + 2}:changed:tail`,
+              lastAllAfterLatestUq: false,
+              alertText: "",
+              badge: "Neon",
+              sendReady: false,
+            } as T;
+          }
+          // Real new model-response mounts AFTER latest user-query
+          const realReply = "Brand new response for the current turn!";
+          return {
+            count: 10,
+            freshCount: 1,
+            text: realReply,
+            thoughtText: "",
+            generating: poll === 3,
+            hasCompletedActions: poll >= 4,
+            hasArtifacts: false,
+            userQueryCount: 10,
+            lastAllTextLen: realReply.length,
+            lastAllSig: `${realReply.length}:${realReply.slice(0, 48)}:${realReply.slice(-48)}`,
+            lastAllAfterLatestUq: true,
+            alertText: "",
+            badge: "Neon",
+            sendReady: poll >= 4,
+          } as T;
+        }
+        if (expr.includes("verifyDeadline")) return true as T;
+        if (expr.includes("conversations-list")) return convUrl as T;
+        if (expr.includes("conversation-title-text")) return ["Fresh Turn Title"] as T;
+        if (expr.includes("model-response") && expr.includes(".length")) return 9 as T;
+        return true as T;
+      },
+    };
+
+    const pool = new AccountPool(defaultAccounts().accounts, mockClient, cfg.browser);
+    const driver = new DevmodeDriver(mockClient, pool, cfg, db);
+    const session = await SessionContext.create({ cwd: dir, config: cfg });
+    session.beginTurn("current turn prompt");
+
+    const chunks: string[] = [];
+    const res = await driver.runTurn({
+      session,
+      promptText: "current turn prompt",
+      onChunk: (d) => chunks.push(d),
+      onNotice: () => {},
+      signal: session.abortController!.signal,
+    });
+
+    expect(res.status).toBe("ok");
+    expect(res.text).toBe("Brand new response for the current turn!");
+    expect(chunks.join("")).toBe("Brand new response for the current turn!");
+    expect(chunks.join("")).not.toContain("Previous turn final response");
+
+    session.dispose();
+    pool.dispose();
     db.close();
   });
 });

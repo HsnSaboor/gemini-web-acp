@@ -1324,6 +1324,7 @@ export class DevmodeDriver implements PromptExecutor {
         userQueryCount: number;
         lastAllTextLen: number;
         lastAllSig: string;
+        lastAllAfterLatestUq?: boolean;
         alertText: string;
         badge: string;
         modalOpen?: boolean;
@@ -1338,16 +1339,24 @@ export class DevmodeDriver implements PromptExecutor {
           params.tabId,
           `(() => {
           ${preamble}
+          const uqNodes = [...document.querySelectorAll('user-query, [data-message-author-role="user"]')];
+          const userQueryCount = uqNodes.length;
+          const latestUq = uqNodes.length ? uqNodes[uqNodes.length - 1] : null;
+          const isAfterLatestUq = (el) =>
+            !latestUq || Boolean(latestUq.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
           const nodes = [...document.querySelectorAll('model-response, [data-message-author-role="model"]')];
-          const freshNodes = nodes.filter((n) => !n.hasAttribute('data-gwa-stale'));
+          // Root-cause fix: Angular can re-render an earlier turn's <model-response> and wipe
+          // data-gwa-stale="1". A genuine reply for the current turn ALWAYS follows the latest
+          // <user-query> in document order, so never treat a node preceding latestUq as fresh.
+          const freshNodes = nodes.filter((n) => !n.hasAttribute('data-gwa-stale') && isAfterLatestUq(n));
           const last = freshNodes.length ? freshNodes[freshNodes.length - 1] : null;
           const lastAll = nodes.length ? nodes[nodes.length - 1] : null;
+          const lastAllAfterLatestUq = Boolean(lastAll && isAfterLatestUq(lastAll));
           const lastAllText = lastAll ? (lastAll.innerText || '').trim() : '';
           const lastAllTextLen = lastAllText.length;
           const lastAllSig = lastAllTextLen > 0
             ? lastAllTextLen + ':' + lastAllText.slice(0, 48) + ':' + lastAllText.slice(-48)
             : '';
-          const userQueryCount = document.querySelectorAll('user-query, [data-message-author-role="user"]').length;
           const mc = last ? last.querySelector('message-content') : null;
           const thoughtEl = last ? last.querySelector(
             'model-thoughts, .thoughts-container, [data-test-id="model-thoughts"], .thinking-content, .thinking-container, .model-thoughts, [class*="thoughts-"], [class*="thinking-content"]'
@@ -1467,6 +1476,7 @@ export class DevmodeDriver implements PromptExecutor {
               userQueryCount,
               lastAllTextLen,
               lastAllSig,
+              lastAllAfterLatestUq,
               alertText,
               badge,
               modalOpen,
@@ -1492,6 +1502,7 @@ export class DevmodeDriver implements PromptExecutor {
             userQueryCount,
             lastAllTextLen,
             lastAllSig,
+            lastAllAfterLatestUq,
             alertText,
             badge,
             modalOpen,
@@ -1534,12 +1545,20 @@ export class DevmodeDriver implements PromptExecutor {
       const inPostToolGrace = lastToolDone > 0 && Date.now() - lastToolDone < 4500;
       const toolsActive = Boolean(params.hasInFlightTools?.()) || inPostToolGrace;
 
-      // Root-cause fix for virtualized DevMode DOM (thread 1ebcd7ac):
-      // 1) Any unstamped <model-response> is genuinely fresh even if Angular virtualized old
-      //    nodes off the top so `snap.count === params.prevCount` (or `< prevCount`).
+      // Root-cause fix for virtualized DevMode DOM & Angular stale-attribute wipe:
+      // 1) Any unstamped <model-response> AFTER the latest <user-query> is genuinely fresh
+      //    even if Angular virtualized old nodes off the top (`snap.count <= params.prevCount`),
+      //    EXCEPT if its signature is still identical to `params.prevLastSig` (which means
+      //    Angular wiped `data-gwa-stale` on the previous turn's response before the new
+      //    <user-query> mounted).
       // 2) If Angular recycled the tail <model-response> node in-place (preserving data-gwa-stale="1"),
-      //    recover it as soon as its text signature mutates from pre-submit baseline after activity.
-      let freshResponse = snap.freshCount > 0;
+      //    recover it ONLY if it follows the latest <user-query> and its signature mutated.
+      const isIdenticalPrevReply =
+        emittedText.length === 0 &&
+        Boolean(params.prevLastSig) &&
+        snap.lastAllSig === params.prevLastSig &&
+        snap.count <= params.prevCount;
+      let freshResponse = snap.freshCount > 0 && !isIdenticalPrevReply;
       const sawNewActivity =
         toolsRanThisTurn ||
         seenGenerating ||
@@ -1554,6 +1573,7 @@ export class DevmodeDriver implements PromptExecutor {
         !recoveredStaleNode &&
         snap.freshCount === 0 &&
         snap.count > 0 &&
+        snap.lastAllAfterLatestUq !== false &&
         sawNewActivity &&
         tailMutated
       ) {
@@ -1562,9 +1582,12 @@ export class DevmodeDriver implements PromptExecutor {
           .evalInTab(
             params.tabId,
             `(() => {
+              const uqs = [...document.querySelectorAll('user-query, [data-message-author-role="user"]')];
+              const latestUq = uqs.length ? uqs[uqs.length - 1] : null;
               const nodes = [...document.querySelectorAll('model-response, [data-message-author-role="model"]')];
               const last = nodes[nodes.length - 1];
-              if (last) { last.removeAttribute('data-gwa-stale'); window.__gwaSnapKey = ''; }
+              const afterUq = !latestUq || (last && Boolean(latestUq.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING));
+              if (last && afterUq) { last.removeAttribute('data-gwa-stale'); window.__gwaSnapKey = ''; }
             })()`,
             { timeoutMs: 5000 },
           )
