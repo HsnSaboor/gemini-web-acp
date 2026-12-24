@@ -198,7 +198,14 @@ describe("S-tier performance, streaming fidelity, titles, usage & handoff regres
           return { modalState: "NONE", stopEnabled: false, stopDisabled: false, busyIndicator: false } as T;
         }
         if (expr.includes("prevLastSig") && expr.includes("execCommand")) {
-          return { prevCount: 9, prevUserQueryCount: 9, prevLastTextLen: prevReply.length, prevLastSig: prevSig, editorLen: 12 } as T;
+          return {
+            prevCount: 9,
+            prevUserQueryCount: 9,
+            prevLastTextLen: prevReply.length,
+            prevLastSig: prevSig,
+            prevLastUserQuerySig: "24:previous prompt text here:previous prompt text here",
+            editorLen: 12,
+          } as T;
         }
         if (expr.includes("EDITOR_EMPTY") && expr.includes("CLICKED")) return { state: "CLICKED" } as T;
         if (expr.includes("MODAL_SEEN") && expr.includes("SUBMITTED")) return "SUBMITTED" as T;
@@ -215,6 +222,7 @@ describe("S-tier performance, streaming fidelity, titles, usage & handoff regres
               hasCompletedActions: true,
               hasArtifacts: false,
               userQueryCount: 9,
+              latestUqSig: "24:previous prompt text here:previous prompt text here",
               lastAllTextLen: prevReply.length,
               lastAllSig: prevSig,
               lastAllAfterLatestUq: false,
@@ -224,6 +232,27 @@ describe("S-tier performance, streaming fidelity, titles, usage & handoff regres
             } as T;
           }
           if (poll === 2) {
+            // Angular wiped data-gwa-stale AND slightly mutated the previous reply BEFORE new user-query mounted
+            const mutatedPrev = `${prevReply} `;
+            return {
+              count: 9,
+              freshCount: 1,
+              text: mutatedPrev,
+              thoughtText: "",
+              generating: false,
+              hasCompletedActions: true,
+              hasArtifacts: false,
+              userQueryCount: 9,
+              latestUqSig: "24:previous prompt text here:previous prompt text here",
+              lastAllTextLen: mutatedPrev.length,
+              lastAllSig: `${mutatedPrev.length}:changed:sig`,
+              lastAllAfterLatestUq: true,
+              alertText: "",
+              badge: "Neon",
+              sendReady: true,
+            } as T;
+          }
+          if (poll === 3) {
             // New user-query mounted, previous model-response precedes latestUq and mutated slightly
             return {
               count: 9,
@@ -234,6 +263,7 @@ describe("S-tier performance, streaming fidelity, titles, usage & handoff regres
               hasCompletedActions: false,
               hasArtifacts: false,
               userQueryCount: 10,
+              latestUqSig: "19:current turn prompt:current turn prompt",
               lastAllTextLen: prevReply.length + 2,
               lastAllSig: `${prevReply.length + 2}:changed:tail`,
               lastAllAfterLatestUq: false,
@@ -249,16 +279,17 @@ describe("S-tier performance, streaming fidelity, titles, usage & handoff regres
             freshCount: 1,
             text: realReply,
             thoughtText: "",
-            generating: poll === 3,
-            hasCompletedActions: poll >= 4,
+            generating: poll === 4,
+            hasCompletedActions: poll >= 5,
             hasArtifacts: false,
             userQueryCount: 10,
+            latestUqSig: "19:current turn prompt:current turn prompt",
             lastAllTextLen: realReply.length,
             lastAllSig: `${realReply.length}:${realReply.slice(0, 48)}:${realReply.slice(-48)}`,
             lastAllAfterLatestUq: true,
             alertText: "",
             badge: "Neon",
-            sendReady: poll >= 4,
+            sendReady: poll >= 5,
           } as T;
         }
         if (expr.includes("verifyDeadline")) return true as T;
@@ -291,5 +322,31 @@ describe("S-tier performance, streaming fidelity, titles, usage & handoff regres
     session.dispose();
     pool.dispose();
     db.close();
+  });
+
+  test("computeStreamDelta never false-anchors on a short shared word across unrelated responses", () => {
+    const emitted = [
+      "All root-cause fixes across `gemini-web-acp` are implemented and pushed.",
+      "",
+      "### 1. Background Tab Throttling",
+      "- Direct persistent CDP WebSocket (`DirectCdpConnection`) implemented.",
+      "",
+      "### Verification",
+      "",
+    ].join("\n");
+
+    const latest = [
+      "### 1. `/home/saboor/code/t3code/final` Reverted to Clean Upstream Clone",
+      "- Reverted all tracked modifications.",
+      "",
+      "### 2. Running Latest Binary & Live Tab-Scoped Perf Verification (Ardia)",
+      "- Confirmed `~/.local/bin/gemini-web-acp` matches `dist/gemini-web-acp`.",
+    ].join("\n");
+
+    const delta = computeStreamDelta(emitted, latest);
+    // Must NOT slice at `" (Ardia)"` via the 12-char `"Verification"` tail word!
+    expect(delta).not.toStartWith(" (Ardia)");
+    expect(delta).toContain("### 1. `/home/saboor/code/t3code/final` Reverted to Clean Upstream Clone");
+    expect(delta).toContain("### 2. Running Latest Binary & Live Tab-Scoped Perf Verification (Ardia)");
   });
 });

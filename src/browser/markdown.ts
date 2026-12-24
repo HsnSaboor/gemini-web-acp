@@ -249,12 +249,54 @@ export function stableMarkdownPrefix(md: string, generating: boolean): string {
 }
 
 /**
+ * Verifies that `latestText.slice(0, cutEnd)` is plausibly a minor reflow of
+ * `trimmedEmitted` (rather than a completely different response that happened
+ * to share a short tail word like `"Verification"`).
+ */
+function isCoherentContinuation(trimmedEmitted: string, latestText: string, cutEnd: number): boolean {
+  const emittedLen = trimmedEmitted.length;
+  if (emittedLen === 0 || cutEnd <= 0) return false;
+  // Reject huge length shrinkage or blowup that cannot come from markdown/whitespace reflow.
+  if (cutEnd < Math.floor(emittedLen * 0.6) || cutEnd > Math.ceil(emittedLen * 1.4) + 200) {
+    return false;
+  }
+  const normalizeHead = (s: string): string =>
+    s
+      .slice(0, 200)
+      .toLowerCase()
+      .replace(/[#*_`~>\[\]()|]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const headA = normalizeHead(trimmedEmitted);
+  const headB = normalizeHead(latestText);
+  if (!headA || !headB) return false;
+  // Fast-path: leading normalized prefix matches.
+  const cmpLen = Math.min(24, headA.length, headB.length);
+  let sharedPrefix = 0;
+  while (sharedPrefix < cmpLen && headA.charCodeAt(sharedPrefix) === headB.charCodeAt(sharedPrefix)) {
+    sharedPrefix += 1;
+  }
+  if (cmpLen > 0 && sharedPrefix / cmpLen >= 0.6) return true;
+  // Fallback: token overlap across the opening ~200 chars (handles heading/prefix reflows).
+  const tokensA = new Set(headA.split(" ").filter((t) => t.length >= 3));
+  const tokensB = new Set(headB.split(" ").filter((t) => t.length >= 3));
+  if (tokensA.size === 0 || tokensB.size === 0) return headA === headB;
+  let overlap = 0;
+  for (const t of tokensA) {
+    if (tokensB.has(t)) overlap += 1;
+  }
+  return overlap / Math.min(tokensA.size, tokensB.size) >= 0.35;
+}
+
+/**
  * Computes the safe remaining text delta to emit when flushing a Gemini Web
  * response whose DOM may have been slightly reformatted after an earlier
  * streamed prefix (`emittedText`) was already sent to ACP.
  *
  * Never slices blindly by `emittedText.length` (which chops mid-word when an
- * earlier paragraph shrinks or reflows, e.g. `"Antigravity"` -> `"tigravity"`).
+ * earlier paragraph shrinks or reflows, e.g. `"Antigravity"` -> `"tigravity"`),
+ * and never tail-anchors into an unrelated/replaced response whose opening does
+ * not match `emittedText` (e.g. matching `"Verification"` inside a new heading).
  */
 export function computeStreamDelta(emittedText: string, latestText: string): string {
   if (!latestText) return "";
@@ -268,9 +310,11 @@ export function computeStreamDelta(emittedText: string, latestText: string): str
 
   // 2. Exact tail-anchor match: locate the end of `emittedText` inside `latestText`
   //    so any earlier whitespace/markdown reflow doesn't shift the cut index.
+  //    Gated on `isCoherentContinuation` so an unrelated response sharing a common
+  //    word (e.g. "Verification") can never be sliced in half.
   const trimmedEmitted = emittedText.trimEnd();
-  if (trimmedEmitted.length >= 12) {
-    const anchorLengths = [80, 48, 28, 16, 12];
+  if (trimmedEmitted.length >= 16) {
+    const anchorLengths = [80, 48, 28, 16];
     for (const len of anchorLengths) {
       if (trimmedEmitted.length < len) continue;
       const anchor = trimmedEmitted.slice(-len);
@@ -278,13 +322,15 @@ export function computeStreamDelta(emittedText: string, latestText: string): str
       const idx = latestText.lastIndexOf(anchor);
       if (idx !== -1) {
         const after = idx + anchor.length;
-        return latestText.slice(after);
+        if (isCoherentContinuation(trimmedEmitted, latestText, after)) {
+          return latestText.slice(after);
+        }
       }
     }
   }
 
   // 3. Normalized last-line match: handles minor markdown/whitespace edits on the
-  //    last emitted line.
+  //    last emitted line (also gated on prefix/positional coherence).
   const emittedLines = trimmedEmitted
     .split(/\r?\n/)
     .map((l) => l.replace(/\s+/g, " ").trim())
@@ -292,9 +338,18 @@ export function computeStreamDelta(emittedText: string, latestText: string): str
   const lastEmittedLine = emittedLines.at(-1);
   if (lastEmittedLine) {
     const latestLines = latestText.split(/\r?\n/);
+    let offset = 0;
+    const lineEnds: number[] = [];
+    for (const line of latestLines) {
+      offset += line.length + 1;
+      lineEnds.push(offset);
+    }
     for (let i = latestLines.length - 1; i >= 0; i--) {
       const norm = latestLines[i]!.replace(/\s+/g, " ").trim();
       if (norm === lastEmittedLine || norm.endsWith(lastEmittedLine)) {
+        if (!isCoherentContinuation(trimmedEmitted, latestText, lineEnds[i]!)) {
+          continue;
+        }
         const remainderLines = latestLines.slice(i + 1);
         const rem = remainderLines.join("\n");
         return rem ? `\n${rem}` : "";

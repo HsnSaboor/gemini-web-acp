@@ -698,7 +698,7 @@ export class DevmodeDriver implements PromptExecutor {
     tabId: string,
     prompt: string,
     opts?: { skipHydrationWait?: boolean; skipIdleGuard?: boolean; signal?: AbortSignal },
-  ): Promise<{ prevCount: number; prevUserQueryCount: number; prevLastTextLen: number; prevLastSig: string }> {
+  ): Promise<{ prevCount: number; prevUserQueryCount: number; prevLastTextLen: number; prevLastSig: string; prevLastUserQuerySig?: string }> {
     const editorExpr = `(() => {
       const editor = document.querySelector('rich-textarea [contenteditable="true"][aria-label*="prompt" i], [role="textbox"][aria-label*="prompt" i]') ||
         document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
@@ -1249,6 +1249,7 @@ export class DevmodeDriver implements PromptExecutor {
     tabId: string;
     prevCount: number;
     prevUserQueryCount?: number;
+    prevLastUserQuerySig?: string;
     prevLastTextLen?: number;
     prevLastSig?: string;
     expectedBadge: ModelSpec["observedBadge"];
@@ -1322,6 +1323,7 @@ export class DevmodeDriver implements PromptExecutor {
         hasCompletedActions: boolean;
         hasArtifacts: boolean;
         userQueryCount: number;
+        latestUqSig?: string;
         lastAllTextLen: number;
         lastAllSig: string;
         lastAllAfterLatestUq?: boolean;
@@ -1342,6 +1344,10 @@ export class DevmodeDriver implements PromptExecutor {
           const uqNodes = [...document.querySelectorAll('user-query, [data-message-author-role="user"]')];
           const userQueryCount = uqNodes.length;
           const latestUq = uqNodes.length ? uqNodes[uqNodes.length - 1] : null;
+          const latestUqText = latestUq ? (latestUq.innerText || '').trim() : '';
+          const latestUqSig = latestUqText.length > 0
+            ? latestUqText.length + ':' + latestUqText.slice(0, 48) + ':' + latestUqText.slice(-48)
+            : '';
           const isAfterLatestUq = (el) =>
             !latestUq || Boolean(latestUq.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
           const nodes = [...document.querySelectorAll('model-response, [data-message-author-role="model"]')];
@@ -1474,6 +1480,7 @@ export class DevmodeDriver implements PromptExecutor {
               hasCompletedActions,
               hasArtifacts,
               userQueryCount,
+              latestUqSig,
               lastAllTextLen,
               lastAllSig,
               lastAllAfterLatestUq,
@@ -1500,6 +1507,7 @@ export class DevmodeDriver implements PromptExecutor {
             hasCompletedActions,
             hasArtifacts,
             userQueryCount,
+            latestUqSig,
             lastAllTextLen,
             lastAllSig,
             lastAllAfterLatestUq,
@@ -1558,7 +1566,18 @@ export class DevmodeDriver implements PromptExecutor {
         Boolean(params.prevLastSig) &&
         snap.lastAllSig === params.prevLastSig &&
         snap.count <= params.prevCount;
-      let freshResponse = snap.freshCount > 0 && !isIdenticalPrevReply;
+      // On multi-turn chats, also wait until the new <user-query> has mounted (count grew
+      // or tail user-query signature changed) before trusting any existing-count <model-response>,
+      // so an Angular re-render that both wipes data-gwa-stale AND mutates the previous reply
+      // slightly before the new <user-query> appears can never leak the old reply.
+      const awaitingNewUserQuery =
+        emittedText.length === 0 &&
+        (params.prevUserQueryCount ?? 0) > 0 &&
+        snap.count <= params.prevCount &&
+        snap.userQueryCount <= (params.prevUserQueryCount ?? 0) &&
+        Boolean(params.prevLastUserQuerySig) &&
+        snap.latestUqSig === params.prevLastUserQuerySig;
+      let freshResponse = snap.freshCount > 0 && !isIdenticalPrevReply && !awaitingNewUserQuery;
       const sawNewActivity =
         toolsRanThisTurn ||
         seenGenerating ||
@@ -2029,6 +2048,7 @@ export class DevmodeDriver implements PromptExecutor {
           tabId: pooled.tabId,
           prevCount: submitMeta.prevCount,
           prevUserQueryCount: submitMeta.prevUserQueryCount,
+          prevLastUserQuerySig: submitMeta.prevLastUserQuerySig,
           prevLastTextLen: submitMeta.prevLastTextLen,
           prevLastSig: submitMeta.prevLastSig,
           expectedBadge: session.model.observedBadge,
@@ -2068,6 +2088,7 @@ export class DevmodeDriver implements PromptExecutor {
                 tabId: pooled.tabId,
                 prevCount: nextMeta.prevCount,
                 prevUserQueryCount: nextMeta.prevUserQueryCount,
+                prevLastUserQuerySig: nextMeta.prevLastUserQuerySig,
                 prevLastTextLen: nextMeta.prevLastTextLen,
                 prevLastSig: nextMeta.prevLastSig,
                 expectedBadge: session.model.observedBadge,
