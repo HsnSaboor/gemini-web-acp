@@ -1314,11 +1314,10 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
         if (code === 1097) {
           this.cursors.delete(cKey);
+          latestCursor = null;
+          session.conversationUrl = null;
           const expiredSlot = session.getSlot(account.id, session.interactionMode);
           if (expiredSlot) {
-            if (session.conversationUrl === expiredSlot.conversationUrl) {
-              session.conversationUrl = null;
-            }
             expiredSlot.conversationUrl = "";
             expiredSlot.cursorRid = null;
             expiredSlot.cursorRcid = null;
@@ -1489,8 +1488,8 @@ export class GeminiHttpDriver implements PromptExecutor {
           nonRetryable: true,
           submittedToGemini: true,
           conversationUrl: resolvedUrl,
-          cursorRid: res.cursorRid ?? latestCursor?.rid ?? null,
-          cursorRcid: res.cursorRcid ?? latestCursor?.rcid ?? null,
+          cursorRid: res.cursorRid || latestCursor?.rid || null,
+          cursorRcid: res.cursorRcid || latestCursor?.rcid || null,
         };
       };
       while (true) {

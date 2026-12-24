@@ -1048,7 +1048,20 @@ export class AcpServer {
           logStderr("telemetry", `Failed to record compaction turn ${turn.turnUuid}: ${String(err)}`);
         }
         await this.executor.releaseTab?.(session);
-        if (!this.sessions.has(session.sessionId)) {
+        const sessionPresent = this.sessions.has(session.sessionId);
+        const compactCancelled =
+          !sessionPresent ||
+          (enqueuedEpoch !== undefined && session.cancelEpoch !== enqueuedEpoch) ||
+          Boolean(session.abortController?.signal.aborted);
+        if (compactCancelled) {
+          if (sessionPresent) {
+            this.emitSessionUpdate(session.sessionId, {
+              sessionUpdate: "compaction_update",
+              compactionId,
+              status: "failed",
+              error: "Compaction cancelled",
+            });
+          }
           sendReply({
             result: {
               stopReason: "cancelled",
@@ -1215,7 +1228,6 @@ export class AcpServer {
     const inboundHandoff = parseInboundHandoff(rawPrompt);
     const wasInherited = session.inheritedFromThread;
     if (isRollbackOrRewindHandoff(rawPrompt)) {
-      session.inheritedFromThread = false;
       logStderr("acp", `Detected rollback/rewind handoff on ${session.sessionId}; clearing slots for fresh chat`);
       await this.executor.releaseTab?.(session);
       if (
@@ -1230,6 +1242,7 @@ export class AcpServer {
         });
         return;
       }
+      session.inheritedFromThread = false;
       session.clearSlots();
       this.telemetry.deleteConversationSlots(session.sessionId);
       this.telemetry.clearSessionMessages(session.sessionId);

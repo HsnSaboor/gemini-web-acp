@@ -961,5 +961,32 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(resBlock.type).toBe("resource");
     expect(resBlock.resource?.uri).not.toContain("supersecret");
     expect(resBlock.resource?.uri).not.toContain("sk-live-12345");
+
+    // Wave 6 Track 3: partial/adjacent quotes, quoted flags, bundled env -iS, glob char classes, and non-credential @ in URI query
+    expect(() => assertSafeBashCommand('"/bin/"rm -rf /')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('r""m -rf /')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('rm -rf ""/')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('env "-S" "rm -rf /"')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('sudo "-u" root rm -rf /')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('env -iS "rm -rf /"')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('rm "-rf" /')).toThrow(/catastrophic/i);
+    expect(() => assertSafeBashCommand('chmod "-R" 777 /')).toThrow(/chmod/i);
+
+    expect(isProtectedGlob("[.]env")).toBe(true);
+    expect(isProtectedGlob(".[e]nv")).toBe(true);
+    expect(isProtectedGlob("*.[p]em")).toBe(true);
+    expect(isProtectedGlob("[.x]env")).toBe(true);
+    expect(isProtectedGlob("src/[a-z]*.ts")).toBe(false);
+
+    const emailQueryNorm = normalizeContentBlocks({
+      content: [
+        {
+          type: "resource",
+          resource: { uri: "https://example.com?email=alice@example.com", text: "ok" },
+        },
+      ],
+    });
+    const emailRes = emailQueryNorm.content[0] as { resource?: { uri?: string } };
+    expect(emailRes.resource?.uri).toBe("https://example.com?email=alice@example.com");
   });
 });

@@ -61,7 +61,7 @@ export function textResult(text: string, isError = false): McpToolResult {
 }
 
 function redactUriCredentials(uri: string): string {
-  const withoutCreds = uri.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+@)/gi, "$1[REDACTED]@");
+  const withoutCreds = uri.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@?#\s]+@)/gi, "$1[REDACTED]@");
   return redactSecrets(withoutCreds);
 }
 

@@ -4290,9 +4290,11 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         });
         expect(resW5a.status).toBe("error");
         expect(resW5a.submittedToGemini).toBe(true);
-        expect(resW5a.conversationUrl).toContain("w5_1097");
-        expect(resW5a.cursorRid).toBe("r_w5_1");
-        expect(resW5a.cursorRcid).toBe("rc_w5_1");
+        // Wave 6 Track 1: Bard 1097 must NOT resurrect the expired cursor/conversationUrl
+        expect(resW5a.conversationUrl).toBeNull();
+        expect(resW5a.cursorRid).toBeNull();
+        expect(resW5a.cursorRcid).toBeNull();
+        expect(sessionW5a.conversationUrl).toBeNull();
         expect(roundIdx).toBe(2); // Round 1 + 1 relay attempt; NO 1097 fresh-chat replay and NO account rotation
         expect(sentPrompts.filter((p) => p.includes("UNIQUE_ORIGINAL_PROMPT_W5_1097")).length).toBe(1);
 

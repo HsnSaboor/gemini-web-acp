@@ -1331,6 +1331,8 @@ describe("Track 2 S-tier audit regressions", () => {
         });
         await acp.handleMessage({ jsonrpc: "2.0", id: 10, method: "session/new", params: { cwd: dir } });
         const sid = ((out.find((m) => m.id === 10) as { result?: { sessionId?: string } })?.result?.sessionId)!;
+        const rollbackSession = acp.getSession(sid)!;
+        rollbackSession.inheritedFromThread = true;
         const promptPromise = acp.handleMessage({
           jsonrpc: "2.0",
           id: 11,
@@ -1347,6 +1349,56 @@ describe("Track 2 S-tier audit regressions", () => {
         const reply = out.find((m) => m.id === 11) as { result?: { stopReason?: string } };
         expect(reply?.result?.stopReason).toBe("cancelled");
         expect(runTurnCalls).toBe(0);
+        // Wave 6 Track 2: cancelled rollback preserves inheritedFromThread
+        expect(rollbackSession.inheritedFromThread).toBe(true);
+        await acp.shutdown();
+      }
+
+      // 2b. Wave 6 Track 2: /compact honors session/cancel arriving during releaseTab without wiping history/slots
+      {
+        let compactReleaseResolve!: () => void;
+        const compactReleaseGate = new Promise<void>((r) => {
+          compactReleaseResolve = r;
+        });
+        const out: Array<Record<string, unknown>> = [];
+        const acp = new AcpServer({
+          config: cfg,
+          telemetry: db,
+          executor: {
+            runTurn: async () => ({
+              text: "Compaction summary text",
+              accountId: "mualim-pro",
+              accountTier: "pro",
+              status: "ok",
+              driver: "http_utls",
+            }),
+            releaseTab: async () => {
+              await compactReleaseGate;
+            },
+          },
+          writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+        });
+        await acp.handleMessage({ jsonrpc: "2.0", id: 15, method: "session/new", params: { cwd: dir } });
+        const sid = ((out.find((m) => m.id === 15) as { result?: { sessionId?: string } })?.result?.sessionId)!;
+        const s = acp.getSession(sid)!;
+        s.hasSentFirstTurn = true;
+        s.conversationUrl = "https://gemini.google.com/u/1/app/keep-on-compact-cancel";
+        db.recordSessionMessage({ session_id: sid, role: "user", content: "Original message" });
+        const compactPromise = acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 16,
+          method: "session/prompt",
+          params: { sessionId: sid, prompt: [{ type: "text", text: "/compact" }] },
+        });
+        await Bun.sleep(15);
+        await acp.handleMessage({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: sid } });
+        compactReleaseResolve();
+        await compactPromise;
+        const reply = out.find((m) => m.id === 16) as { result?: { stopReason?: string } };
+        expect(reply?.result?.stopReason).toBe("cancelled");
+        expect(s.conversationUrl).toBe("https://gemini.google.com/u/1/app/keep-on-compact-cancel");
+        expect(s.pendingCompactionSummary).toBeNull();
+        expect(db.getSessionMessages(sid).map((m) => m.content)).toContain("Original message");
         await acp.shutdown();
       }
 

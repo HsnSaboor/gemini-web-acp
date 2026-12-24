@@ -38,10 +38,7 @@ const CATASTROPHIC_BASH_PATTERNS: readonly [RegExp, string][] = [
 const RAW_BLOCK_DEVICE_RE = /^\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|mmcblk\d+|disk\d+)/;
 
 function stripQuotes(token: string): string {
-  if (token.length >= 2 && ((token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'")))) {
-    return token.slice(1, -1);
-  }
-  return token;
+  return token.replace(/"([^"]*)"|'([^']*)'/g, "$1$2");
 }
 
 function isDangerousRmTarget(rawToken: string): boolean {
@@ -100,7 +97,7 @@ function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | nul
       idx += 1;
       // Skip wrapper flags/env assignments like `env FOO=1`, `sudo -u root`, or `env -u HOME`
       while (idx < tokens.length) {
-        const flag = tokens[idx]!;
+        const flag = stripQuotes(tokens[idx]!);
         if (flag === "--") {
           idx += 1;
           break;
@@ -112,7 +109,8 @@ function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | nul
         if (wrapper === "env" && splitExpansions < 4) {
           let splitPayload: string | null = null;
           let consumed = 0;
-          if (flag === "-S" || flag === "--split-string") {
+          const bundledShortS = /^-[A-Za-z]*S(.*)$/.exec(flag);
+          if (flag === "--split-string" || (bundledShortS && bundledShortS[1] === "")) {
             if (idx + 1 < tokens.length) {
               splitPayload = stripQuotes(tokens[idx + 1]!);
               consumed = 2;
@@ -120,8 +118,8 @@ function unwrapCommandTokens(seg: string): { cmd: string; args: string[] } | nul
           } else if (flag.startsWith("--split-string=")) {
             splitPayload = stripQuotes(flag.slice("--split-string=".length));
             consumed = 1;
-          } else if (flag.startsWith("-S") && flag.length > 2) {
-            splitPayload = stripQuotes(flag.slice(2));
+          } else if (bundledShortS && bundledShortS[1]!.length > 0) {
+            splitPayload = stripQuotes(bundledShortS[1]!);
             consumed = 1;
           }
           if (splitPayload !== null) {
@@ -165,7 +163,8 @@ function detectCatastrophicCommand(command: string): string | null {
       let hasForce = false;
       let endOfFlags = false;
       const targets: string[] = [];
-      for (const t of args) {
+      for (const rawT of args) {
+        const t = stripQuotes(rawT);
         if (!endOfFlags && t === "--") {
           endOfFlags = true;
           continue;
@@ -209,7 +208,8 @@ function detectCatastrophicCommand(command: string): string | null {
       let hasRecursive = false;
       let endOfFlags = false;
       const positional: string[] = [];
-      for (const t of args) {
+      for (const rawT of args) {
+        const t = stripQuotes(rawT);
         if (!endOfFlags && t === "--") {
           endOfFlags = true;
           continue;
@@ -222,7 +222,7 @@ function detectCatastrophicCommand(command: string): string | null {
           if (/R/.test(t)) hasRecursive = true;
           continue;
         }
-        positional.push(stripQuotes(t));
+        positional.push(t);
       }
       const [mode, ...targets] = positional;
       if (hasRecursive && (mode === "777" || mode === "0777") && targets.some((t) => /^\/\*?$/.test(t))) {
@@ -325,8 +325,7 @@ function expandSimpleBraces(pattern: string, maxVariants = 64): { variants: stri
   return { variants: results, truncated };
 }
 
-function isProtectedGlobVariant(variant: string): boolean {
-  const norm = variant.replaceAll("\\", "/").trim();
+function matchesProtectedGlobLiteral(norm: string): boolean {
   if (!norm) return false;
   if (PROTECTED_GLOB_SEGMENT_RE.test(norm)) return true;
   for (const seg of norm.split("/")) {
@@ -334,6 +333,33 @@ function isProtectedGlobVariant(variant: string): boolean {
     if (!lower) continue;
     if (SAFE_ENV_FILENAMES.has(lower)) continue;
     if (/^(?:\*|\?)*\.env(?:\.|$|\*|\?|\[)/.test(lower)) return true;
+  }
+  return false;
+}
+
+function isProtectedGlobVariant(variant: string): boolean {
+  const norm = variant.replaceAll("\\", "/").trim();
+  if (!norm) return false;
+  if (matchesProtectedGlobLiteral(norm)) return true;
+  // Normalize single-character bracket classes like `[.]env`, `.[e]nv`, `*.[p]em`
+  const singleCollapsed = norm.replace(/\[([^\]!^])\]/g, "$1");
+  if (singleCollapsed !== norm && matchesProtectedGlobLiteral(singleCollapsed)) return true;
+  // Expand small non-negated literal bracket classes like `[.x]env` or `*.[pk]em`
+  if (/\[[^\]!^]{2,8}\]/.test(singleCollapsed)) {
+    const queue = [singleCollapsed];
+    for (let i = 0; i < queue.length && queue.length < 64; i += 1) {
+      const cur = queue[i]!;
+      const m = cur.match(/\[([^\]!^]{2,8})\]/);
+      if (!m || m.index === undefined) continue;
+      if (m[1]!.includes("-")) continue; // skip ranges like [a-z]
+      const chars = Array.from(new Set(m[1]!.split("")));
+      const prefix = cur.slice(0, m.index);
+      const suffix = cur.slice(m.index + m[0].length);
+      const expanded = chars.slice(0, 64 - queue.length + 1).map((c) => `${prefix}${c}${suffix}`);
+      queue.splice(i, 1, ...expanded);
+      i -= 1;
+    }
+    if (queue.some(matchesProtectedGlobLiteral)) return true;
   }
   return false;
 }
