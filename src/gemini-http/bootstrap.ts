@@ -1,5 +1,5 @@
 import type { AccountEntry } from "../config.ts";
-import type { GeminiHttpClient } from "./client.ts";
+import type { GeminiHttpClient, StoredCookie } from "./client.ts";
 
 export interface WizGlobalData {
   snlm0e: string;
@@ -72,6 +72,11 @@ export function parseWizGlobalData(html: string, userIndex: number): WizGlobalDa
   };
 }
 
+export interface BootstrapCacheOptions {
+  ardiaProfile?: string;
+  exportArdiaCookies?: () => Promise<StoredCookie[]>;
+}
+
 export class BootstrapCache {
   private readonly cache = new Map<string, WizGlobalData>();
   private readonly inFlight = new Map<string, Promise<WizGlobalData>>();
@@ -79,15 +84,17 @@ export class BootstrapCache {
   private globalGen = 0;
   private readonly ttlMs: number;
   private readonly ardiaProfile: string;
+  private readonly exportArdiaCookies?: () => Promise<StoredCookie[]>;
   private readonly ardiaImportAt = new Map<string, number>();
 
   constructor(
     private readonly client: GeminiHttpClient,
     ttlMs = 15 * 60 * 1000,
-    opts?: { ardiaProfile?: string },
+    opts?: BootstrapCacheOptions,
   ) {
     this.ttlMs = ttlMs;
     this.ardiaProfile = opts?.ardiaProfile ?? "default";
+    this.exportArdiaCookies = opts?.exportArdiaCookies;
   }
 
   private key(account: Pick<AccountEntry, "profile" | "user_index">): string {
@@ -166,20 +173,42 @@ export class BootstrapCache {
         if (parsed) return { ...next, parsed };
       }
       // 2. Refresh the profile from the live Ardia browser session when cookies are stale/expired.
-      //    The multi-login Chrome cookie jar serves every configured /u/N account, so try for all
-      //    profiles, with a per-profile cooldown so a dead session cannot stampede Ardia.
+      //    Only run when ardiaProfile matches account.profile (or "*"), with a per-profile cooldown
+      //    so a dead session cannot stampede Ardia. Load into memory first and persist to disk ONLY
+      //    after loadPage() verifies valid WIZ_global_data.
+      const ardiaAllowed =
+        Boolean(this.ardiaProfile) &&
+        (this.ardiaProfile === "*" || this.ardiaProfile === account.profile);
       const lastImport = this.ardiaImportAt.get(account.profile) ?? 0;
-      if (Date.now() - lastImport >= 60_000) {
+      if (ardiaAllowed && Date.now() - lastImport >= 60_000) {
         this.ardiaImportAt.set(account.profile, Date.now());
         try {
-          const { exportArdiaCookies } = await import("../browser/ardia-fallback.ts");
-          const fresh = await exportArdiaCookies();
+          const fresh = this.exportArdiaCookies
+            ? await this.exportArdiaCookies()
+            : await (await import("../browser/ardia-fallback.ts")).exportArdiaCookies();
           if (fresh.length > 0) {
-            this.client.setProfileCookies(account.profile, fresh, true);
-            next = await loadPage();
-            if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
-              const parsed = parseWizGlobalData(next.html, account.user_index);
-              if (parsed) return { ...next, parsed };
+            const prevCookies = [...this.client.loadProfileCookies(account.profile)];
+            let verified = false;
+            this.client.setProfileCookies(account.profile, fresh, false);
+            try {
+              next = await loadPage();
+              if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
+                const parsed = parseWizGlobalData(next.html, account.user_index);
+                if (parsed) {
+                  verified = true;
+                  const verifiedCookies = this.client.loadProfileCookies(account.profile);
+                  this.client.setProfileCookies(
+                    account.profile,
+                    verifiedCookies.length > 0 ? verifiedCookies : fresh,
+                    true,
+                  );
+                  return { ...next, parsed };
+                }
+              }
+            } finally {
+              if (!verified) {
+                this.client.setProfileCookies(account.profile, prevCookies, false);
+              }
             }
           }
         } catch {

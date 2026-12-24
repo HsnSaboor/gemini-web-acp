@@ -1008,4 +1008,179 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       hub.stop();
     }
   });
+
+  test("Wave 2 Track 3: peer stop() prevents zombie promotion, post-execute cancel skips image staging/clearing, and rejected image-only results emit omitted notice", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "gwa-w2-t3-"));
+    const secret = "wave2-track3-secret";
+    const cfg = defaultConfig(secret);
+    cfg.mcp.port = 0;
+
+    // 1. Peer promotion after stop() must NOT bind a leaked zombie primary server.
+    let healthChecks = 0;
+    let fakePrimaryStopped = false;
+    let fakePrimary: ReturnType<typeof Bun.serve> | null = null;
+    let onSecondHealthzStart: (() => void) | null = null;
+    const secondHealthzStarted = new Promise<void>((resolve) => {
+      onSecondHealthzStart = resolve;
+    });
+    fakePrimary = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/healthz") {
+          healthChecks += 1;
+          if (healthChecks === 1) {
+            return new Response("unhealthy", { status: 500 });
+          }
+          onSecondHealthzStart?.();
+          await Bun.sleep(200);
+          if (!fakePrimaryStopped) {
+            fakePrimaryStopped = true;
+            fakePrimary?.stop(true);
+          }
+          return new Response("gone", { status: 500 });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    const contestedPort = fakePrimary.port!;
+    const peerCfg = defaultConfig(secret);
+    peerCfg.mcp.port = contestedPort;
+    const peer = startMcpServer({
+      config: peerCfg.mcp,
+      getSession: () => null,
+    });
+    expect(peer.isPrimary).toBe(false);
+    try {
+      // Trigger two health checks by waiting for the monitor to hit the 2nd /healthz, then stop() mid-flight.
+      await secondHealthzStarted;
+      peer.stop();
+      await Bun.sleep(350);
+      expect(peer.isPrimary).toBe(false);
+
+      // Port must still be free (no zombie primary bound after peer.stop()).
+      const probe = Bun.serve({
+        hostname: "127.0.0.1",
+        port: contestedPort,
+        fetch: () => new Response("ok"),
+      });
+      probe.stop(true);
+    } finally {
+      peer.stop();
+      if (!fakePrimaryStopped) fakePrimary.stop(true);
+    }
+
+    // 2 & 3. Post-execute turn cancel skips image staging/clearing; rejected image-only tools return non-empty notice.
+    let cancelled = false;
+    let queueCalls = 0;
+    let clearCalls = 0;
+    const seenHashes = new Set<string>();
+    const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+
+    const sess = {
+      sessionId: "sess-w2-t3",
+      cwd,
+      delegationDepth: 0,
+      activeTurnUuid: null,
+      isTurnCancelledOrEnded: () => cancelled,
+      getTools: () => [
+        {
+          name: "slow_screenshot",
+          description: "Returns image after delay",
+          inputSchema: { type: "object", properties: {} },
+          target: "t3_mcp" as const,
+          destructive: false,
+          async execute() {
+            await Bun.sleep(60);
+            return { content: [{ type: "image" as const, data: pngB64, mimeType: "image/png" }] };
+          },
+        },
+        {
+          name: "html_render",
+          description: "Renders HTML after delay",
+          inputSchema: { type: "object", properties: {} },
+          target: "t3_mcp" as const,
+          destructive: false,
+          async execute() {
+            await Bun.sleep(60);
+            return { content: [{ type: "text" as const, text: "rendered" }] };
+          },
+        },
+        {
+          name: "device_screenshot",
+          description: "Image-only result",
+          inputSchema: { type: "object", properties: {} },
+          target: "t3_mcp" as const,
+          destructive: false,
+          async execute() {
+            return { content: [{ type: "image" as const, data: pngB64, mimeType: "image/png" }] };
+          },
+        },
+      ],
+      queueToolImage(_filePath: string, _toolName: string, hash: string) {
+        queueCalls += 1;
+        if (seenHashes.has(hash)) return false;
+        seenHashes.add(hash);
+        return true;
+      },
+      clearToolImages(_toolName: string) {
+        clearCalls += 1;
+        return 1;
+      },
+    };
+
+    const hub = startMcpServer({
+      config: cfg.mcp,
+      getSession: (id) => (!id || id === sess.sessionId ? sess : null),
+    });
+
+    const callTool = async (id: number, name: string) =>
+      (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name, arguments: { session_id: sess.sessionId } },
+          }),
+        })
+      ).json()) as { result: { isError?: boolean; content: Array<{ type: string; text?: string }> } };
+
+    try {
+      // 2a. Cancel while slow_screenshot is in-flight -> no image queued, cancelled response returned.
+      const shotPromise = callTool(101, "slow_screenshot");
+      await Bun.sleep(15);
+      cancelled = true;
+      const shotRes = await shotPromise;
+      expect(shotRes.result.isError).toBe(true);
+      expect(shotRes.result.content[0]?.text).toContain("cancelled");
+      expect(queueCalls).toBe(0);
+
+      // 2b. Cancel while html_render is in-flight -> clearToolImages not called, cancelled response returned.
+      cancelled = false;
+      const renderPromise = callTool(102, "html_render");
+      await Bun.sleep(15);
+      cancelled = true;
+      const renderRes = await renderPromise;
+      expect(renderRes.result.isError).toBe(true);
+      expect(renderRes.result.content[0]?.text).toContain("cancelled");
+      expect(clearCalls).toBe(0);
+
+      // 3. Image-only device_screenshot: 1st call queues, 2nd call rejected by queueToolImage emits omitted notice (never empty content[]).
+      cancelled = false;
+      const firstShot = await callTool(103, "device_screenshot");
+      expect(firstShot.result.content.some((b) => b.type === "image")).toBe(false);
+      expect(firstShot.result.content[0]?.text).toContain("queued for visual attachment");
+
+      const secondShot = await callTool(104, "device_screenshot");
+      expect(secondShot.result.content.some((b) => b.type === "image")).toBe(false);
+      expect(secondShot.result.content.length).toBeGreaterThan(0);
+      expect(secondShot.result.content[0]?.text).toContain("omitted");
+      expect(secondShot.result.content[0]?.text).toContain("4-image-per-turn");
+    } finally {
+      hub.stop();
+    }
+  });
 });

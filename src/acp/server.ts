@@ -116,6 +116,8 @@ export class AcpServer {
   >();
   private readonly sessionPromptQueues = new Map<string, Promise<void>>();
   private readonly inFlightLoads = new Map<string, Promise<SessionContext>>();
+  private readonly teardownEpochBySession = new Map<string, number>();
+  private shuttingDown = false;
   private readonly writeLine: (json: string) => void;
   private readonly config: AppConfig;
   private readonly telemetry: TelemetryDB;
@@ -189,8 +191,9 @@ export class AcpServer {
   }
 
   async shutdown(timeoutMs = 2000): Promise<void> {
+    this.shuttingDown = true;
     this.rejectPendingPermissions(undefined, "ACP server shutting down");
-    const sids = [...this.sessions.keys()];
+    const sids = [...new Set([...this.sessions.keys(), ...this.inFlightLoads.keys()])];
     if (sids.length === 0) return;
     await Promise.race([
       Promise.allSettled(sids.map((sid) => this.teardownSession(sid))),
@@ -199,6 +202,13 @@ export class AcpServer {
   }
 
   private async teardownSession(sid: string, opts?: { deleteTelemetry?: boolean }): Promise<void> {
+    if (sid) {
+      this.teardownEpochBySession.set(sid, (this.teardownEpochBySession.get(sid) ?? 0) + 1);
+    }
+    const inFlight = sid ? this.inFlightLoads.get(sid) : undefined;
+    if (inFlight) {
+      await inFlight.catch(() => {});
+    }
     const session = this.sessions.get(sid);
     try {
       if (session) {
@@ -476,6 +486,10 @@ export class AcpServer {
         if (rawCwd && !isAbsolute(rawCwd)) {
           throw new RpcError(-32602, `cwd must be an absolute path: ${rawCwd}`);
         }
+        if (this.shuttingDown) {
+          throw new RpcError(-32002, `Server shutting down: ${sid}`, { sessionId: sid });
+        }
+        const loadTeardownEpoch = this.teardownEpochBySession.get(sid) ?? 0;
         let session = this.sessions.get(sid) ?? null;
         if (!session) {
           let pendingLoad = this.inFlightLoads.get(sid);
@@ -509,6 +523,15 @@ export class AcpServer {
                 askPermission: (sId, toolName, args, tcId, sig) =>
                   this.requestPermission(sId, toolName, args, tcId, sig),
               });
+              if (
+                this.shuttingDown ||
+                (this.teardownEpochBySession.get(sid) ?? 0) !== loadTeardownEpoch
+              ) {
+                created.dispose();
+                throw new RpcError(-32002, `Session closed or deleted while loading: ${sid}`, {
+                  sessionId: sid,
+                });
+              }
               const existing = this.sessions.get(sid);
               if (existing) {
                 created.dispose();
@@ -530,6 +553,16 @@ export class AcpServer {
                   lastSyncedMessageId: lastMsgId,
                 });
               }
+              if (created.interactionMode !== saved.interaction_mode) {
+                created.conversationUrl =
+                  created.getSlot(created.assignedAccountId, created.interactionMode)?.conversationUrl ?? null;
+                if (created.hasSentFirstTurn && !created.conversationUrl) {
+                  created.pendingModeHandoff = {
+                    fromMode: saved.interaction_mode,
+                    toMode: created.interactionMode,
+                  };
+                }
+              }
               this.sessions.set(created.sessionId, created);
               return created;
             })().finally(() => {
@@ -541,6 +574,15 @@ export class AcpServer {
             pendingLoad = loadPromise;
           }
           session = await pendingLoad;
+        }
+        if (
+          this.shuttingDown ||
+          (this.teardownEpochBySession.get(sid) ?? 0) !== loadTeardownEpoch ||
+          this.sessions.get(sid) !== session
+        ) {
+          throw new RpcError(-32002, `Session closed or deleted while loading: ${sid}`, {
+            sessionId: sid,
+          });
         }
         this.lastSessionId = session.sessionId;
         this.persistSession(session);
@@ -1142,8 +1184,12 @@ export class AcpServer {
       logStderr("acp", `Detected rollback/rewind handoff on ${session.sessionId}; clearing slots for fresh chat`);
       session.clearSlots();
       this.telemetry.deleteConversationSlots(session.sessionId);
+      this.telemetry.clearSessionMessages(session.sessionId);
       session.conversationUrl = null;
       session.hasSentFirstTurn = false;
+      session.pendingModeHandoff = null;
+      session.pendingHandoffReason = null;
+      session.cumulativeContextTokens = 0;
     } else if (session.inheritedFromThread) {
       session.inheritedFromThread = false;
       const reusableSlot = session.getSlot(session.assignedAccountId, session.interactionMode);

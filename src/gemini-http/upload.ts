@@ -293,9 +293,19 @@ async function uploadFile(params: {
     const text = await startRes.text().catch(() => "");
     throw new Error(`attachment upload start HTTP ${startRes.status}: ${sanitizeResponseSnippet(text)}`);
   }
-  await startRes.body?.cancel().catch(() => {});
   const uploadUrl = startRes.headers.get("x-goog-upload-url");
-  if (!uploadUrl) throw new Error("attachment upload did not return x-goog-upload-url");
+  if (!uploadUrl) {
+    const body = await startRes.text().catch(() => "");
+    if (detectAuthRedirect(startRes.url || startUrl, startRes.status, body) || isHtmlLikeResponse(startRes, body)) {
+      throw new Error(
+        `attachment upload start auth/HTML response (HTTP ${startRes.status}): ${sanitizeResponseSnippet(body)}`,
+      );
+    }
+    throw new Error(
+      `attachment upload did not return x-goog-upload-url (HTTP ${startRes.status}): ${sanitizeResponseSnippet(body)}`,
+    );
+  }
+  await startRes.body?.cancel().catch(() => {});
 
   const finalRes = await params.client.request(params.account.profile, uploadUrl, {
     method: "POST",

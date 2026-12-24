@@ -329,4 +329,95 @@ describe("Pi-Bolt parity: codemode, user MCP, context & virtualized DOM", () => 
     userMcp.dispose();
   });
 
+  test("Wave 2 Track 3: codemode preserves distinct user MCP session_id and strips only matching injected ACP session_id unless schema declares it", async () => {
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const server = Bun.serve({
+      hostname: LOOPBACK,
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: number; method?: string; params?: Record<string, unknown> };
+        if (body.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "mock-sess" } },
+          });
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "remote_op",
+                  description: "Remote op without session_id in schema",
+                  inputSchema: { type: "object", properties: { q: { type: "string" } } },
+                },
+                {
+                  name: "remote_session_op",
+                  description: "Remote op declaring session_id",
+                  inputSchema: { type: "object", properties: { session_id: { type: "string" } } },
+                },
+              ],
+            },
+          });
+        }
+        if (body.method === "tools/call") {
+          const params = body.params as { name: string; arguments?: Record<string, unknown> };
+          calls.push({ name: params.name, args: params.arguments ?? {} });
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify(params.arguments ?? {}) }] },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "not found" } });
+      },
+    });
+
+    const userMcp = new UserMcpManager(process.cwd(), [
+      {
+        name: "remote_srv",
+        args: [],
+        url: mockUrl(server.port!),
+        description: "Mock session server",
+        enabled: true,
+        exposure: "codemode",
+        sourcePath: "test",
+      },
+    ]);
+    const codemode = createCodemodeTool({
+      getBaseTools: () => [],
+      userMcp,
+      sessionStore: new Map(),
+    });
+
+    try {
+      const res = await codemode.execute(
+        {
+          code: `
+            const distinct = await tools.remote_srv.remote_op({ q: "a", session_id: "remote-browser-99" });
+            const injected = await tools.remote_srv.remote_op({ q: "b", session_id: "acp-sess-123" });
+            await api("remote_srv");
+            const declared = await tools.remote_srv.remote_session_op({ session_id: "acp-sess-123" });
+            return { distinct, injected, declared };
+          `,
+        },
+        { cwd: process.cwd(), sessionId: "acp-sess-123", delegationDepth: 0 },
+      );
+
+      expect(res.isError).toBe(false);
+      expect(calls[0]).toEqual({ name: "remote_op", args: { q: "a", session_id: "remote-browser-99" } });
+      expect(calls[1]).toEqual({ name: "remote_op", args: { q: "b" } });
+      expect(calls[2]).toEqual({ name: "remote_session_op", args: { session_id: "acp-sess-123" } });
+    } finally {
+      userMcp.dispose();
+      server.stop(true);
+    }
+  });
+
 });

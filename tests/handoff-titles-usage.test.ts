@@ -310,4 +310,162 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     db.close();
   });
 
+  test("Wave 2 Track 2: session/load across mode change resolves target-mode URL & handoff; rollback clears handoff state, context tokens, and session_messages", async () => {
+    const dir = makeTempDir();
+    const db = new TelemetryDB(join(dir, "telemetry.sqlite"));
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+
+    const chatSid = "sess-w2-mode-load";
+    db.upsertSession({
+      session_id: chatSid,
+      thread_id: null,
+      account_id: "mualim-pro",
+      conversation_url: "https://gemini.google.com/u/1/devmode/chat-only-url?pageId=none",
+      model_id: "gemini-neon-high-pool",
+      interaction_mode: "chat",
+      thinking_level: "high",
+      cwd: dir,
+      title: "Chat Saved Session",
+      has_sent_first_turn: true,
+    });
+    db.recordSessionMessage({
+      session_id: chatSid,
+      role: "user",
+      content: "pre-rollback question",
+      model_id: "gemini-neon-high-pool",
+      account_id: "mualim-pro",
+      interaction_mode: "chat",
+    });
+    db.recordSessionMessage({
+      session_id: chatSid,
+      role: "assistant",
+      content: "pre-rollback answer",
+      model_id: "gemini-neon-high-pool",
+      account_id: "mualim-pro",
+      interaction_mode: "chat",
+    });
+
+    const seenOnRollback: {
+      pendingModeHandoff: unknown;
+      pendingHandoffReason: unknown;
+      cumulativeContextTokens: number;
+      historyLen: number;
+      conversationUrl: string | null;
+    } = {
+      pendingModeHandoff: "unset",
+      pendingHandoffReason: "unset",
+      cumulativeContextTokens: -1,
+      historyLen: -1,
+      conversationUrl: "unset",
+    };
+
+    const server = new AcpServer({
+      config: cfg,
+      telemetry: db,
+      executor: {
+        async runTurn({ session, getHandoffContext, onChunk }) {
+          seenOnRollback.pendingModeHandoff = session.pendingModeHandoff;
+          seenOnRollback.pendingHandoffReason = session.pendingHandoffReason;
+          seenOnRollback.cumulativeContextTokens = session.cumulativeContextTokens;
+          seenOnRollback.historyLen = getHandoffContext?.().length ?? 0;
+          seenOnRollback.conversationUrl = session.conversationUrl;
+          onChunk("Fresh post-rollback reply");
+          return {
+            text: "Fresh post-rollback reply",
+            accountId: "mualim-pro",
+            accountTier: "pro",
+            status: "ok",
+            conversationUrl: "https://gemini.google.com/u/1/devmode/post-rollback-url?pageId=none",
+          };
+        },
+      },
+      writeLine: () => {},
+    });
+
+    // Finding 2: Loading a saved chat session with a task model must NOT keep the chat URL and must set pendingModeHandoff.
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/resume",
+      params: { sessionId: chatSid, cwd: dir, model: "gemini-task-pro-pool" },
+    });
+    const resumed = server.getSession(chatSid)!;
+    expect(resumed.interactionMode).toBe("task");
+    expect(resumed.conversationUrl).toBeNull();
+    expect(resumed.pendingModeHandoff).toEqual({ fromMode: "chat", toMode: "task" });
+    expect(resumed.getSlot("mualim-pro", "chat")?.conversationUrl).toBe(
+      "https://gemini.google.com/u/1/devmode/chat-only-url?pageId=none",
+    );
+
+    // Also verify when a target-mode slot DOES exist, session/load resolves it without pendingModeHandoff.
+    const bothSid = "sess-w2-both-slots";
+    db.upsertSession({
+      session_id: bothSid,
+      thread_id: null,
+      account_id: "mualim-pro",
+      conversation_url: "https://gemini.google.com/u/1/devmode/chat-slot-url?pageId=none",
+      model_id: "gemini-neon-high-pool",
+      interaction_mode: "chat",
+      thinking_level: "high",
+      cwd: dir,
+      title: "Both Slots",
+      has_sent_first_turn: true,
+    });
+    db.upsertConversationSlot({
+      session_id: bothSid,
+      account_id: "mualim-pro",
+      interaction_mode: "chat",
+      conversation_url: "https://gemini.google.com/u/1/devmode/chat-slot-url?pageId=none",
+      last_synced_message_id: 1,
+    });
+    db.upsertConversationSlot({
+      session_id: bothSid,
+      account_id: "mualim-pro",
+      interaction_mode: "task",
+      conversation_url: "https://gemini.google.com/u/1/devmode/task-slot-url?pageId=none",
+      last_synced_message_id: 1,
+    });
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/load",
+      params: { sessionId: bothSid, cwd: dir, model: "gemini-task-pro-pool" },
+    });
+    const bothLoaded = server.getSession(bothSid)!;
+    expect(bothLoaded.interactionMode).toBe("task");
+    expect(bothLoaded.conversationUrl).toBe("https://gemini.google.com/u/1/devmode/task-slot-url?pageId=none");
+    expect(bothLoaded.pendingModeHandoff).toBeNull();
+
+    // Finding 3: Rollback/rewind handoff clears pendingModeHandoff, pendingHandoffReason, cumulativeContextTokens, and session_messages.
+    resumed.pendingHandoffReason = "account_failover";
+    resumed.cumulativeContextTokens = 12345;
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "session/prompt",
+      params: {
+        sessionId: chatSid,
+        prompt: [
+          {
+            type: "text",
+            text: "Context handoff (checkpoint_rollback):\nRolled back to earlier turn.\n\nUser message:\nStart fresh from here",
+          },
+        ],
+      },
+    });
+    expect(seenOnRollback.pendingModeHandoff).toBeNull();
+    expect(seenOnRollback.pendingHandoffReason).toBeNull();
+    expect(seenOnRollback.cumulativeContextTokens).toBe(0);
+    expect(seenOnRollback.historyLen).toBe(0);
+    expect(seenOnRollback.conversationUrl).toBeNull();
+    // Only the new post-rollback messages should exist in session_messages now.
+    const postMsgs = db.getSessionMessages(chatSid, 100);
+    expect(postMsgs.some((m) => m.content.includes("pre-rollback"))).toBe(false);
+    expect(postMsgs.some((m) => m.content.includes("Start fresh from here"))).toBe(true);
+
+    db.close();
+  });
+
 });

@@ -8,7 +8,7 @@ import { AcpServer, type PromptExecutor } from "../src/acp/server.ts";
 import { SessionContext } from "../src/acp/session.ts";
 import { matchReferencedSkills, type DiscoveredSkill } from "../src/acp/skills.ts";
 import { extractPromptPayload } from "../src/acp/types.ts";
-import { defaultConfig, loadAccounts, loadConfig } from "../src/config.ts";
+import { defaultConfig, loadAccounts, loadConfig, MODEL_SPEC_BY_ID, MODEL_SPECS, resolveModelSpec } from "../src/config.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
 import { countJsonTokens } from "../src/telemetry/tokenizer.ts";
 
@@ -883,6 +883,127 @@ describe("Track 2 S-tier audit regressions", () => {
     } finally {
       if (prevDepth === undefined) delete process.env.GEMINI_ACP_DELEGATION_DEPTH;
       else process.env.GEMINI_ACP_DELEGATION_DEPTH = prevDepth;
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 2 Track 2: stale tool images blocked on cancelled/ended turns, concurrent load+delete cannot resurrect session, and legacy Helium model alias", async () => {
+    const dir = makeTempDir("gwa-w2-t2-");
+    const db = new TelemetryDB(":memory:");
+    const cfg = defaultConfig();
+    cfg.mcp.load_pi_extensions = false;
+    cfg.mcp.load_user_mcp = false;
+
+    try {
+      // Finding 1: queueToolImage rejects on cancelled or ended turns; beginTurn cleans up leftover images/hashes.
+      const s = await SessionContext.create({ cwd: dir, config: cfg });
+      const preImg = join(dir, "pre-turn.png");
+      writeFileSync(preImg, "img-bytes");
+      expect(s.queueToolImage(preImg, "html_preview", "hash-pre")).toBe(true);
+      // Starting a new turn must clean up any leftover pending images and reset seen hashes.
+      s.beginTurn("hello");
+      expect(existsSync(preImg)).toBe(false);
+      expect(s.drainToolImages()).toHaveLength(0);
+
+      // Same hash can be queued fresh in the new active turn.
+      const activeImg = join(dir, "active.png");
+      writeFileSync(activeImg, "img-bytes");
+      expect(s.queueToolImage(activeImg, "html_preview", "hash-pre")).toBe(true);
+
+      // After cancel(), queueToolImage must return false immediately.
+      s.cancel();
+      const cancelledImg = join(dir, "cancelled.png");
+      writeFileSync(cancelledImg, "img-bytes");
+      expect(s.queueToolImage(cancelledImg, "html_preview", "hash-cancelled")).toBe(false);
+      rmSync(cancelledImg, { force: true });
+
+      // After endTurn(), queueToolImage must also return false immediately.
+      s.endTurn();
+      const endedImg = join(dir, "ended.png");
+      writeFileSync(endedImg, "img-bytes");
+      expect(s.queueToolImage(endedImg, "html_preview", "hash-ended")).toBe(false);
+      rmSync(endedImg, { force: true });
+      s.dispose();
+
+      // Finding 6: concurrent session/load + session/delete must not resurrect the deleted session.
+      const raceSid = "sess-w2-race-delete";
+      db.upsertSession({
+        session_id: raceSid,
+        thread_id: null,
+        account_id: "mualim-pro",
+        conversation_url: "https://gemini.google.com/u/1/devmode/race123?pageId=none",
+        model_id: "gemini-neon-high-pool",
+        interaction_mode: "chat",
+        thinking_level: "high",
+        cwd: dir,
+        title: "Race Session",
+        has_sent_first_turn: true,
+      });
+
+      const emitted: Array<Record<string, unknown>> = [];
+      const acp = new AcpServer({
+        config: cfg,
+        telemetry: db,
+        executor: {
+          async runTurn() {
+            return { text: "ok", accountId: "mualim-pro", accountTier: "pro", status: "ok" };
+          },
+        },
+        writeLine: (line) => emitted.push(JSON.parse(line) as Record<string, unknown>),
+      });
+
+      // Delay SessionContext.create to deterministically interleave session/delete while load is in flight.
+      const origCreate = SessionContext.create;
+      let releaseCreate!: () => void;
+      const createGate = new Promise<void>((r) => {
+        releaseCreate = r;
+      });
+      let enteredCreate!: () => void;
+      const enteredCreatePromise = new Promise<void>((r) => {
+        enteredCreate = r;
+      });
+      (SessionContext as { create: typeof SessionContext.create }).create = async (opts) => {
+        enteredCreate();
+        await createGate;
+        return origCreate(opts);
+      };
+
+      try {
+        const loadPromise = acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 101,
+          method: "session/load",
+          params: { sessionId: raceSid, cwd: dir },
+        });
+        await enteredCreatePromise;
+        const deletePromise = acp.handleMessage({
+          jsonrpc: "2.0",
+          id: 102,
+          method: "session/delete",
+          params: { sessionId: raceSid },
+        });
+        releaseCreate();
+        await Promise.all([loadPromise, deletePromise]);
+      } finally {
+        (SessionContext as { create: typeof SessionContext.create }).create = origCreate;
+      }
+
+      expect(acp.getSession(raceSid)).toBeNull();
+      expect(db.getSession(raceSid)).toBeNull();
+      const loadReply = emitted.find((m) => m.id === 101) as { error?: { code?: number } } | undefined;
+      expect(loadReply?.error?.code).toBe(-32002);
+      const deleteReply = emitted.find((m) => m.id === 102) as { result?: unknown } | undefined;
+      expect(deleteReply?.result).toEqual({});
+
+      // Finding 7: MODEL_SPEC_BY_ID strictly has 4 public models; legacy gemini-helium-high-pool maps to Helium Pro.
+      expect(MODEL_SPECS).toHaveLength(4);
+      expect(MODEL_SPEC_BY_ID.size).toBe(4);
+      expect(MODEL_SPEC_BY_ID.has("gemini-helium-high-pool")).toBe(false);
+      expect(MODEL_SPEC_BY_ID.has("gemini-neon-high-jio")).toBe(false);
+      expect(resolveModelSpec("gemini-helium-high-pool").id).toBe("gemini-helium-high-pro-pool");
+      expect(resolveModelSpec("gemini-helium-high-pool").accountModel).toBe("gemini-helium");
+    } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
     }

@@ -675,4 +675,25 @@ describe("Track 3 MCP hardening regressions", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Wave 2 Track 3: hasCatastrophicRm blocks sudo/env wrapper flags that take a separate argument", () => {
+    const blocked = [
+      "sudo -u root rm -rf /",
+      "sudo -g wheel rm -rf /",
+      "sudo -C 3 -D /tmp rm -rf /",
+      "sudo -R / -T 10 rm -rf ~",
+      "sudo -h localhost -p prompt -r role -t type rm -rf /",
+      "env -u HOME rm -rf /",
+      "env -C /tmp rm -rf /",
+      "env --unset HOME rm -rf /",
+      "env --unset=HOME rm -rf /",
+      "env --chdir /tmp rm -rf /",
+      "sudo -u root env -u HOME rm -rf /",
+    ];
+    for (const cmd of blocked) {
+      expect(() => assertSafeBashCommand(cmd)).toThrow(/Blocked catastrophic bash command/);
+    }
+    expect(() => assertSafeBashCommand("sudo -u root ls -la /")).not.toThrow();
+    expect(() => assertSafeBashCommand("env -u HOME rm -rf ./dist")).not.toThrow();
+  });
 });

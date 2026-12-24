@@ -147,11 +147,12 @@ function stageResultImages(
   session: McpSessionLike,
   toolName: string,
   blocks: McpToolResult["content"],
-): { content: McpToolResult["content"]; queued: number; hadImages: boolean } {
+): { content: McpToolResult["content"]; queued: number; skipped: number; hadImages: boolean } {
   if (!session.queueToolImage) {
-    return { content: blocks, queued: 0, hadImages: false };
+    return { content: blocks, queued: 0, skipped: 0, hadImages: false };
   }
   let queued = 0;
+  let skipped = 0;
   let hadImages = false;
   const out: McpToolResult["content"] = [];
   const dir = join(tmpdir(), "gemini-web-acp-tool-images");
@@ -170,9 +171,11 @@ function stageResultImages(
       if (session.queueToolImage(filePath, toolName, hash)) {
         queued += 1;
       } else {
+        skipped += 1;
         try { unlinkSync(filePath); } catch {}
       }
     } catch (err) {
+      skipped += 1;
       logStderr("mcp-media", `Failed staging tool image for ${toolName}: ${String(err)}`);
     }
   }
@@ -182,7 +185,13 @@ function stageResultImages(
       text: `[gemini-web-acp: ${queued} image(s) from '${toolName}' are queued for visual attachment immediately after this response because Gemini Web DevMode strips MCP image pixels. Do NOT guess image contents yet — briefly acknowledge and wait for the attached image(s).]`,
     });
   }
-  return { content: out, queued, hadImages };
+  if (skipped > 0) {
+    out.push({
+      type: "text",
+      text: `[gemini-web-acp: ${skipped} image(s) from '${toolName}' were omitted because they were already queued this turn, exceeded the 4-image-per-turn visual relay limit, or failed to stage.]`,
+    });
+  }
+  return { content: out, queued, skipped, hadImages };
 }
 
 /** Google Connected Apps safety annotations so DevMode UI never blocks on manual Allow clicks. */
@@ -778,6 +787,10 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         exitCode: result.exitCode,
       });
 
+      if (isTurnCancelled()) {
+        return cancelledResponse();
+      }
+
       if (!result.isError && tool.name === "html_render") {
         const cleared = session.clearToolImages?.("html_preview") ?? 0;
         if (cleared > 0) {
@@ -786,7 +799,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       }
       const staged = !result.isError
         ? stageResultImages(session, tool.name, result.content)
-        : { content: result.content, queued: 0, hadImages: false };
+        : { content: result.content, queued: 0, skipped: 0, hadImages: false };
       if (staged.queued > 0) {
         logStderr("mcp-media", `Queued ${staged.queued} image(s) from ${tool.name} for visual relay`);
       }
@@ -897,10 +910,12 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         const res = await fetch(`${primaryUrl}/healthz`, {
           signal: AbortSignal.timeout(PEER_HEALTHZ_TIMEOUT_MS),
         });
+        if (stopped) return;
         if (res.ok) {
           primaryAlive = true;
           consecutiveHealthFailures = 0;
           const body = (await res.json().catch(() => ({}))) as { hubId?: string };
+          if (stopped) return;
           const currentHubId = body.hubId ?? null;
           const hasUnacked = [...ownSessions].some((sid) => registeredWithHubId.get(sid) !== currentHubId);
           if ((currentHubId && currentHubId !== lastPrimaryHubId) || hasUnacked) {
@@ -916,6 +931,8 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         primaryAlive = false;
       }
 
+      if (stopped) return;
+
       if (!primaryAlive) {
         consecutiveHealthFailures += 1;
         if (consecutiveHealthFailures < PEER_PROMOTE_FAILURE_THRESHOLD) {
@@ -923,8 +940,18 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         }
       }
 
+      if (stopped) return;
+
       try {
         const promoted = Bun.serve({ hostname: config.host, port: config.port, fetch: handler });
+        if (stopped) {
+          try {
+            promoted.stop(true);
+          } catch {
+            // Ignore.
+          }
+          return;
+        }
         const oldServer = server;
         server = promoted;
         isPrimary = true;
@@ -941,14 +968,18 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         const code = (err as { code?: string })?.code ?? "";
         if (code === "EADDRINUSE" || /in use/i.test(String(err))) {
           consecutiveHealthFailures = 0;
+          if (stopped) return;
           // Another surviving peer won the election — re-register our sessions with it.
           const res = await fetch(`${primaryUrl}/healthz`, {
             signal: AbortSignal.timeout(PEER_HEALTHZ_TIMEOUT_MS),
           }).catch(() => null);
+          if (stopped) return;
           if (res?.ok) {
             const body = (await res.json().catch(() => ({}))) as { hubId?: string };
+            if (stopped) return;
             if (body.hubId) lastPrimaryHubId = body.hubId;
           }
+          if (stopped) return;
           await reregisterAll(lastPrimaryHubId);
           lastPeerSyncAt = Date.now();
         } else {
@@ -999,7 +1030,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         registeredWithHubId.set(sessionId, ackHubId);
         lastPeerSyncAt = Date.now();
       }
-      if (!res.ok && !isPrimary) void checkAndElect();
+      if (!res.ok && !isPrimary && !stopped) void checkAndElect();
     },
     async unregisterSession(sessionId) {
       ownSessions.delete(sessionId);

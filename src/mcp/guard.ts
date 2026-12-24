@@ -53,6 +53,38 @@ function isDangerousRmTarget(rawToken: string): boolean {
   return /^(?:\/\*?|~(?:\/\*?)?|\$HOME(?:\/\*?)?|\$\{HOME\}(?:\/\*?)?)$/.test(tok);
 }
 
+const SUDO_VALUE_FLAGS = new Set([
+  "-u",
+  "-g",
+  "-C",
+  "-D",
+  "-R",
+  "-T",
+  "-h",
+  "-p",
+  "-r",
+  "-t",
+  "--user",
+  "--group",
+  "--close-from",
+  "--chdir",
+  "--chroot",
+  "--command-timeout",
+  "--host",
+  "--prompt",
+  "--role",
+  "--type",
+]);
+
+const ENV_VALUE_FLAGS = new Set([
+  "-u",
+  "-C",
+  "-S",
+  "--unset",
+  "--chdir",
+  "--split-string",
+]);
+
 function hasCatastrophicRm(command: string): boolean {
   const segments = command.split(/[;&|\n]+/);
   for (const rawSeg of segments) {
@@ -63,10 +95,28 @@ function hasCatastrophicRm(command: string): boolean {
     while (idx < tokens.length) {
       const tok = tokens[idx]!;
       if (tok === "sudo" || tok === "command" || tok === "env" || tok === "nohup" || tok === "time") {
+        const wrapper = tok;
         idx += 1;
-        // Skip wrapper flags/env assignments like `env FOO=1` or `sudo -u root`
-        while (idx < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!) || tokens[idx]!.startsWith("-"))) {
-          idx += 1;
+        // Skip wrapper flags/env assignments like `env FOO=1`, `sudo -u root`, or `env -u HOME`
+        while (idx < tokens.length) {
+          const flag = tokens[idx]!;
+          if (flag === "--") {
+            idx += 1;
+            break;
+          }
+          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(flag)) {
+            idx += 1;
+            continue;
+          }
+          if (flag.startsWith("-")) {
+            const takesArg =
+              !flag.includes("=") &&
+              ((wrapper === "sudo" && SUDO_VALUE_FLAGS.has(flag)) ||
+                (wrapper === "env" && ENV_VALUE_FLAGS.has(flag)));
+            idx += takesArg ? 2 : 1;
+            continue;
+          }
+          break;
         }
         continue;
       }

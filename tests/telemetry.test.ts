@@ -620,4 +620,165 @@ describe("end-to-end telemetry DB, reports, timezone & pool cooldown", () => {
       db.close();
     }
   });
+
+  test("Wave 2 Track 2: KV-cache isolates chat/task modes and failed zero-output turns; streamed thoughtTokens are not double-counted", () => {
+    // Finding 5: streamed thoughtTokens must not be double-counted in estimated_thinking_tokens or API cost.
+    // 1000 visible text + 500 streamed thoughts = 1500 total_output_tokens.
+    // Neon high baseRatio = 2.35 -> rawThinking = 2350 (on 1000 visible, NOT 1500).
+    // Additional hidden thinking = 2350 - 500 = 1850; total_effective_output_tokens = 1500 + 1850 = 3350.
+    const withThoughts = computeTurnAccounting({
+      observed_model: "gemini-4-neon",
+      thinking_level: "high",
+      prompt_tokens: 500,
+      mcp_result_tokens: 0,
+      text_output_tokens: 1000,
+      mcp_call_tokens: 0,
+      total_output_tokens: 1500,
+      mcp_call_count: 0,
+      latency_ms: 30_000,
+    });
+    expect(withThoughts.estimated_thinking_tokens).toBe(1850);
+    expect(withThoughts.total_effective_output_tokens).toBe(3350);
+    // Cost check: output(1500 @ $15/M = 0.0225) + thinking(1850 @ $15/M = 0.02775) = 0.05025 (matches 3350 @ $15/M)
+    expect(withThoughts.cost_output_usd).toBeCloseTo(0.0225, 6);
+    expect(withThoughts.cost_thinking_usd).toBeCloseTo(0.02775, 6);
+
+    // When streamed thoughts already exceed rawThinking, estimated_thinking_tokens must clamp to 0.
+    const allStreamed = computeTurnAccounting({
+      observed_model: "gemini-4-neon",
+      thinking_level: "high",
+      prompt_tokens: 500,
+      mcp_result_tokens: 0,
+      text_output_tokens: 1000,
+      mcp_call_tokens: 0,
+      total_output_tokens: 4000, // 3000 streamed thoughts > 2350 rawThinking
+      mcp_call_count: 0,
+      latency_ms: 40_000,
+    });
+    expect(allStreamed.estimated_thinking_tokens).toBe(0);
+    expect(allStreamed.thinking_estimation_method).toBe("none");
+    expect(allStreamed.total_effective_output_tokens).toBe(4000);
+    expect(allStreamed.cost_thinking_usd).toBe(0);
+
+    // Finding 4: KV-cache accounting isolates chat vs task and ignores failed zero-output turns (both live recordTurn & backfillTelemetry).
+    const db = new TelemetryDB(":memory:");
+    try {
+      // Turn 1: ok chat turn (context -> 1000 + 200 = 1200)
+      db.recordTurn({
+        turn_uuid: "kv-chat-1",
+        session_id: "s-kv",
+        account_id: "acc-1",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        thinking_level: "none",
+        requested_model: "gemini-neon",
+        observed_model: "Neon",
+        prompt_tokens: 1000,
+        mcp_result_tokens: 0,
+        total_input_tokens: 1000,
+        text_output_tokens: 200,
+        mcp_call_tokens: 0,
+        total_output_tokens: 200,
+        mcp_call_count: 0,
+        latency_ms: 2000,
+        status: "ok",
+        created_at: "2026-12-24T10:00:00.000Z",
+      });
+      // Turn 2: failed zero-output chat turn (must NOT advance context_tokens_after or bill cached/fresh input)
+      db.recordTurn({
+        turn_uuid: "kv-chat-err",
+        session_id: "s-kv",
+        account_id: "acc-1",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        thinking_level: "none",
+        requested_model: "gemini-neon",
+        observed_model: "Neon",
+        prompt_tokens: 500,
+        mcp_result_tokens: 0,
+        total_input_tokens: 500,
+        text_output_tokens: 0,
+        mcp_call_tokens: 0,
+        total_output_tokens: 0,
+        mcp_call_count: 0,
+        latency_ms: 1000,
+        status: "error",
+        created_at: "2026-12-24T10:00:30.000Z",
+      });
+      // Turn 3: ok chat retry (must see context_tokens_before = 1200, NOT 1700!)
+      db.recordTurn({
+        turn_uuid: "kv-chat-2",
+        session_id: "s-kv",
+        account_id: "acc-1",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        thinking_level: "none",
+        requested_model: "gemini-neon",
+        observed_model: "Neon",
+        prompt_tokens: 500,
+        mcp_result_tokens: 0,
+        total_input_tokens: 500,
+        text_output_tokens: 100,
+        mcp_call_tokens: 0,
+        total_output_tokens: 100,
+        mcp_call_count: 0,
+        latency_ms: 2000,
+        status: "ok",
+        created_at: "2026-12-24T10:01:00.000Z",
+      });
+      // Turn 4: ok task turn on same session_id + account_id (must start cold at context_tokens_before = 0!)
+      db.recordTurn({
+        turn_uuid: "kv-task-1",
+        session_id: "s-kv",
+        account_id: "acc-1",
+        account_tier: "pro",
+        interaction_mode: "task",
+        thinking_level: "none",
+        requested_model: "gemini-neon",
+        observed_model: "Neon",
+        prompt_tokens: 400,
+        mcp_result_tokens: 0,
+        total_input_tokens: 400,
+        text_output_tokens: 100,
+        mcp_call_tokens: 0,
+        total_output_tokens: 100,
+        mcp_call_count: 0,
+        latency_ms: 2000,
+        status: "ok",
+        created_at: "2026-12-24T10:01:30.000Z",
+      });
+
+      const verifyRows = () => {
+        const rows = db.getExportRows("acc-1");
+        const byId = new Map(rows.map((r) => [r.turn_uuid, r]));
+        const errRow = byId.get("kv-chat-err")!;
+        expect(errRow.context_tokens_before).toBe(1200);
+        expect(errRow.context_tokens_after).toBe(1200);
+        expect(errRow.fresh_input_tokens).toBe(0);
+        expect(errRow.cached_input_tokens).toBe(0);
+        expect(errRow.estimated_api_cost_usd).toBe(0);
+
+        const retryRow = byId.get("kv-chat-2")!;
+        expect(retryRow.context_tokens_before).toBe(1200);
+        expect(retryRow.cached_input_tokens).toBe(1200);
+        expect(retryRow.fresh_input_tokens).toBe(500);
+        expect(retryRow.cache_warm).toBe(1);
+
+        const taskRow = byId.get("kv-task-1")!;
+        expect(taskRow.context_tokens_before).toBe(0);
+        expect(taskRow.cached_input_tokens).toBe(0);
+        expect(taskRow.fresh_input_tokens).toBe(400);
+        expect(taskRow.cache_warm).toBe(0);
+      };
+
+      verifyRows();
+      // Backfill must produce the exact same KV-cache accounting.
+      const bf = db.backfillTelemetry();
+      expect(bf.updated).toBe(4);
+      expect(bf.sessions).toBe(2); // (acc-1, s-kv, chat) and (acc-1, s-kv, task)
+      verifyRows();
+    } finally {
+      db.close();
+    }
+  });
 });

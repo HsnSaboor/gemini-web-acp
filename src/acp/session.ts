@@ -634,6 +634,7 @@ export class SessionContext implements McpSessionLike {
   }
 
   beginTurn(promptText: string): TurnCounters {
+    this.cleanupPendingImages();
     this.hasEverBegunTurn = true;
     this.turnCancelled = false;
     this.abortController = new AbortController();
@@ -672,6 +673,7 @@ export class SessionContext implements McpSessionLike {
   }
 
   queueToolImage(filePath: string, toolName: string, hash: string): boolean {
+    if (this.isTurnCancelledOrEnded()) return false;
     if (this.seenToolImageHashes.has(hash) || this.pendingToolImages.length >= 4) return false;
     this.seenToolImageHashes.add(hash);
     this.pendingToolImages.push({ path: filePath, toolName, hash });

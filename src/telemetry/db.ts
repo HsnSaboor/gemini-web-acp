@@ -486,6 +486,8 @@ export class TelemetryDB {
       FROM turns
       WHERE account_id = $account_id
         AND session_id = $session_id
+        AND interaction_mode = $interaction_mode
+        AND status IN ('ok', 'downgraded', 'cancelled')
         AND turn_uuid != $turn_uuid
       ORDER BY created_at DESC, id DESC
       LIMIT 1
@@ -841,6 +843,10 @@ export class TelemetryDB {
     return Number(info.lastInsertRowid ?? 0);
   }
 
+  clearSessionMessages(sessionId: string): void {
+    this.deleteSessionMessagesStmt.run({ $session_id: sessionId });
+  }
+
   /**
    * P1 #8 support: atomically replaces all session_messages for `sessionId`
    * with a single compacted summary message inside a transaction.
@@ -982,10 +988,19 @@ export class TelemetryDB {
     });
   }
 
+  private static isKvAdvancingStatus(status: string): boolean {
+    return status === "ok" || status === "downgraded" || status === "cancelled";
+  }
+
+  private static isFailedZeroOutputTurn(status: string, totalOutputTokens: number): boolean {
+    return !TelemetryDB.isKvAdvancingStatus(status) && Math.max(0, Math.floor(totalOutputTokens)) === 0;
+  }
+
   recordTurn(turn: TurnRecord): void {
     const prevRow = this.getPrevTurnKvStmt.get({
       $account_id: turn.account_id,
       $session_id: turn.session_id,
+      $interaction_mode: turn.interaction_mode,
       $turn_uuid: turn.turn_uuid,
     }) as {
       context_tokens_after: number | null;
@@ -1011,7 +1026,7 @@ export class TelemetryDB {
     }) as McpCallForAccounting[];
 
     const createdAtIso = turn.created_at ?? new Date().toISOString();
-    const acct = computeTurnAccounting(
+    const rawAcct = computeTurnAccounting(
       {
         observed_model: turn.observed_model,
         requested_model: turn.requested_model,
@@ -1032,6 +1047,29 @@ export class TelemetryDB {
       },
       prevState,
     );
+    const failedZeroOutput = TelemetryDB.isFailedZeroOutputTurn(turn.status, turn.total_output_tokens);
+    const acct = failedZeroOutput
+      ? {
+          ...rawAcct,
+          context_tokens_before: prevState.contextTokens,
+          context_tokens_after: prevState.contextTokens,
+          fresh_input_tokens: 0,
+          cached_input_tokens: 0,
+          cache_hit_rate: 0,
+          cache_warm: false,
+          estimated_thinking_tokens: 0,
+          thinking_ratio_used: 0,
+          thinking_estimation_method: "none" as const,
+          total_effective_output_tokens: 0,
+          total_effective_tokens: 0,
+          cost_cached_input_usd: 0,
+          cost_fresh_input_usd: 0,
+          cost_output_usd: 0,
+          cost_thinking_usd: 0,
+          estimated_api_cost_usd: 0,
+          next_kv_state: prevState,
+        }
+      : rawAcct;
 
     const cacheWarmInt =
       turn.cache_warm !== undefined ? (turn.cache_warm ? 1 : 0) : acct.cache_warm ? 1 : 0;
@@ -1117,10 +1155,10 @@ export class TelemetryDB {
     return this.db.transaction(() => {
       const turnsStmt = this.db.prepare(`
         SELECT
-          id, turn_uuid, session_id, account_id, account_tier, thinking_level,
+          id, turn_uuid, session_id, account_id, account_tier, interaction_mode, thinking_level,
           requested_model, observed_model, prompt_tokens, mcp_result_tokens,
           text_output_tokens, mcp_call_tokens, total_output_tokens, mcp_call_count,
-          latency_ms, created_at, usage_weekly_delta_pct, tokenizer_id
+          latency_ms, status, created_at, usage_weekly_delta_pct, tokenizer_id
         FROM turns
         ORDER BY created_at ASC, id ASC
       `);
@@ -1162,6 +1200,7 @@ export class TelemetryDB {
           session_id: string;
           account_id: string;
           account_tier: AccountTier;
+          interaction_mode: InteractionMode;
           thinking_level: string;
           requested_model: string;
           observed_model: string | null;
@@ -1172,6 +1211,7 @@ export class TelemetryDB {
           total_output_tokens: number;
           mcp_call_count: number;
           latency_ms: number;
+          status: string;
           created_at: string;
           usage_weekly_delta_pct: number | null;
           tokenizer_id: string | null;
@@ -1189,11 +1229,11 @@ export class TelemetryDB {
         let updated = 0;
 
         for (const t of allTurns) {
-          const kvKey = `${t.account_id}\0${t.session_id}`;
+          const kvKey = `${t.account_id}\0${t.session_id}\0${t.interaction_mode}`;
           const prevState = kvBySession.get(kvKey) ?? { contextTokens: 0, lastTurnEndMs: null };
           const billingKindOverride = accountsMap?.get(t.account_id)?.billing_kind;
 
-          const acct = computeTurnAccounting(
+          const rawAcct = computeTurnAccounting(
             {
               observed_model: t.observed_model,
               requested_model: t.requested_model,
@@ -1215,7 +1255,35 @@ export class TelemetryDB {
             prevState,
           );
 
-          kvBySession.set(kvKey, acct.next_kv_state);
+          const failedZeroOutput = TelemetryDB.isFailedZeroOutputTurn(t.status, t.total_output_tokens);
+          const acct = failedZeroOutput
+            ? {
+                ...rawAcct,
+                context_tokens_before: prevState.contextTokens,
+                context_tokens_after: prevState.contextTokens,
+                fresh_input_tokens: 0,
+                cached_input_tokens: 0,
+                cache_hit_rate: 0,
+                cache_warm: false,
+                estimated_thinking_tokens: 0,
+                thinking_ratio_used: 0,
+                thinking_estimation_method: "none" as const,
+                total_effective_output_tokens: 0,
+                total_effective_tokens: 0,
+                cost_cached_input_usd: 0,
+                cost_fresh_input_usd: 0,
+                cost_output_usd: 0,
+                cost_thinking_usd: 0,
+                estimated_api_cost_usd: 0,
+                next_kv_state: prevState,
+              }
+            : rawAcct;
+
+          if (TelemetryDB.isKvAdvancingStatus(t.status)) {
+            kvBySession.set(kvKey, acct.next_kv_state);
+          } else if (!kvBySession.has(kvKey)) {
+            kvBySession.set(kvKey, prevState);
+          }
 
           updateStmt.run({
             $id: t.id,

@@ -38,7 +38,7 @@ import {
 } from "./custom-mcp.ts";
 import type { GeminiHttpPool } from "./pool.ts";
 import { buildModelExtensionHeader, CLIENT_ID, patchCalibratedModelHeader } from "./rpc.ts";
-import { getBotGuardSolver } from "./botguard.ts";
+import { getBotGuardSolver, type BotGuardSolver } from "./botguard.ts";
 import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "./markdown.ts";
 import { attachmentPayload, isUploadAuthError, uploadPath, type UploadedAttachment } from "./upload.ts";
 
@@ -388,6 +388,7 @@ export interface ChannelTimeoutOptions {
   maxConsecutiveIdleTimeouts?: number;
   requestTimeoutMs?: number;
   retry1061DelayMs?: number;
+  botGuardSolver?: Pick<BotGuardSolver, "getToken">;
 }
 
 interface ActiveRoundHandle {
@@ -404,7 +405,8 @@ export class GeminiHttpDriver implements PromptExecutor {
   private readonly taskTermsAccepted = new Set<string>();
   private readonly activeRounds = new Map<string, ActiveRoundHandle>();
   private readonly fallbackDriver: ArdiaFallbackDriver | null;
-  private readonly channelOptions: ChannelTimeoutOptions;
+  private readonly channelOptions: Omit<ChannelTimeoutOptions, "botGuardSolver">;
+  private readonly botGuardSolver: Pick<BotGuardSolver, "getToken">;
   private calibration: DevmodeCalibration | null;
 
   constructor(
@@ -415,7 +417,9 @@ export class GeminiHttpDriver implements PromptExecutor {
     private readonly telemetry?: TelemetryDB,
     channelOptions?: ChannelTimeoutOptions,
   ) {
-    this.channelOptions = channelOptions ?? {};
+    const { botGuardSolver, ...restChannelOptions } = channelOptions ?? {};
+    this.channelOptions = restChannelOptions;
+    this.botGuardSolver = botGuardSolver ?? getBotGuardSolver();
     this.calibration = loadCalibration(config.gemini_http.calibration_path);
     this.fallbackDriver = config.gemini_http.fallback_enabled
       ? new ArdiaFallbackDriver(config.gemini_http.ardia_socket_path)
@@ -604,6 +608,12 @@ export class GeminiHttpDriver implements PromptExecutor {
 
       lastError = result.errorMessage ?? result.text;
       if (session.model.pinnedAccountId || idx + 1 >= candidates.length) {
+        return finalizeTurnResult(result);
+      }
+
+      // BotGuard is a client-side attestation solver shared across accounts; rotating
+      // through the rest of the pool will only repeat the same client-side failure.
+      if (/BotGuard token generation failed/i.test(lastError)) {
         return finalizeTurnResult(result);
       }
 
@@ -869,18 +879,36 @@ export class GeminiHttpDriver implements PromptExecutor {
       const requestId = globalThis.crypto?.randomUUID?.().toUpperCase() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       let botguardToken: { response: string; salt: string } | null = null;
       try {
-        botguardToken = await getBotGuardSolver().getToken();
+        botguardToken = await this.botGuardSolver.getToken(undefined, signal);
       } catch (err) {
-        logStderr("gemini-http", `BotGuard token generation failed: ${String(err)}`);
+        if (signal.aborted) {
+          return {
+            ok: false,
+            result: {
+              text: accumulatedText,
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "cancelled",
+              driver: "http_utls",
+              conversationUrl: latestCursor?.cid
+                ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+                : session.conversationUrl,
+              cursorRid: latestCursor?.rid || null,
+              cursorRcid: latestCursor?.rcid || null,
+            },
+          };
+        }
+        const msg = `BotGuard token generation failed: ${err instanceof Error ? err.message : String(err)}`;
+        logStderr("gemini-http", msg);
         return {
           ok: false,
           result: {
-            text: "",
+            text: msg,
             accountId: account.id,
             accountTier: account.tier,
             status: "error",
             driver: "http_utls",
-            errorMessage: `BotGuard token generation failed: ${err instanceof Error ? err.message : String(err)}`,
+            errorMessage: msg,
           },
         };
       }
@@ -1142,7 +1170,9 @@ export class GeminiHttpDriver implements PromptExecutor {
         receivedCleanClose = true;
         if (/HTTP 429/.test(errMsg)) {
           const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-          this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
+          if (!this.pool.isCooledDown(account.id)) {
+            this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
+          }
           return {
             ok: false,
             result: {
@@ -1221,7 +1251,9 @@ export class GeminiHttpDriver implements PromptExecutor {
         const code = bardCode;
         if ([1030, 1036, 1037, 1068, 1095].includes(code)) {
           const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-          this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
+          if (!this.pool.isCooledDown(account.id)) {
+            this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
+          }
           return {
             ok: false,
             result: {
@@ -1302,7 +1334,9 @@ export class GeminiHttpDriver implements PromptExecutor {
 
       if (isRateLimitText(roundText) || limitNotice) {
         const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-        this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt);
+        if (!this.pool.isCooledDown(account.id)) {
+          this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
+        }
         return {
           ok: false,
           result: {
@@ -1626,16 +1660,33 @@ export class GeminiHttpDriver implements PromptExecutor {
       isRelay: false,
     });
     if (firstFailure) {
-      if (signal.aborted) drainAndUnlinkToolImages();
+      drainAndUnlinkToolImages();
       return firstFailure;
     }
+
+    const cancelledResult = (): PromptTurnResult => ({
+      text: accumulatedText,
+      accountId: account.id,
+      accountTier: account.tier,
+      status: "cancelled",
+      driver: "http_utls",
+      submittedToGemini: true,
+      conversationUrl: latestCursor?.cid
+        ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+        : session.conversationUrl,
+      cursorRid: latestCursor?.rid || null,
+      cursorRcid: latestCursor?.rcid || null,
+    });
 
     for (let relayRound = 0; relayRound < MAX_VISUAL_RELAYS; relayRound += 1) {
       if (signal.aborted) {
         drainAndUnlinkToolImages();
+        return cancelledResult();
+      }
+      if (!latestCursor?.cid) {
+        drainAndUnlinkToolImages();
         break;
       }
-      if (!latestCursor?.cid) break;
       const drained = session.drainToolImages();
       if (drained.length === 0) break;
 
@@ -1664,15 +1715,44 @@ export class GeminiHttpDriver implements PromptExecutor {
             }),
           ),
         );
+        if (signal.aborted) {
+          drainAndUnlinkToolImages();
+          return cancelledResult();
+        }
         const uploaded: UploadedAttachment[] = [];
+        let firstAuthErr: unknown = null;
         for (const item of settled) {
           if (item.status === "fulfilled") {
             uploaded.push(item.value);
           } else {
             logStderr("gemini-http", `Tool image relay upload failed on ${account.id}: ${String(item.reason)}`);
+            if (!firstAuthErr && isUploadAuthError(item.reason)) {
+              firstAuthErr = item.reason;
+            }
           }
         }
-        if (uploaded.length === 0) break;
+        if (uploaded.length === 0) {
+          if (firstAuthErr) {
+            this.pool.markAuthFailed(account.id);
+            drainAndUnlinkToolImages();
+            const msg = `Tool image relay upload auth failed on ${account.id}: ${String(firstAuthErr)}`;
+            return {
+              text: msg,
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "error",
+              driver: "http_utls",
+              submittedToGemini: true,
+              conversationUrl: latestCursor?.cid
+                ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+                : session.conversationUrl,
+              cursorRid: latestCursor?.rid || null,
+              cursorRcid: latestCursor?.rcid || null,
+              errorMessage: msg,
+            };
+          }
+          break;
+        }
 
         const toolNames = [...new Set(existing.map((img) => img.toolName).filter(Boolean))].join(", ") || "tool";
         let relayPrompt =
@@ -1690,7 +1770,10 @@ export class GeminiHttpDriver implements PromptExecutor {
           acceptTerms: false,
           isRelay: true,
         });
-        if (relayFailure) return relayFailure;
+        if (relayFailure) {
+          drainAndUnlinkToolImages();
+          return relayFailure;
+        }
       } finally {
         for (const img of drained) {
           try {
@@ -1700,6 +1783,11 @@ export class GeminiHttpDriver implements PromptExecutor {
           }
         }
       }
+    }
+
+    drainAndUnlinkToolImages();
+    if (signal.aborted) {
+      return cancelledResult();
     }
 
     const endUsageTask = this.config.telemetry.capture_usage_on_session_end

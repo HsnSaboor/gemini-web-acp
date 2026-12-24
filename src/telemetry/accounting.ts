@@ -322,10 +322,12 @@ export function computeTurnAccounting(
   const textOutputTokens = Math.max(0, Math.floor(input.text_output_tokens));
   const mcpCallTokens = Math.max(0, Math.floor(input.mcp_call_tokens));
   const mcpResultTokens = Math.max(0, Math.floor(input.mcp_result_tokens));
+  const visibleOutputTokens = textOutputTokens + mcpCallTokens;
   const totalOutputTokens = Math.max(
     0,
-    Math.floor(input.total_output_tokens ?? textOutputTokens + mcpCallTokens),
+    Math.floor(input.total_output_tokens ?? visibleOutputTokens),
   );
+  const observedThoughtTokens = Math.max(0, totalOutputTokens - visibleOutputTokens);
   const latencyMs = Math.max(0, Math.floor(input.latency_ms));
 
   const turnEndMs = parseTimestampMs(input.created_at, input.created_at_ms);
@@ -403,28 +405,33 @@ export function computeTurnAccounting(
   let thinkingRatioUsed = 0;
   let thinkingEstimationMethod: ThinkingEstimationMethod = "none";
 
-  if (baseRatio > 0 && totalOutputTokens > 0) {
-    const rawThinking = Math.round(totalOutputTokens * baseRatio);
+  if (baseRatio > 0 && visibleOutputTokens > 0) {
+    const rawThinking = Math.round(visibleOutputTokens * baseRatio);
+    let clampedTotalThinking = rawThinking;
     if (latencyMs > 0) {
       const modelTimeMs = Math.max(0, latencyMs - totalToolWaitMs);
       const maxGenTokens = Math.floor((modelTimeMs / 1000) * decodeTps);
-      const maxThinkingFromLatency = Math.max(0, maxGenTokens - totalOutputTokens);
+      const maxThinkingFromLatency = Math.max(0, maxGenTokens - visibleOutputTokens);
       if (rawThinking > maxThinkingFromLatency) {
-        estimatedThinkingTokens = maxThinkingFromLatency;
-        thinkingRatioUsed =
-          totalOutputTokens > 0
-            ? Math.round((estimatedThinkingTokens / totalOutputTokens) * 10_000) / 10_000
-            : 0;
+        clampedTotalThinking = maxThinkingFromLatency;
         thinkingEstimationMethod = "latency_clamped";
       } else {
-        estimatedThinkingTokens = rawThinking;
-        thinkingRatioUsed = baseRatio;
         thinkingEstimationMethod = "effort_ratio";
       }
     } else {
-      estimatedThinkingTokens = rawThinking;
-      thinkingRatioUsed = baseRatio;
       thinkingEstimationMethod = "effort_ratio";
+    }
+    estimatedThinkingTokens = Math.max(0, clampedTotalThinking - observedThoughtTokens);
+    if (estimatedThinkingTokens === 0 && observedThoughtTokens > 0) {
+      thinkingEstimationMethod = "none";
+      thinkingRatioUsed = 0;
+    } else if (thinkingEstimationMethod === "effort_ratio" && observedThoughtTokens === 0) {
+      thinkingRatioUsed = baseRatio;
+    } else {
+      thinkingRatioUsed =
+        visibleOutputTokens > 0
+          ? Math.round((estimatedThinkingTokens / visibleOutputTokens) * 10_000) / 10_000
+          : 0;
     }
   }
 

@@ -11,10 +11,8 @@ export type DriverMode = "http_utls" | "ardia_fallback";
 
 export type LogicalModelId =
   | "gemini-neon-high-pool"
-  | "gemini-neon-high-jio"
-  | "gemini-task-pro-pool"
-  | "gemini-helium-high-pool"
   | "gemini-helium-high-pro-pool"
+  | "gemini-task-pro-pool"
   | "gemini-helium-task-pro-pool";
 
 export const THINKING_LEVELS: readonly ThinkingLevel[] = ["low", "medium", "high"] as const;
@@ -84,10 +82,19 @@ export const MODEL_SPEC_BY_ID = new Map<string, ModelSpec>(
   MODEL_SPECS.map((m) => [m.id, m]),
 );
 
+const LEGACY_MODEL_ALIASES: Readonly<Record<string, LogicalModelId>> = {
+  "gemini-helium-high-pool": "gemini-helium-high-pro-pool",
+};
+
 export function resolveModelSpec(modelId?: string): ModelSpec {
   if (modelId) {
     const exact = MODEL_SPEC_BY_ID.get(modelId);
     if (exact) return exact;
+    const aliased = LEGACY_MODEL_ALIASES[modelId];
+    if (aliased) {
+      const mapped = MODEL_SPEC_BY_ID.get(aliased);
+      if (mapped) return mapped;
+    }
   }
   return MODEL_SPECS[0]!;
 }

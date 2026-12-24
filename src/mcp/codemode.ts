@@ -147,13 +147,21 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
       const scriptAbort = new AbortController();
       const scriptCtx: ToolExecContext = { ...ctx, signal: scriptAbort.signal };
 
+      const discoveredMcpSchemas = new Map<string, Record<string, unknown>>();
+
       const stripInjectedSessionId = (
         toolArgs: Record<string, unknown>,
         schema?: Record<string, unknown>,
       ): Record<string, unknown> => {
         if (!("session_id" in toolArgs)) return toolArgs;
+        if (!schema) {
+          if (toolArgs.session_id !== ctx.sessionId) return toolArgs;
+          const copy = { ...toolArgs };
+          delete copy.session_id;
+          return copy;
+        }
         const props =
-          schema?.properties && typeof schema.properties === "object"
+          schema.properties && typeof schema.properties === "object"
             ? (schema.properties as Record<string, unknown>)
             : undefined;
         if (props && "session_id" in props) return toolArgs;
@@ -179,7 +187,17 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         toolArgs: Record<string, unknown> = {},
       ) => {
         if (scriptAbort.signal.aborted) throw new Error("Aborted");
-        const cleanArgs = stripInjectedSessionId(toolArgs);
+        const resolvedServer = deps.userMcp.resolveServerName(serverName) ?? serverName;
+        const knownSchema = discoveredMcpSchemas.get(`${resolvedServer}\0${toolName}`);
+        const knownProps =
+          knownSchema?.properties && typeof knownSchema.properties === "object"
+            ? (knownSchema.properties as Record<string, unknown>)
+            : undefined;
+        // Preserve session_id if declared in a discovered schema, or whenever it is distinct from ctx.sessionId.
+        const cleanArgs =
+          knownProps && "session_id" in knownProps
+            ? toolArgs
+            : stripInjectedSessionId(toolArgs);
         const res = await deps.userMcp.callTool(serverName, toolName, cleanArgs, {
           timeoutMs: Math.min(timeoutMs, 25_000),
           signal: scriptAbort.signal,
@@ -261,6 +279,9 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
             timeoutMs: perServerTimeout,
             signal: scriptAbort.signal,
           });
+          for (const spec of list) {
+            discoveredMcpSchemas.set(`${serverName}\0${spec.name}`, spec.inputSchema);
+          }
           return { server: serverName, ok: true, tools: list };
         } catch (err) {
           return { server: serverName, ok: false, tools: [], error: redactSecrets(String(err)) };
