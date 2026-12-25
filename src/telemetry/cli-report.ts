@@ -2,9 +2,15 @@ import type {
   AccountUsageSummary,
   DailyStatsRow,
   ExportRow,
+  QuotaCalibrationRow,
+  SensitivityBreakdown,
   SessionRecord,
   WindowStatsRow,
 } from "./db.ts";
+
+export function normalizeLegacyAccountDisplay(accountId: string): string {
+  return accountId === "pro-2" ? "pro-2 (legacy)" : accountId;
+}
 
 function sanitizeCell(val: string): string {
   return val.replace(/\s+/g, " ").trim();
@@ -191,6 +197,73 @@ export function formatAccountUsage(
     );
   }
   return formatTable(headers, cells, new Set([3, 5, 6, 7, 8, 9, 10]));
+}
+
+export function formatUsageBreakdown(
+  breakdown: SensitivityBreakdown,
+  calibration: QuotaCalibrationRow[],
+  format: "table" | "json" | "md" = "table",
+): string {
+  if (format === "json") {
+    return JSON.stringify({ breakdown, calibration }, null, 2);
+  }
+  const lines: string[] = [];
+  lines.push("Sensitivity Breakdown:");
+  lines.push(
+    formatTable(
+      ["scenario", "thinking_tok", "eff_tok", "api_cost"],
+      [
+        [
+          "low (tool-aware)",
+          String(breakdown.low_tool_aware.thinking_tokens),
+          String(breakdown.low_tool_aware.effective_tokens),
+          fmtUsd(breakdown.low_tool_aware.api_cost_usd),
+        ],
+        [
+          "current (DB model)",
+          String(breakdown.current_db.thinking_tokens),
+          String(breakdown.current_db.effective_tokens),
+          fmtUsd(breakdown.current_db.api_cost_usd),
+        ],
+        [
+          "uncapped (AA High 2.35x)",
+          String(breakdown.uncapped_aa_high.thinking_tokens),
+          String(breakdown.uncapped_aa_high.effective_tokens),
+          fmtUsd(breakdown.uncapped_aa_high.api_cost_usd),
+        ],
+        [
+          "jan12_cache_write (proj.)",
+          String(breakdown.current_db.thinking_tokens),
+          String(breakdown.current_db.effective_tokens),
+          `${fmtUsd(breakdown.jan12_cache_write.projected_total_usd)} (+${fmtUsd(breakdown.jan12_cache_write.cache_write_addon_usd)})`,
+        ],
+      ],
+      new Set([1, 2, 3]),
+    ),
+  );
+  lines.push(
+    `Flags: turns=${breakdown.turns}, downgraded(neon->helium)=${breakdown.downgraded_turns}, context_overflow(>1M)=${breakdown.context_overflow_turns}`,
+  );
+  if (calibration.length > 0) {
+    lines.push("");
+    lines.push("Quota Calibration (reset-safe monotonic positive deltas):");
+    lines.push(
+      formatTable(
+        ["account", "window", "snaps", "resets", "mono_delta_%", "used_%", "rem_%"],
+        calibration.map((c) => [
+          normalizeLegacyAccountDisplay(c.account_id),
+          c.window_type,
+          String(c.snapshots),
+          String(c.resets_detected),
+          `${c.monotonic_delta_pct.toFixed(2)}%`,
+          fmtPct(c.latest_used_pct),
+          fmtPct(c.latest_remaining_pct),
+        ]),
+        new Set([2, 3, 4, 5, 6]),
+      ),
+    );
+  }
+  return lines.join("\n");
 }
 
 export function formatAccountsList(

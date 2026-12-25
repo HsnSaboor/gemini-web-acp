@@ -39,6 +39,7 @@ export interface TurnCounters {
   mcpResultTokens: number;
   mcpCallTokens: number;
   mcpCallCount: number;
+  roundStep: number;
   textOutputChunks: string[];
   thoughtChunks: string[];
   toolSummaries: string[];
@@ -647,6 +648,7 @@ export class SessionContext implements McpSessionLike {
       mcpResultTokens: 0,
       mcpCallTokens: 0,
       mcpCallCount: 0,
+      roundStep: 0,
       textOutputChunks: [],
       thoughtChunks: [],
       toolSummaries: [],
@@ -790,6 +792,23 @@ export class SessionContext implements McpSessionLike {
       return false;
     }
     return decision === true || decision === "allow_once";
+  }
+
+  getRoundStep(): number | null {
+    return this.activeTurn ? this.activeTurn.roundStep : null;
+  }
+
+  /**
+   * Returns the active LLM tool-round index for `mcp_calls.round_step`.
+   * Increments when a new tool call arrives after all prior calls in the previous
+   * round have finished (parallel dispatches in the same round share the same index).
+   */
+  beginToolRound(): number {
+    if (!this.activeTurn) return 0;
+    if (this.activeTurn.mcpCallCount > 0 && this.inFlightToolCalls === 0 && this.lastToolFinishedAt > 0) {
+      this.activeTurn.roundStep += 1;
+    }
+    return this.activeTurn.roundStep;
   }
 
   onToolStart(event: {

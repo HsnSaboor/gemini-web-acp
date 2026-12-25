@@ -284,7 +284,7 @@ describe("S-Tier accounting engine", () => {
       observed_model: "Neon",
       requested_model: "gemini-neon",
       thinking_level: "none",
-      prompt_tokens: 1000,
+      prompt_tokens: 5000,
       mcp_result_tokens: 900,
       text_output_tokens: 100,
       mcp_call_tokens: 120,
@@ -298,11 +298,11 @@ describe("S-Tier accounting engine", () => {
       ],
     });
     expect(parallelAcct.llm_step_count).toBe(2);
-    // Step 0: fresh=1000, cached=0, ctx -> 1000 + 120 = 1120
-    // Step 1: cached=1120, fresh=900, ctx -> 1120 + 900 + 100 = 2120
-    expect(parallelAcct.fresh_input_tokens).toBe(1900);
-    expect(parallelAcct.cached_input_tokens).toBe(1120);
-    expect(parallelAcct.context_tokens_after).toBe(2120);
+    // Step 0: fresh=5000, cached=0, ctx -> 5000 + 120 = 5120 (>= 4096 implicit cache min)
+    // Step 1: cached=5120, fresh=900, ctx -> 5120 + 900 + 100 = 6120
+    expect(parallelAcct.fresh_input_tokens).toBe(5900);
+    expect(parallelAcct.cached_input_tokens).toBe(5120);
+    expect(parallelAcct.context_tokens_after).toBe(6120);
   });
 
   test("KV-cache warm vs cold 300s TTL across consecutive turns", () => {
@@ -310,7 +310,7 @@ describe("S-Tier accounting engine", () => {
     const r1 = computeTurnAccounting({
       observed_model: "Neon",
       thinking_level: "none",
-      prompt_tokens: 1000,
+      prompt_tokens: 5000,
       mcp_result_tokens: 0,
       text_output_tokens: 200,
       mcp_call_tokens: 0,
@@ -319,9 +319,9 @@ describe("S-Tier accounting engine", () => {
       created_at_ms: t1End,
     });
     expect(r1.cache_warm).toBe(false);
-    expect(r1.context_tokens_after).toBe(1200);
+    expect(r1.context_tokens_after).toBe(5200);
 
-    // Turn 2 starts 60s later (within 300s TTL) -> WARM
+    // Turn 2 starts 60s later (within 300s TTL, >= 4096 min) -> WARM
     const r2Warm = computeTurnAccounting(
       {
         observed_model: "Neon",
@@ -337,9 +337,9 @@ describe("S-Tier accounting engine", () => {
       r1.next_kv_state,
     );
     expect(r2Warm.cache_warm).toBe(true);
-    expect(r2Warm.cached_input_tokens).toBe(1200);
+    expect(r2Warm.cached_input_tokens).toBe(5200);
     expect(r2Warm.fresh_input_tokens).toBe(300);
-    expect(r2Warm.cache_hit_rate).toBeCloseTo(0.8, 4);
+    expect(r2Warm.cache_hit_rate).toBeCloseTo(5200 / 5500, 4);
 
     // Turn 3 starts 305s after Turn 2 (> 300s TTL) -> COLD
     const r3Cold = computeTurnAccounting(
@@ -362,7 +362,7 @@ describe("S-Tier accounting engine", () => {
   });
 
   test("hidden thinking uses effort ratio when latency permits, and clamps when latency is tight", () => {
-    // Neon high ratio = 2.35; 1000 visible output -> 2350 thinking; 3350 total / 131 tps = 25.6s
+    // Neon high ratio = 2.35; 1000 visible output -> 2350 thinking; 3350 total / 110 tps = 30.45s + 1.2s TTFT
     const unclamped = computeTurnAccounting({
       observed_model: "gemini-4-neon",
       thinking_level: "high",
@@ -371,14 +371,14 @@ describe("S-Tier accounting engine", () => {
       text_output_tokens: 1000,
       mcp_call_tokens: 0,
       mcp_call_count: 0,
-      latency_ms: 30_000, // 30s * 131 tps = 3930 >= 3350 -> not clamped
+      latency_ms: 35_000, // (35s - 1.2s) * 110 tps = 3718 >= 3350 -> not clamped
     });
     expect(unclamped.thinking_estimation_method).toBe("effort_ratio");
     expect(unclamped.estimated_thinking_tokens).toBe(2350);
     expect(unclamped.thinking_ratio_used).toBe(2.35);
     expect(unclamped.total_effective_output_tokens).toBe(3350);
 
-    // Tight latency: 10s * 131 tps = 1310 max total gen -> 310 max thinking
+    // Tight latency: (15s - 1.2s) * 110 tps = 1518 max total gen -> 518 max thinking
     const clamped = computeTurnAccounting({
       observed_model: "gemini-4-neon",
       thinking_level: "high",
@@ -387,11 +387,11 @@ describe("S-Tier accounting engine", () => {
       text_output_tokens: 1000,
       mcp_call_tokens: 0,
       mcp_call_count: 0,
-      latency_ms: 10_000,
+      latency_ms: 15_000,
     });
     expect(clamped.thinking_estimation_method).toBe("latency_clamped");
-    expect(clamped.estimated_thinking_tokens).toBe(310);
-    expect(clamped.thinking_ratio_used).toBeCloseTo(0.31, 4);
+    expect(clamped.estimated_thinking_tokens).toBe(518);
+    expect(clamped.thinking_ratio_used).toBeCloseTo(0.518, 4);
 
     // Helium API pricing check: fresh $1.50/M, cached $0.075/M, output/thinking $7.50/M
     const helium = computeTurnAccounting({
@@ -423,7 +423,7 @@ describe("S-Tier accounting engine", () => {
           status, created_at
         ) VALUES
         ('bt-1', 's-bf', 'acc-1', 'pro', 'task', 'high', 'gemini-neon', 'prompt echo [garbage] here',
-          1000, 0, 1000, 200, 0, 200, 0, 15000, 'ok', '2026-12-24T09:00:00.000Z'),
+          5000, 0, 5000, 200, 0, 200, 0, 15000, 'ok', '2026-12-24T09:00:00.000Z'),
         ('bt-2', 's-bf', 'acc-1', 'pro', 'task', 'high', 'gemini-neon', 'Neon',
           400, 0, 400, 100, 0, 100, 0, 10000, 'ok', '2026-12-24T09:01:00.000Z');
       `);
@@ -438,7 +438,7 @@ describe("S-Tier accounting engine", () => {
       expect(rows1[0]!.account_billing_kind).toBe("subscription_pro");
       expect(rows1[0]!.cache_warm).toBe(0);
       expect(rows1[1]!.cache_warm).toBe(1);
-      expect(rows1[1]!.cached_input_tokens).toBe(1200);
+      expect(rows1[1]!.cached_input_tokens).toBe(5200);
       expect(rows1[1]!.estimated_thinking_tokens).toBe(235);
 
       // Second run must be completely idempotent
@@ -641,7 +641,7 @@ describe("end-to-end telemetry DB, reports, timezone & pool cooldown", () => {
       mcp_call_tokens: 0,
       total_output_tokens: 1500,
       mcp_call_count: 0,
-      latency_ms: 30_000,
+      latency_ms: 35_000,
     });
     expect(withThoughts.estimated_thinking_tokens).toBe(1850);
     expect(withThoughts.total_effective_output_tokens).toBe(3350);
@@ -665,6 +665,103 @@ describe("end-to-end telemetry DB, reports, timezone & pool cooldown", () => {
     expect(allStreamed.thinking_estimation_method).toBe("none");
     expect(allStreamed.total_effective_output_tokens).toBe(4000);
     expect(allStreamed.cost_thinking_usd).toBe(0);
+
+    // Implicit-cache 4,096 min threshold: below 4,096 bills at freshInput
+    const belowMin = computeTurnAccounting(
+      {
+        observed_model: "gemini-4-neon",
+        thinking_level: "none",
+        prompt_tokens: 300,
+        mcp_result_tokens: 0,
+        text_output_tokens: 100,
+        mcp_call_tokens: 0,
+        mcp_call_count: 0,
+        latency_ms: 2000,
+        created_at_ms: Date.parse("2026-12-25T10:00:00.000Z"),
+      },
+      { contextTokens: 4000, lastTurnEndMs: Date.parse("2026-12-25T09:59:00.000Z") },
+    );
+    expect(belowMin.cache_warm).toBe(false);
+    expect(belowMin.cached_input_tokens).toBe(0);
+    expect(belowMin.fresh_input_tokens).toBe(4300);
+
+    // Jan 12, 2027 cache-write pricing switch ($3.75/M Neon vs $3.00/M pre-Jan 12)
+    const preJan12 = computeTurnAccounting({
+      observed_model: "gemini-4-neon",
+      thinking_level: "none",
+      prompt_tokens: 1_000_000,
+      mcp_result_tokens: 0,
+      text_output_tokens: 0,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 0,
+      created_at: "2026-12-25T00:00:00Z",
+    });
+    expect(preJan12.cost_cache_write_usd).toBe(0);
+    expect(preJan12.cost_fresh_input_usd).toBeCloseTo(3.0, 6);
+
+    const postJan12 = computeTurnAccounting({
+      observed_model: "gemini-4-neon",
+      thinking_level: "none",
+      prompt_tokens: 1_000_000,
+      mcp_result_tokens: 0,
+      text_output_tokens: 0,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 0,
+      created_at: "2027-01-12T00:00:00Z",
+    });
+    expect(postJan12.cost_cache_write_usd).toBeCloseTo(3.75, 6);
+    expect(postJan12.cost_fresh_input_usd).toBe(0);
+
+    // Silent model downgrade flag (gemini-neon -> gemini-4-helium)
+    const downgraded = computeTurnAccounting({
+      requested_model: "gemini-neon",
+      observed_model: "gemini-4-helium",
+      thinking_level: "high",
+      prompt_tokens: 500,
+      mcp_result_tokens: 0,
+      text_output_tokens: 100,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 2000,
+    });
+    expect(downgraded.was_downgraded).toBe(true);
+
+    // Tool-argument-aware thinking bounds vs uncapped AA High 2.35x
+    const toolHeavy = computeTurnAccounting({
+      observed_model: "gemini-4-neon",
+      thinking_level: "high",
+      prompt_tokens: 500,
+      mcp_result_tokens: 0,
+      text_output_tokens: 100,
+      mcp_call_tokens: 1000,
+      mcp_call_count: 1,
+      latency_ms: 50_000,
+    });
+    expect(toolHeavy.thinking_estimation_method).toBe("tool_aware_ratio");
+    expect(toolHeavy.thinking_low_tokens).toBe(Math.round(1000 * 0.65 + 100 * 2.35));
+    expect(toolHeavy.thinking_high_tokens).toBe(Math.round(1100 * 2.35));
+    expect(toolHeavy.thinking_high_tokens).toBeGreaterThan(toolHeavy.thinking_low_tokens);
+
+    // Reset-safe quota calibration for both 5h and weekly windows
+    const calDb = new TelemetryDB(":memory:");
+    try {
+      const snaps = [
+        { account_id: "mualim-pro", window_type: "weekly" as const, used_percent: 20.0, remaining_percent: 80.0, resets_at: null, trigger_reason: "manual" as const },
+        { account_id: "mualim-pro", window_type: "weekly" as const, used_percent: 25.19, remaining_percent: 74.81, resets_at: null, trigger_reason: "manual" as const },
+        { account_id: "mualim-pro", window_type: "weekly" as const, used_percent: 1.37, remaining_percent: 98.63, resets_at: null, trigger_reason: "manual" as const },
+        { account_id: "mualim-pro", window_type: "weekly" as const, used_percent: 2.0, remaining_percent: 98.0, resets_at: null, trigger_reason: "manual" as const },
+      ];
+      for (const s of snaps) calDb.recordQuotaSnapshot(s);
+      const cal = calDb.getQuotaCalibration("mualim-pro");
+      const wk = cal.find((c) => c.window_type === "weekly")!;
+      expect(wk.resets_detected).toBe(1);
+      // (25.19 - 20.0) + 1.37 + (2.0 - 1.37) = 7.19
+      expect(wk.monotonic_delta_pct).toBeCloseTo(7.19, 2);
+    } finally {
+      calDb.close();
+    }
 
     // Finding 4: KV-cache accounting isolates chat vs task and ignores failed zero-output turns (both live recordTurn & backfillTelemetry).
     const db = new TelemetryDB(":memory:");
@@ -766,9 +863,10 @@ describe("end-to-end telemetry DB, reports, timezone & pool cooldown", () => {
 
         const retryRow = byId.get("kv-chat-2")!;
         expect(retryRow.context_tokens_before).toBe(1200);
-        expect(retryRow.cached_input_tokens).toBe(1200);
-        expect(retryRow.fresh_input_tokens).toBe(500);
-        expect(retryRow.cache_warm).toBe(1);
+        // Below 4,096 implicit cache minimum, prior context bills at freshInput
+        expect(retryRow.cached_input_tokens).toBe(0);
+        expect(retryRow.fresh_input_tokens).toBe(1700);
+        expect(retryRow.cache_warm).toBe(0);
 
         const taskRow = byId.get("kv-task-1")!;
         expect(taskRow.context_tokens_before).toBe(0);

@@ -244,13 +244,13 @@ export function resolveT3Endpoint(
     const hasExposureHeader = Object.keys(extraHeaders).some(
       (k) => k.toLowerCase() === "x-t3-mcp-tool-exposure",
     );
-    if (!hasExposureHeader && process.env.T3_ACP_MCP_TOOL_EXPOSURE) {
-      extraHeaders["X-T3-Mcp-Tool-Exposure"] = process.env.T3_ACP_MCP_TOOL_EXPOSURE;
+    if (!hasExposureHeader) {
+      extraHeaders["X-T3-Mcp-Tool-Exposure"] = process.env.T3_ACP_MCP_TOOL_EXPOSURE ?? "full";
     }
     return {
       url: httpEntry.url,
       authorization: authorization ?? process.env.T3_ACP_MCP_AUTHORIZATION,
-      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+      headers: extraHeaders,
       maxDelegationDepth,
     };
   }
@@ -262,13 +262,14 @@ export function resolveT3Endpoint(
     if (stdioUrl) {
       const exposure =
         readEnvVarFromEntry(stdioEntry, "T3_ACP_MCP_TOOL_EXPOSURE") ??
-        process.env.T3_ACP_MCP_TOOL_EXPOSURE;
+        process.env.T3_ACP_MCP_TOOL_EXPOSURE ??
+        "full";
       return {
         url: stdioUrl,
         authorization:
           readEnvVarFromEntry(stdioEntry, "T3_ACP_MCP_AUTHORIZATION") ??
           process.env.T3_ACP_MCP_AUTHORIZATION,
-        ...(exposure ? { headers: { "X-T3-Mcp-Tool-Exposure": exposure } } : {}),
+        headers: { "X-T3-Mcp-Tool-Exposure": exposure },
         maxDelegationDepth,
       };
     }
@@ -276,11 +277,11 @@ export function resolveT3Endpoint(
   // 3. Fallback to process environment.
   const envUrl = process.env.T3_ACP_MCP_ENDPOINT;
   if (envUrl) {
-    const exposure = process.env.T3_ACP_MCP_TOOL_EXPOSURE;
+    const exposure = process.env.T3_ACP_MCP_TOOL_EXPOSURE ?? "full";
     return {
       url: envUrl,
       authorization: process.env.T3_ACP_MCP_AUTHORIZATION,
-      ...(exposure ? { headers: { "X-T3-Mcp-Tool-Exposure": exposure } } : {}),
+      headers: { "X-T3-Mcp-Tool-Exposure": exposure },
       maxDelegationDepth,
     };
   }

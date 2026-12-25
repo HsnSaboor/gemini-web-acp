@@ -26,6 +26,7 @@ import {
   formatDailyStats,
   formatExport,
   formatSessionsList,
+  formatUsageBreakdown,
   formatWindowStats,
 } from "./telemetry/cli-report.ts";
 import { TelemetryDB } from "./telemetry/db.ts";
@@ -171,8 +172,12 @@ async function runAcp(): Promise<void> {
   pool.hydrateCooldowns(telemetry.getRecentExhaustedAccounts());
   pool.startKeepalive();
   const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, config, telemetry);
-  // Start the BotGuard VM in the background so the first user turn skips cold start.
+  // Start the BotGuard VM and pre-warm WIZ tokens for Pro accounts in the background
+  // so the first user turn skips cold start (~1.5s BotGuard + ~0.9-3.6s WIZ HTML fetch).
   void getBotGuardSolver().warm().catch(() => {});
+  for (const acc of accounts.filter((a) => a.tier === "pro")) {
+    void bootstrap.get(acc).catch(() => {});
+  }
 
   let acpServer: AcpServer | null = null;
   const mcpServer = startMcpServer({
@@ -295,6 +300,7 @@ async function runUsage(args: string[]): Promise<void> {
   const accounts = loadAccounts();
   const account = parseFlag(args, "--account");
   const live = hasFlag(args, "--live") || hasFlag(args, "--refresh");
+  const showBreakdown = hasFlag(args, "--breakdown");
   const fmt = parseFormatFlag(args, ["table", "md", "json"] as const, "table");
   const tz = parseTimeZoneFlag(args);
   const telemetry = new TelemetryDB(config.telemetry.db_path);
@@ -313,7 +319,32 @@ async function runUsage(args: string[]): Promise<void> {
         pool.dispose();
       }
     }
-    console.log(formatAccountUsage(telemetry.getAccountUsageSummaries(accounts, account), fmt, tz));
+    const summaries = telemetry.getAccountUsageSummaries(accounts, account);
+    if (showBreakdown && fmt === "json") {
+      console.log(
+        JSON.stringify(
+          {
+            accounts: summaries,
+            breakdown: telemetry.getSensitivityBreakdown(account),
+            calibration: telemetry.getQuotaCalibration(account),
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log(formatAccountUsage(summaries, fmt, tz));
+      if (showBreakdown) {
+        console.log("");
+        console.log(
+          formatUsageBreakdown(
+            telemetry.getSensitivityBreakdown(account),
+            telemetry.getQuotaCalibration(account),
+            fmt,
+          ),
+        );
+      }
+    }
   } finally {
     telemetry.close();
   }

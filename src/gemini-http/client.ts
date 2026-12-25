@@ -1,15 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { COOKIES_DIR, logStderr, type CookieRotationMode } from "../config.ts";
 
@@ -38,10 +29,17 @@ export interface RotateCookiesResult {
   skipped?: "passive_mode" | "passive_mode_reloaded" | "locked_by_peer" | "recently_rotated";
 }
 
-// Never evict core Google session cookies due to a transient error/redirect Set-Cookie header.
+// Never evict core or rotating Google session cookies due to a transient error/redirect Set-Cookie header.
 const CORE_AUTH_COOKIE_NAMES = new Set([
   "__Secure-1PSID",
   "__Secure-3PSID",
+  "__Secure-1PSIDTS",
+  "__Secure-3PSIDTS",
+  "__Secure-1PSIDCC",
+  "__Secure-3PSIDCC",
+  "SIDCC",
+  "LSID",
+  "__Host-GAPS",
   "SID",
   "SAPISID",
   "__Secure-1PAPISID",
@@ -548,11 +546,22 @@ export class GeminiHttpClient {
     profile: string,
     opts?: { forceActive?: boolean; minIntervalSec?: number },
   ): Promise<RotateCookiesResult> {
-    if (this.cookieRotationMode !== "active" && !opts?.forceActive) {
-      // Passive mode (default): never call accounts.google.com/RotateCookies because rotating
-      // __Secure-1PSIDTS behind an open browser (e.g. Ardia) triggers Google's session-replay
-      // protection and signs out all Google accounts in that browser. Reload from disk instead.
+    const allowUnsafe = process.env.GEMINI_ACP_ALLOW_UNSAFE_ROTATE_COOKIES === "1";
+    const ardiaControlPath =
+      process.env.ARDIA_CONTROL_JSON ?? join(homedir(), ".config", "ardia", "ArdiaControl.json");
+    const ardiaPresent = existsSync(ardiaControlPath);
+    const wantsActive = this.cookieRotationMode === "active" || Boolean(opts?.forceActive);
+    if (!wantsActive || (ardiaPresent && !allowUnsafe)) {
+      // Passive mode (default & Ardia safety guard): never call accounts.google.com/RotateCookies
+      // when Ardia is present because rotating __Secure-1PSIDTS behind an open browser triggers
+      // Google's session-replay protection and signs out all Google accounts in that browser.
       const reloaded = this.reloadProfileCookiesFromDisk(profile);
+      if (wantsActive && ardiaPresent && !allowUnsafe) {
+        logStderr(
+          "gemini-http",
+          `Blocked RotateCookies for profile "${profile}" because Ardia is present (prevents Google account logout; set GEMINI_ACP_ALLOW_UNSAFE_ROTATE_COOKIES=1 to override).`,
+        );
+      }
       return {
         ok: true,
         updated: reloaded ? 1 : 0,

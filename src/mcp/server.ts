@@ -16,7 +16,11 @@ export interface McpSessionLike {
   abortController?: AbortController;
   isTurnCancelledOrEnded?(): boolean;
   getTools(): McpToolEntry[];
+  /** Optional refresh hook to recover/refresh remote T3 tools when missing. */
   refreshTools?(): Promise<void>;
+  /** Current active LLM tool-round counter for exact `mcp_calls.round_step` tracking. */
+  getRoundStep?(): number | null;
+  beginToolRound?(): number;
   queueToolImage?(filePath: string, toolName: string, hash: string): boolean;
   clearToolImages?(toolName: string): number;
   requestPermission?(toolName: string, args: Record<string, unknown>, toolCallId?: string): Promise<boolean>;
@@ -549,10 +553,14 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         }
       }
       const tools = session ? session.getTools() : [];
+      if (session && tools.length < 15 && session.refreshTools) {
+        await session.refreshTools().catch(() => {});
+      }
+      const effectiveTools = session ? session.getTools() : tools;
       return rpcOk(
         id,
         {
-          tools: tools.map((t) => ({
+          tools: effectiveTools.map((t) => ({
             name: t.name,
             description: t.description,
             inputSchema: injectSessionParam(t.inputSchema),
@@ -734,6 +742,8 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             session.requestPermission!(tn, a, `${toolCallId}-${randomBytes(2).toString("hex")}`)
         : undefined;
       const needsPerm = Boolean(tool.destructive && session.requestPermission);
+      // Must run BEFORE onToolStart() because onToolStart increments inFlightToolCalls.
+      const roundStep = session.beginToolRound?.() ?? session.getRoundStep?.() ?? null;
       session.onToolStart?.({
         toolCallId,
         toolName: tool.name,
@@ -795,6 +805,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             result_tokens: resultTokens,
             duration_ms: durationMs,
             is_error: isError,
+            round_step: roundStep,
           });
         } catch (err) {
           logStderr("telemetry", `Failed to log mcp_call: ${String(err)}`);

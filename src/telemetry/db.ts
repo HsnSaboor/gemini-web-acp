@@ -14,6 +14,8 @@ import {
 } from "../config.ts";
 import {
   computeTurnAccounting,
+  MODEL_PRICING_USD_PER_M,
+  type CanonicalModelId,
   type McpCallForAccounting,
   type SessionKvState,
   type ThinkingEstimationMethod,
@@ -70,10 +72,15 @@ export interface TurnRecord {
   total_effective_tokens?: number;
   cost_cached_input_usd?: number;
   cost_fresh_input_usd?: number;
+  cost_cache_write_usd?: number;
   cost_output_usd?: number;
   cost_thinking_usd?: number;
   estimated_api_cost_usd?: number;
   usage_weekly_delta_pct?: number | null;
+  was_downgraded?: boolean | number;
+  context_overflow?: boolean | number;
+  thinking_low_tokens?: number;
+  thinking_high_tokens?: number;
 }
 
 export interface McpCallRecord {
@@ -235,6 +242,26 @@ export interface ConversationSlotRecord {
 export interface BackfillResult {
   updated: number;
   sessions: number;
+}
+
+export interface QuotaCalibrationRow {
+  account_id: string;
+  window_type: "5h" | "weekly";
+  snapshots: number;
+  resets_detected: number;
+  monotonic_delta_pct: number;
+  latest_used_pct: number | null;
+  latest_remaining_pct: number | null;
+}
+
+export interface SensitivityBreakdown {
+  turns: number;
+  downgraded_turns: number;
+  context_overflow_turns: number;
+  low_tool_aware: { thinking_tokens: number; effective_tokens: number; api_cost_usd: number };
+  current_db: { thinking_tokens: number; effective_tokens: number; api_cost_usd: number };
+  uncapped_aa_high: { thinking_tokens: number; effective_tokens: number; api_cost_usd: number };
+  jan12_cache_write: { cache_write_addon_usd: number; projected_total_usd: number };
 }
 
 const SCHEMA_SQL = `
@@ -512,8 +539,9 @@ export class TelemetryDB {
         fresh_input_tokens, cached_input_tokens, cache_hit_rate, cache_warm,
         estimated_thinking_tokens, thinking_ratio_used, thinking_estimation_method,
         total_effective_output_tokens, total_effective_tokens,
-        cost_cached_input_usd, cost_fresh_input_usd, cost_output_usd,
-        cost_thinking_usd, estimated_api_cost_usd, usage_weekly_delta_pct
+        cost_cached_input_usd, cost_fresh_input_usd, cost_cache_write_usd, cost_output_usd,
+        cost_thinking_usd, estimated_api_cost_usd, usage_weekly_delta_pct,
+        was_downgraded, context_overflow, thinking_low_tokens, thinking_high_tokens
       ) VALUES (
         $turn_uuid, $session_id, $thread_id, $account_id, $account_tier,
         $driver, $interaction_mode, $thinking_level, $requested_model, $observed_model,
@@ -526,8 +554,9 @@ export class TelemetryDB {
         $fresh_input_tokens, $cached_input_tokens, $cache_hit_rate, $cache_warm,
         $estimated_thinking_tokens, $thinking_ratio_used, $thinking_estimation_method,
         $total_effective_output_tokens, $total_effective_tokens,
-        $cost_cached_input_usd, $cost_fresh_input_usd, $cost_output_usd,
-        $cost_thinking_usd, $estimated_api_cost_usd, $usage_weekly_delta_pct
+        $cost_cached_input_usd, $cost_fresh_input_usd, $cost_cache_write_usd, $cost_output_usd,
+        $cost_thinking_usd, $estimated_api_cost_usd, $usage_weekly_delta_pct,
+        $was_downgraded, $context_overflow, $thinking_low_tokens, $thinking_high_tokens
       )
       ON CONFLICT(turn_uuid) DO UPDATE SET
         driver = excluded.driver,
@@ -558,10 +587,15 @@ export class TelemetryDB {
         total_effective_tokens = excluded.total_effective_tokens,
         cost_cached_input_usd = excluded.cost_cached_input_usd,
         cost_fresh_input_usd = excluded.cost_fresh_input_usd,
+        cost_cache_write_usd = excluded.cost_cache_write_usd,
         cost_output_usd = excluded.cost_output_usd,
         cost_thinking_usd = excluded.cost_thinking_usd,
         estimated_api_cost_usd = excluded.estimated_api_cost_usd,
-        usage_weekly_delta_pct = COALESCE(excluded.usage_weekly_delta_pct, turns.usage_weekly_delta_pct)
+        usage_weekly_delta_pct = COALESCE(excluded.usage_weekly_delta_pct, turns.usage_weekly_delta_pct),
+        was_downgraded = excluded.was_downgraded,
+        context_overflow = excluded.context_overflow,
+        thinking_low_tokens = excluded.thinking_low_tokens,
+        thinking_high_tokens = excluded.thinking_high_tokens
     `);
 
     this.insertMcpCallStmt = this.db.prepare(`
@@ -714,6 +748,11 @@ export class TelemetryDB {
     addColIfMissing("turns", "cost_thinking_usd", "REAL NOT NULL DEFAULT 0");
     addColIfMissing("turns", "estimated_api_cost_usd", "REAL NOT NULL DEFAULT 0");
     addColIfMissing("turns", "usage_weekly_delta_pct", "REAL");
+    addColIfMissing("turns", "cost_cache_write_usd", "REAL NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "was_downgraded", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "context_overflow", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "thinking_low_tokens", "INTEGER NOT NULL DEFAULT 0");
+    addColIfMissing("turns", "thinking_high_tokens", "INTEGER NOT NULL DEFAULT 0");
 
     addColIfMissing("mcp_calls", "round_step", "INTEGER");
   }
@@ -1064,15 +1103,23 @@ export class TelemetryDB {
           total_effective_tokens: 0,
           cost_cached_input_usd: 0,
           cost_fresh_input_usd: 0,
+          cost_cache_write_usd: 0,
           cost_output_usd: 0,
           cost_thinking_usd: 0,
           estimated_api_cost_usd: 0,
+          thinking_low_tokens: 0,
+          thinking_high_tokens: 0,
+          context_overflow: false,
           next_kv_state: prevState,
         }
       : rawAcct;
 
     const cacheWarmInt =
       turn.cache_warm !== undefined ? (turn.cache_warm ? 1 : 0) : acct.cache_warm ? 1 : 0;
+    const wasDowngradedInt =
+      turn.was_downgraded !== undefined ? (turn.was_downgraded ? 1 : 0) : acct.was_downgraded ? 1 : 0;
+    const contextOverflowInt =
+      turn.context_overflow !== undefined ? (turn.context_overflow ? 1 : 0) : acct.context_overflow ? 1 : 0;
 
     this.insertTurnStmt.run({
       $turn_uuid: turn.turn_uuid,
@@ -1113,10 +1160,15 @@ export class TelemetryDB {
       $total_effective_tokens: turn.total_effective_tokens ?? acct.total_effective_tokens,
       $cost_cached_input_usd: turn.cost_cached_input_usd ?? acct.cost_cached_input_usd,
       $cost_fresh_input_usd: turn.cost_fresh_input_usd ?? acct.cost_fresh_input_usd,
+      $cost_cache_write_usd: turn.cost_cache_write_usd ?? acct.cost_cache_write_usd,
       $cost_output_usd: turn.cost_output_usd ?? acct.cost_output_usd,
       $cost_thinking_usd: turn.cost_thinking_usd ?? acct.cost_thinking_usd,
       $estimated_api_cost_usd: turn.estimated_api_cost_usd ?? acct.estimated_api_cost_usd,
       $usage_weekly_delta_pct: turn.usage_weekly_delta_pct ?? acct.usage_weekly_delta_pct,
+      $was_downgraded: wasDowngradedInt,
+      $context_overflow: contextOverflowInt,
+      $thinking_low_tokens: turn.thinking_low_tokens ?? acct.thinking_low_tokens,
+      $thinking_high_tokens: turn.thinking_high_tokens ?? acct.thinking_high_tokens,
     });
   }
 
@@ -1186,10 +1238,15 @@ export class TelemetryDB {
           total_effective_tokens = $total_effective_tokens,
           cost_cached_input_usd = $cost_cached_input_usd,
           cost_fresh_input_usd = $cost_fresh_input_usd,
+          cost_cache_write_usd = $cost_cache_write_usd,
           cost_output_usd = $cost_output_usd,
           cost_thinking_usd = $cost_thinking_usd,
           estimated_api_cost_usd = $estimated_api_cost_usd,
-          usage_weekly_delta_pct = $usage_weekly_delta_pct
+          usage_weekly_delta_pct = $usage_weekly_delta_pct,
+          was_downgraded = $was_downgraded,
+          context_overflow = $context_overflow,
+          thinking_low_tokens = $thinking_low_tokens,
+          thinking_high_tokens = $thinking_high_tokens
         WHERE id = $id
       `);
 
@@ -1273,9 +1330,13 @@ export class TelemetryDB {
                 total_effective_tokens: 0,
                 cost_cached_input_usd: 0,
                 cost_fresh_input_usd: 0,
+                cost_cache_write_usd: 0,
                 cost_output_usd: 0,
                 cost_thinking_usd: 0,
                 estimated_api_cost_usd: 0,
+                thinking_low_tokens: 0,
+                thinking_high_tokens: 0,
+                context_overflow: false,
                 next_kv_state: prevState,
               }
             : rawAcct;
@@ -1305,10 +1366,15 @@ export class TelemetryDB {
             $total_effective_tokens: acct.total_effective_tokens,
             $cost_cached_input_usd: acct.cost_cached_input_usd,
             $cost_fresh_input_usd: acct.cost_fresh_input_usd,
+            $cost_cache_write_usd: acct.cost_cache_write_usd,
             $cost_output_usd: acct.cost_output_usd,
             $cost_thinking_usd: acct.cost_thinking_usd,
             $estimated_api_cost_usd: acct.estimated_api_cost_usd,
             $usage_weekly_delta_pct: acct.usage_weekly_delta_pct,
+            $was_downgraded: acct.was_downgraded ? 1 : 0,
+            $context_overflow: acct.context_overflow ? 1 : 0,
+            $thinking_low_tokens: acct.thinking_low_tokens,
+            $thinking_high_tokens: acct.thinking_high_tokens,
           });
           updated += 1;
         }
@@ -1657,6 +1723,170 @@ export class TelemetryDB {
     const stmt = this.db.prepare(sql);
     try {
       return stmt.all(accountId ? { $account_id: accountId } : {}) as ExportRow[];
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  /**
+   * Computes reset-safe monotonic positive deltas across `5h` and `weekly` quota snapshots.
+   * A drop exceeding `resetThresholdPct` (default 15%) is treated as a new quota window reset.
+   */
+  getQuotaCalibration(accountId?: string, resetThresholdPct = 15): QuotaCalibrationRow[] {
+    const where = accountId ? "WHERE account_id = $account_id" : "";
+    const stmt = this.db.prepare(`
+      SELECT account_id, window_type, used_percent, remaining_percent, captured_at, id
+      FROM quota_snapshots
+      ${where}
+      ORDER BY account_id ASC, window_type ASC, captured_at ASC, id ASC
+    `);
+    try {
+      const rows = stmt.all(accountId ? { $account_id: accountId } : {}) as Array<{
+        account_id: string;
+        window_type: "5h" | "weekly";
+        used_percent: number | null;
+        remaining_percent: number | null;
+        captured_at: string;
+        id: number;
+      }>;
+      const groups = new Map<string, QuotaCalibrationRow & { prevUsed: number | null }>();
+      for (const r of rows) {
+        const key = `${r.account_id}\0${r.window_type}`;
+        let g = groups.get(key);
+        if (!g) {
+          g = {
+            account_id: r.account_id,
+            window_type: r.window_type,
+            snapshots: 0,
+            resets_detected: 0,
+            monotonic_delta_pct: 0,
+            latest_used_pct: null,
+            latest_remaining_pct: null,
+            prevUsed: null,
+          };
+          groups.set(key, g);
+        }
+        g.snapshots += 1;
+        g.latest_used_pct = r.used_percent;
+        g.latest_remaining_pct = r.remaining_percent;
+        if (r.used_percent !== null && Number.isFinite(r.used_percent)) {
+          if (g.prevUsed !== null) {
+            if (g.prevUsed - r.used_percent > resetThresholdPct) {
+              g.resets_detected += 1;
+              g.monotonic_delta_pct += Math.max(0, r.used_percent);
+            } else if (r.used_percent > g.prevUsed) {
+              g.monotonic_delta_pct += r.used_percent - g.prevUsed;
+            }
+          }
+          g.prevUsed = r.used_percent;
+        }
+      }
+      return [...groups.values()].map(({ prevUsed: _, ...row }) => ({
+        ...row,
+        monotonic_delta_pct: Math.round(row.monotonic_delta_pct * 100) / 100,
+      }));
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  getSensitivityBreakdown(accountId?: string): SensitivityBreakdown {
+    const where = accountId ? "WHERE account_id = $account_id" : "";
+    const stmt = this.db.prepare(`
+      SELECT
+        observed_model,
+        fresh_input_tokens,
+        cached_input_tokens,
+        total_output_tokens,
+        estimated_thinking_tokens,
+        thinking_low_tokens,
+        thinking_high_tokens,
+        total_effective_tokens,
+        estimated_api_cost_usd,
+        was_downgraded,
+        context_overflow
+      FROM turns
+      ${where}
+    `);
+    try {
+      const rows = stmt.all(accountId ? { $account_id: accountId } : {}) as Array<{
+        observed_model: string | null;
+        fresh_input_tokens: number;
+        cached_input_tokens: number;
+        total_output_tokens: number;
+        estimated_thinking_tokens: number;
+        thinking_low_tokens: number;
+        thinking_high_tokens: number;
+        total_effective_tokens: number;
+        estimated_api_cost_usd: number;
+        was_downgraded: number;
+        context_overflow: number;
+      }>;
+      let downgradedTurns = 0;
+      let overflowTurns = 0;
+      let lowThink = 0;
+      let lowEff = 0;
+      let lowCost = 0;
+      let curThink = 0;
+      let curEff = 0;
+      let curCost = 0;
+      let highThink = 0;
+      let highEff = 0;
+      let highCost = 0;
+      let cacheWriteAddon = 0;
+
+      for (const r of rows) {
+        const model = (
+          r.observed_model === "gemini-4-helium" || r.observed_model === "gemini-4-carbon"
+            ? r.observed_model
+            : "gemini-4-neon"
+        ) as CanonicalModelId;
+        const rates = MODEL_PRICING_USD_PER_M[model];
+        const fresh = Math.max(0, r.fresh_input_tokens ?? 0);
+        const cached = Math.max(0, r.cached_input_tokens ?? 0);
+        const out = Math.max(0, r.total_output_tokens ?? 0);
+        const lt = Math.max(0, r.thinking_low_tokens ?? r.estimated_thinking_tokens ?? 0);
+        const ct = Math.max(0, r.estimated_thinking_tokens ?? 0);
+        const ht = Math.max(0, r.thinking_high_tokens ?? r.estimated_thinking_tokens ?? 0);
+
+        const baseIoCost =
+          (fresh / 1_000_000) * rates.freshInput +
+          (cached / 1_000_000) * rates.cachedInput +
+          (out / 1_000_000) * rates.output;
+
+        if (r.was_downgraded) downgradedTurns += 1;
+        if (r.context_overflow) overflowTurns += 1;
+
+        lowThink += lt;
+        lowEff += fresh + cached + out + lt;
+        lowCost += baseIoCost + (lt / 1_000_000) * rates.thinking;
+
+        curThink += ct;
+        curEff += r.total_effective_tokens ?? fresh + cached + out + ct;
+        curCost += r.estimated_api_cost_usd ?? baseIoCost + (ct / 1_000_000) * rates.thinking;
+
+        highThink += ht;
+        highEff += fresh + cached + out + ht;
+        highCost += baseIoCost + (ht / 1_000_000) * rates.thinking;
+
+        if (rates.cacheWrite !== null) {
+          cacheWriteAddon += (fresh / 1_000_000) * Math.max(0, rates.cacheWrite - rates.freshInput);
+        }
+      }
+
+      const round2 = (v: number) => Math.round(v * 100) / 100;
+      return {
+        turns: rows.length,
+        downgraded_turns: downgradedTurns,
+        context_overflow_turns: overflowTurns,
+        low_tool_aware: { thinking_tokens: lowThink, effective_tokens: lowEff, api_cost_usd: round2(lowCost) },
+        current_db: { thinking_tokens: curThink, effective_tokens: curEff, api_cost_usd: round2(curCost) },
+        uncapped_aa_high: { thinking_tokens: highThink, effective_tokens: highEff, api_cost_usd: round2(highCost) },
+        jan12_cache_write: {
+          cache_write_addon_usd: round2(cacheWriteAddon),
+          projected_total_usd: round2(curCost + cacheWriteAddon),
+        },
+      };
     } finally {
       stmt.finalize();
     }

@@ -729,14 +729,19 @@ export class GeminiHttpDriver implements PromptExecutor {
 
     let wiz: WizGlobalData;
     try {
-      const [wizResult, startSnap] = await Promise.all([this.bootstrap.get(account), usageProbe]);
-      wiz = wizResult;
-      if (startSnap?.fiveHourUsedPct !== null && startSnap?.fiveHourUsedPct !== undefined) {
-        start5hUsed = startSnap.fiveHourUsedPct;
-      }
-      if (startSnap?.weeklyUsedPct !== null && startSnap?.weeklyUsedPct !== undefined) {
-        startWeeklyUsed = startSnap.weeklyUsedPct;
-      }
+      // Do not block Turn 1 on the jSf9Qc quota probe; capture it concurrently in the background.
+      void usageProbe.then(
+        (startSnap) => {
+          if (startSnap?.fiveHourUsedPct !== null && startSnap?.fiveHourUsedPct !== undefined) {
+            start5hUsed = startSnap.fiveHourUsedPct;
+          }
+          if (startSnap?.weeklyUsedPct !== null && startSnap?.weeklyUsedPct !== undefined) {
+            startWeeklyUsed = startSnap.weeklyUsedPct;
+          }
+        },
+        () => {},
+      );
+      wiz = await this.bootstrap.get(account);
     } catch (err) {
       if (err instanceof AuthExpiredError) {
         this.pool.markAuthFailed(account.id);

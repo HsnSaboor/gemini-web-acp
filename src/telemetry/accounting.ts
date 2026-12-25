@@ -3,10 +3,19 @@ import { getActiveTokenizerId, type TokenizerId } from "./tokenizer.ts";
 
 export type CanonicalModelId = "gemini-4-neon" | "gemini-4-helium" | "gemini-4-carbon";
 export type EffortLevel = "xhigh" | "high" | "medium" | "low" | "minimal" | "none";
-export type ThinkingEstimationMethod = "effort_ratio" | "latency_clamped" | "none";
+export type ThinkingEstimationMethod = "effort_ratio" | "tool_aware_ratio" | "latency_clamped" | "none";
 
 export const KV_CACHE_TTL_MS = 300_000;
 export const PARALLEL_MCP_WINDOW_MS = 1_500;
+/** Google's minimum context prefix size before implicit 95% cache-read discount applies. */
+export const IMPLICIT_CACHE_MIN_TOKENS = 4_096;
+/** Unified context window ceiling for Pro models (1M tokens). */
+export const MAX_CONTEXT_WINDOW_TOKENS = 1_048_576;
+/** Effective date (UTC) when Google cache-write billing takes effect. */
+export const CACHE_WRITE_EFFECTIVE_ISO = "2027-01-12T00:00:00Z";
+export const CACHE_WRITE_EFFECTIVE_MS = Date.parse(CACHE_WRITE_EFFECTIVE_ISO);
+/** Typical per-step TTFT / non-decode latency overhead excluded from decode-ceiling clamping. */
+const TTFT_OVERHEAD_MS_PER_STEP = 1_200;
 
 export const THINKING_RATIOS: Record<CanonicalModelId, Record<EffortLevel, number>> = {
   "gemini-4-neon": {
@@ -35,9 +44,43 @@ export const THINKING_RATIOS: Record<CanonicalModelId, Record<EffortLevel, numbe
   },
 };
 
-/** Max decode throughput ceiling (tokens/sec) for latency-based thinking clamping. */
+/**
+ * Tool-argument thinking multipliers. Tool payloads (JSON/code patches/file writes)
+ * carry far less hidden reasoning per emitted token than prose responses.
+ */
+export const TOOL_ARG_THINKING_RATIOS: Record<CanonicalModelId, Record<EffortLevel, number>> = {
+  "gemini-4-neon": {
+    xhigh: 1.1,
+    high: 0.65,
+    medium: 0.35,
+    low: 0.15,
+    minimal: 0,
+    none: 0,
+  },
+  "gemini-4-helium": {
+    xhigh: 0.65,
+    high: 0.4,
+    medium: 0.2,
+    low: 0.1,
+    minimal: 0,
+    none: 0,
+  },
+  "gemini-4-carbon": {
+    xhigh: 1.15,
+    high: 0.7,
+    medium: 0.38,
+    low: 0.16,
+    minimal: 0,
+    none: 0,
+  },
+};
+
+/**
+ * Max decode throughput ceiling (tokens/sec) for latency-based thinking clamping.
+ * - gemini-4-neon: 110 tok/s (Artificial Analysis measured throughput; OpenRouter conservative ref: 83 tok/s)
+ */
 export const MODEL_DECODE_TPS: Record<CanonicalModelId, number> = {
-  "gemini-4-neon": 131,
+  "gemini-4-neon": 110,
   "gemini-4-helium": 210,
   "gemini-4-carbon": 95,
 };
@@ -45,6 +88,8 @@ export const MODEL_DECODE_TPS: Record<CanonicalModelId, number> = {
 export interface ModelPricingPerMillion {
   freshInput: number;
   cachedInput: number;
+  /** Effective 2027-01-12T00:00:00Z; null when N/A for the model. */
+  cacheWrite: number | null;
   output: number;
   thinking: number;
 }
@@ -53,18 +98,21 @@ export const MODEL_PRICING_USD_PER_M: Record<CanonicalModelId, ModelPricingPerMi
   "gemini-4-neon": {
     freshInput: 3.0,
     cachedInput: 0.15,
+    cacheWrite: 3.75,
     output: 15.0,
     thinking: 15.0,
   },
   "gemini-4-helium": {
     freshInput: 1.5,
     cachedInput: 0.075,
+    cacheWrite: 1.875,
     output: 7.5,
     thinking: 7.5,
   },
   "gemini-4-carbon": {
     freshInput: 4.0,
     cachedInput: 0.2,
+    cacheWrite: null,
     output: 20.0,
     thinking: 20.0,
   },
@@ -119,17 +167,22 @@ export interface TurnAccountingResult {
   llm_step_count: number;
   context_tokens_before: number;
   context_tokens_after: number;
+  context_overflow: boolean;
+  was_downgraded: boolean;
   fresh_input_tokens: number;
   cached_input_tokens: number;
   cache_hit_rate: number;
   cache_warm: boolean;
   estimated_thinking_tokens: number;
+  thinking_low_tokens: number;
+  thinking_high_tokens: number;
   thinking_ratio_used: number;
   thinking_estimation_method: ThinkingEstimationMethod;
   total_effective_output_tokens: number;
   total_effective_tokens: number;
   cost_cached_input_usd: number;
   cost_fresh_input_usd: number;
+  cost_cache_write_usd: number;
   cost_output_usd: number;
   cost_thinking_usd: number;
   estimated_api_cost_usd: number;
@@ -137,11 +190,14 @@ export interface TurnAccountingResult {
   next_kv_state: SessionKvState;
 }
 
-function mapSlugToCanonical(slug: string): CanonicalModelId | null {
+export function mapSlugToCanonical(slug: string | null | undefined): CanonicalModelId | null {
+  if (typeof slug !== "string") return null;
   const lower = slug.toLowerCase();
   if (lower.includes("carbon")) return "gemini-4-carbon";
   if (lower.includes("helium") || lower.includes("flash")) return "gemini-4-helium";
-  if (lower.includes("neon") || lower.includes("pro") || lower.includes("task")) return "gemini-4-neon";
+  if (lower.includes("neon") || lower.includes("pro") || lower.includes("task") || lower.includes("argon")) {
+    return "gemini-4-neon";
+  }
   return null;
 }
 
@@ -190,6 +246,10 @@ export function resolveBillingKind(
   const explicit = (accountBillingKind ?? "").trim();
   if (explicit.length > 0) return explicit;
   return accountTier === "free" ? "free" : "subscription_pro";
+}
+
+export function isCacheWriteBillingActive(turnEndMs: number | null): boolean {
+  return turnEndMs !== null && turnEndMs >= CACHE_WRITE_EFFECTIVE_MS;
 }
 
 function parseTimestampMs(ts?: string | null, explicitMs?: number | null): number | null {
@@ -306,14 +366,16 @@ function roundUsd(value: number): number {
 }
 
 /**
- * Computes all 20 S-tier telemetry fields deterministically for a single turn,
- * advancing the per-(account_id, session_id) KV-cache state.
+ * Computes all S-tier telemetry fields deterministically for a single turn,
+ * advancing the per-(account_id, session_id, interaction_mode) KV-cache state.
  */
 export function computeTurnAccounting(
   input: TurnAccountingInput,
   prevState: SessionKvState = { contextTokens: 0, lastTurnEndMs: null },
 ): TurnAccountingResult {
   const canonicalModel = normalizeObservedModel(input.observed_model, input.requested_model);
+  const requestedCanonical = mapSlugToCanonical(input.requested_model);
+  const wasDowngraded = requestedCanonical === "gemini-4-neon" && canonicalModel === "gemini-4-helium";
   const effort = normalizeEffortLevel(input.thinking_level);
   const tokenizerId = input.tokenizer_id ?? getActiveTokenizerId();
   const billingKind = resolveBillingKind(input.account_billing_kind, input.account_tier);
@@ -335,12 +397,12 @@ export function computeTurnAccounting(
 
   const contextBefore = Math.max(0, Math.floor(prevState.contextTokens));
   const cacheWarm =
-    contextBefore > 0 &&
+    contextBefore >= IMPLICIT_CACHE_MIN_TOKENS &&
     prevState.lastTurnEndMs !== null &&
     turnStartMs !== null &&
     turnStartMs - prevState.lastTurnEndMs <= KV_CACHE_TTL_MS;
 
-  // Group MCP calls into logical LLM rounds (1.5s parallel window or explicit round_step).
+  // Group MCP calls into logical LLM rounds (explicit round_step or legacy 1.5s parallel window).
   let batches = batchMcpCalls(input.mcp_calls ?? []);
   if (batches.length === 0 && input.mcp_call_count > 0) {
     batches = [
@@ -359,13 +421,18 @@ export function computeTurnAccounting(
 
   let cachedInputTokens = 0;
   let freshInputTokens = 0;
+  let cacheWriteTokens = 0;
 
-  // Step 0: user prompt + prior conversation context
+  // Step 0: user prompt + prior conversation context (enforce 4,096-token implicit cache min).
   if (cacheWarm) {
     cachedInputTokens += contextBefore;
     freshInputTokens += promptTokens;
+    cacheWriteTokens += promptTokens;
   } else {
     freshInputTokens += contextBefore + promptTokens;
+    if (contextBefore + promptTokens >= IMPLICIT_CACHE_MIN_TOKENS) {
+      cacheWriteTokens += contextBefore + promptTokens;
+    }
   }
 
   let runningContext = contextBefore + promptTokens;
@@ -375,12 +442,18 @@ export function computeTurnAccounting(
     runningContext += batches[0]!.argTokens;
     for (let k = 1; k <= numRounds; k += 1) {
       const prevBatch = batches[k - 1]!;
-      const intraTurnWarm = prevBatch.maxDurationMs <= KV_CACHE_TTL_MS;
+      const intraTurnWarm =
+        runningContext >= IMPLICIT_CACHE_MIN_TOKENS &&
+        prevBatch.maxDurationMs <= KV_CACHE_TTL_MS;
       if (intraTurnWarm) {
         cachedInputTokens += runningContext;
         freshInputTokens += prevBatch.resultTokens;
+        cacheWriteTokens += prevBatch.resultTokens;
       } else {
         freshInputTokens += runningContext + prevBatch.resultTokens;
+        if (runningContext + prevBatch.resultTokens >= IMPLICIT_CACHE_MIN_TOKENS) {
+          cacheWriteTokens += runningContext + prevBatch.resultTokens;
+        }
       }
       runningContext += prevBatch.resultTokens;
       if (k < numRounds) {
@@ -392,42 +465,63 @@ export function computeTurnAccounting(
   }
 
   const contextAfter = runningContext;
+  const contextOverflow = contextAfter > MAX_CONTEXT_WINDOW_TOKENS;
   const totalStepInput = cachedInputTokens + freshInputTokens;
   const cacheHitRate =
     totalStepInput > 0 ? Math.round((cachedInputTokens / totalStepInput) * 10_000) / 10_000 : 0;
 
-  // Hidden-thinking estimation with Artificial Analysis ratios + latency ceiling
+  // Hidden-thinking estimation: separate tool-argument-aware vs prose-heavy ratios.
   const baseRatio = THINKING_RATIOS[canonicalModel][effort];
+  const toolArgRatio = TOOL_ARG_THINKING_RATIOS[canonicalModel][effort];
   const decodeTps = MODEL_DECODE_TPS[canonicalModel];
   const totalToolWaitMs = batches.reduce((s, b) => s + b.maxDurationMs, 0);
+
+  const rawToolAwareThinking = Math.round(
+    mcpCallTokens * toolArgRatio + textOutputTokens * baseRatio,
+  );
+  const rawHighThinking = Math.round(visibleOutputTokens * baseRatio);
+  const thinkingLowTokens = Math.max(0, rawToolAwareThinking - observedThoughtTokens);
+  const thinkingHighTokens = Math.max(0, rawHighThinking - observedThoughtTokens);
 
   let estimatedThinkingTokens = 0;
   let thinkingRatioUsed = 0;
   let thinkingEstimationMethod: ThinkingEstimationMethod = "none";
 
   if (baseRatio > 0 && visibleOutputTokens > 0) {
-    const rawThinking = Math.round(visibleOutputTokens * baseRatio);
-    let clampedTotalThinking = rawThinking;
+    let targetTotalThinking = rawToolAwareThinking;
+    const isToolDominated = mcpCallTokens > textOutputTokens;
+    let clamped = false;
+
     if (latencyMs > 0) {
       const modelTimeMs = Math.max(0, latencyMs - totalToolWaitMs);
-      const maxGenTokens = Math.floor((modelTimeMs / 1000) * decodeTps);
-      const maxThinkingFromLatency = Math.max(0, maxGenTokens - visibleOutputTokens);
-      if (rawThinking > maxThinkingFromLatency) {
-        clampedTotalThinking = maxThinkingFromLatency;
-        thinkingEstimationMethod = "latency_clamped";
-      } else {
-        thinkingEstimationMethod = "effort_ratio";
+      const stepOverheadMs = Math.min(modelTimeMs * 0.5, llmStepCount * TTFT_OVERHEAD_MS_PER_STEP);
+      const toolWaitDominated = totalToolWaitMs / latencyMs >= 0.85;
+      const burstTooShort = modelTimeMs <= llmStepCount * TTFT_OVERHEAD_MS_PER_STEP;
+
+      if (!toolWaitDominated && !burstTooShort) {
+        const decodeTimeMs = Math.max(0, modelTimeMs - stepOverheadMs);
+        const maxGenTokens = Math.floor((decodeTimeMs / 1000) * decodeTps);
+        const maxThinkingFromLatency = Math.max(0, maxGenTokens - visibleOutputTokens);
+        if (targetTotalThinking > maxThinkingFromLatency) {
+          targetTotalThinking = maxThinkingFromLatency;
+          clamped = true;
+        }
       }
-    } else {
-      thinkingEstimationMethod = "effort_ratio";
     }
-    estimatedThinkingTokens = Math.max(0, clampedTotalThinking - observedThoughtTokens);
+
+    // Always subtract observedThoughtTokens BEFORE adding estimated hidden thinking.
+    estimatedThinkingTokens = Math.max(0, targetTotalThinking - observedThoughtTokens);
     if (estimatedThinkingTokens === 0 && observedThoughtTokens > 0) {
       thinkingEstimationMethod = "none";
       thinkingRatioUsed = 0;
-    } else if (thinkingEstimationMethod === "effort_ratio" && observedThoughtTokens === 0) {
-      thinkingRatioUsed = baseRatio;
+    } else if (clamped) {
+      thinkingEstimationMethod = "latency_clamped";
+      thinkingRatioUsed =
+        visibleOutputTokens > 0
+          ? Math.round((estimatedThinkingTokens / visibleOutputTokens) * 10_000) / 10_000
+          : 0;
     } else {
+      thinkingEstimationMethod = isToolDominated ? "tool_aware_ratio" : "effort_ratio";
       thinkingRatioUsed =
         visibleOutputTokens > 0
           ? Math.round((estimatedThinkingTokens / visibleOutputTokens) * 10_000) / 10_000
@@ -438,14 +532,23 @@ export function computeTurnAccounting(
   const totalEffectiveOutputTokens = totalOutputTokens + estimatedThinkingTokens;
   const totalEffectiveTokens = freshInputTokens + cachedInputTokens + totalEffectiveOutputTokens;
 
-  // API-equivalent cost calculation (USD)
+  // API-equivalent cost calculation (USD), with Jan 12, 2027 cache-write billing schedule.
   const rates = MODEL_PRICING_USD_PER_M[canonicalModel];
-  const costFreshInputUsd = roundUsd((freshInputTokens / 1_000_000) * rates.freshInput);
+  const cacheWriteActive = isCacheWriteBillingActive(turnEndMs) && rates.cacheWrite !== null;
+  const billedFreshTokens = cacheWriteActive
+    ? Math.max(0, freshInputTokens - cacheWriteTokens)
+    : freshInputTokens;
+  const billedCacheWriteTokens = cacheWriteActive ? cacheWriteTokens : 0;
+
+  const costFreshInputUsd = roundUsd((billedFreshTokens / 1_000_000) * rates.freshInput);
+  const costCacheWriteUsd = cacheWriteActive
+    ? roundUsd((billedCacheWriteTokens / 1_000_000) * rates.cacheWrite!)
+    : 0;
   const costCachedInputUsd = roundUsd((cachedInputTokens / 1_000_000) * rates.cachedInput);
   const costOutputUsd = roundUsd((totalOutputTokens / 1_000_000) * rates.output);
   const costThinkingUsd = roundUsd((estimatedThinkingTokens / 1_000_000) * rates.thinking);
   const estimatedApiCostUsd = roundUsd(
-    costFreshInputUsd + costCachedInputUsd + costOutputUsd + costThinkingUsd,
+    costFreshInputUsd + costCacheWriteUsd + costCachedInputUsd + costOutputUsd + costThinkingUsd,
   );
 
   return {
@@ -455,17 +558,22 @@ export function computeTurnAccounting(
     llm_step_count: llmStepCount,
     context_tokens_before: contextBefore,
     context_tokens_after: contextAfter,
+    context_overflow: contextOverflow,
+    was_downgraded: wasDowngraded,
     fresh_input_tokens: freshInputTokens,
     cached_input_tokens: cachedInputTokens,
     cache_hit_rate: cacheHitRate,
     cache_warm: cacheWarm,
     estimated_thinking_tokens: estimatedThinkingTokens,
+    thinking_low_tokens: thinkingLowTokens,
+    thinking_high_tokens: thinkingHighTokens,
     thinking_ratio_used: thinkingRatioUsed,
     thinking_estimation_method: thinkingEstimationMethod,
     total_effective_output_tokens: totalEffectiveOutputTokens,
     total_effective_tokens: totalEffectiveTokens,
     cost_cached_input_usd: costCachedInputUsd,
     cost_fresh_input_usd: costFreshInputUsd,
+    cost_cache_write_usd: costCacheWriteUsd,
     cost_output_usd: costOutputUsd,
     cost_thinking_usd: costThinkingUsd,
     estimated_api_cost_usd: estimatedApiCostUsd,

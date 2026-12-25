@@ -67,6 +67,9 @@ const MOCK_BOTGUARD_SOLVER = {
   }),
 };
 
+// Isolate tests from the host machine Ardia control file so active-rotation tests are deterministic.
+process.env.ARDIA_CONTROL_JSON = "/nonexistent/ArdiaControl.json";
+
 describe("gemini-http v2.0 browserless protocol & driver", () => {
   test("parses WIZ_global_data tokens and detects auth redirects", () => {
     const html = `<html><script>window.WIZ_global_data = {"SNlM0e":"AJvZy_test_token","cfb2h":"boq_gemini-web-uiserver_20261218.13_p0","FdrFJe":"-791234567890","TuX5cc":"en","k":"AIzaSyTestApiKey12345678901234567890","t":"CAMS_test_server_token_1234567890"};</script></html>`;

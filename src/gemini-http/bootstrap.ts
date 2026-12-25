@@ -163,7 +163,7 @@ export class BootstrapCache {
     };
 
     const tryRecoverPage = async (): Promise<{ res: Response; html: string; parsed: WizGlobalData | null }> => {
-      // 1. Rotate cookies once on the same profile.
+      // 1. Reload cookies from disk (passive mode never calls RotateCookies so Ardia stays signed in).
       try {
         await this.client.rotateCookies(account.profile);
       } catch {
