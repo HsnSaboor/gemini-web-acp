@@ -141,7 +141,7 @@ export function isServedModelDowngrade(params: {
   if (params.servedHash === NEON_MODEL_ID) return true;
   return false;
 }
-const MAX_VISUAL_RELAYS = 4;
+const MAX_VISUAL_RELAYS = 8;
 const MAX_AUTO_CONFIRMS = 4;
 const NULL_APP_CACHE_TTL_MS = 30_000;
 const CONNECTOR_CACHE_SYNC_INTERVAL_MS = 5 * 60_000;
@@ -2317,7 +2317,6 @@ export class GeminiHttpDriver implements PromptExecutor {
     };
 
     for (let relayRound = 0; relayRound < MAX_VISUAL_RELAYS; relayRound += 1) {
-      setVisualRelaysRemaining(MAX_VISUAL_RELAYS - relayRound);
       if (signal.aborted) {
         drainAndUnlinkToolImages();
         return cancelledResult();
@@ -2328,6 +2327,9 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
       const drained = session.drainToolImages();
       if (drained.length === 0) break;
+      // This round consumes one relay slot; tools invoked during the final round see 0 remaining
+      // so mcp/server.ts emits the budget-exhausted notice instead of stranding a waiting stub.
+      setVisualRelaysRemaining(MAX_VISUAL_RELAYS - (relayRound + 1));
 
       try {
         const existing = drained.filter((img) => existsSync(img.path));

@@ -89,7 +89,7 @@ export type AcpToolKind =
   | "other";
 
 const MAX_PRE_EDIT_BYTES = 256 * 1024;
-export const DEFAULT_MAX_VISUAL_RELAYS = 4;
+export const DEFAULT_MAX_VISUAL_RELAYS = 8;
 
 function readPreEditText(filePath: string, cwd: string): string | undefined {
   try {
