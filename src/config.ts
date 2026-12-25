@@ -161,6 +161,7 @@ export const ACCOUNTS_PATH = join(CONFIG_DIR, "accounts.json");
 export const COOKIES_DIR = join(CONFIG_DIR, "cookies");
 export const CALIBRATION_PATH = join(CONFIG_DIR, "devmode-calibration.json");
 export const CONNECTOR_CACHE_PATH = join(CONFIG_DIR, "connector-cache.json");
+export const WIZ_CACHE_PATH = join(CONFIG_DIR, "wiz-cache.json");
 export const DEFAULT_DB_PATH = join(
   homedir(),
   ".local",

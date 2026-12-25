@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { AccountEntry } from "../config.ts";
 import { applySetCookies, extractSetCookies, type GeminiHttpClient, type StoredCookie } from "./client.ts";
 
@@ -75,6 +77,8 @@ export function parseWizGlobalData(html: string, userIndex: number): WizGlobalDa
 export interface BootstrapCacheOptions {
   ardiaProfile?: string;
   exportArdiaCookies?: () => Promise<StoredCookie[]>;
+  /** Optional local short-lived WIZ cache to skip the ~500ms app HTML fetch across process restarts. */
+  diskCachePath?: string;
 }
 
 export class BootstrapCache {
@@ -86,6 +90,7 @@ export class BootstrapCache {
   private readonly ardiaProfile: string;
   private readonly exportArdiaCookies?: () => Promise<StoredCookie[]>;
   private readonly ardiaImportAt = new Map<string, number>();
+  private readonly diskCachePath?: string;
 
   constructor(
     private readonly client: GeminiHttpClient,
@@ -95,6 +100,55 @@ export class BootstrapCache {
     this.ttlMs = ttlMs;
     this.ardiaProfile = opts?.ardiaProfile ?? "default";
     this.exportArdiaCookies = opts?.exportArdiaCookies;
+    this.diskCachePath = opts?.diskCachePath;
+    this.loadDiskCache();
+  }
+
+  private loadDiskCache(): void {
+    if (!this.diskCachePath || !existsSync(this.diskCachePath)) return;
+    try {
+      const raw = JSON.parse(readFileSync(this.diskCachePath, "utf8")) as Record<string, WizGlobalData>;
+      const now = Date.now();
+      for (const [k, value] of Object.entries(raw)) {
+        if (
+          value &&
+          typeof value.snlm0e === "string" &&
+          typeof value.fetchedAtMs === "number" &&
+          now - value.fetchedAtMs >= 0 &&
+          now - value.fetchedAtMs < Math.min(this.ttlMs, 10 * 60_000)
+        ) {
+          this.cache.set(k, value);
+        }
+      }
+    } catch {
+      // Ignore corrupt or missing local cache; fresh WIZ fetch will repopulate it.
+    }
+  }
+
+  private saveDiskCache(removedKey?: string): void {
+    if (!this.diskCachePath) return;
+    try {
+      const merged: Record<string, WizGlobalData> = {};
+      try {
+        if (existsSync(this.diskCachePath)) {
+          const onDisk = JSON.parse(readFileSync(this.diskCachePath, "utf8")) as Record<string, WizGlobalData>;
+          const cutoff = Date.now() - Math.min(this.ttlMs, 10 * 60_000);
+          for (const [k, v] of Object.entries(onDisk)) {
+            if (v && typeof v.fetchedAtMs === "number" && v.fetchedAtMs >= cutoff) merged[k] = v;
+          }
+        }
+      } catch {
+        // replace unreadable file with current in-memory state
+      }
+      for (const [k, v] of this.cache) merged[k] = v;
+      if (removedKey) delete merged[removedKey];
+      mkdirSync(dirname(this.diskCachePath), { recursive: true });
+      const tmp = `${this.diskCachePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+      renameSync(tmp, this.diskCachePath);
+    } catch {
+      // Cache write failure must never break turns.
+    }
   }
 
   private key(account: Pick<AccountEntry, "profile" | "user_index">): string {
@@ -109,11 +163,13 @@ export class BootstrapCache {
     const k = this.key(account);
     this.cache.delete(k);
     this.keyGen.set(k, (this.keyGen.get(k) ?? 0) + 1);
+    this.saveDiskCache(k);
   }
 
   clear(): void {
     this.cache.clear();
     this.globalGen += 1;
+    this.saveDiskCache();
   }
 
   async get(account: Pick<AccountEntry, "id" | "profile" | "user_index">, forceRefresh = false): Promise<WizGlobalData> {
@@ -246,6 +302,7 @@ export class BootstrapCache {
     const k = this.key(account);
     if (this.getGen(k) === gen) {
       this.cache.set(k, parsed);
+      this.saveDiskCache();
     }
     return parsed;
   }

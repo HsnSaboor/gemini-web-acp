@@ -121,6 +121,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 export class BotGuardSolver {
   private clientPromise: Promise<BotGuardClientLike> | null = null;
   private client: BotGuardClientLike | null = null;
+  private prefetchedToken: Promise<{ token: BotGuardToken; generatedAtMs: number }> | null = null;
   private dom: JSDOM | null = null;
   private savedGlobals: Partial<Record<DomGlobalKey, PropertyDescriptor | undefined>> | null = null;
   private queue: Promise<void> = Promise.resolve();
@@ -277,8 +278,11 @@ export class BotGuardSolver {
   }
 
   private async initClient(signal: AbortSignal): Promise<BotGuardClientLike> {
+    // Start the WAA network request before constructing JSDOM so the HTML/DOM
+    // setup happens while the challenge request is in flight.
+    const challengePromise = this.fetchChallenge(signal);
     this.ensureDomGlobals();
-    const challenge = await this.fetchChallenge(signal);
+    const challenge = await challengePromise;
     if (!challenge.program || !challenge.globalName) {
       throw new Error("BotGuard challenge missing program/globalName");
     }
@@ -324,7 +328,43 @@ export class BotGuardSolver {
     }
   }
 
+  /**
+   * Pre-generate a first-turn BotGuard token while ACP is idle at startup so the first
+   * prompt does not pay the VM snapshot cost. Consumed once within 45 seconds.
+   */
+  prefetchToken(): Promise<void> {
+    if (!this.prefetchedToken) {
+      const promise = this.generateToken(undefined, undefined).then((token) => ({
+        token,
+        generatedAtMs: Date.now(),
+      }));
+      promise.catch(() => {
+        if (this.prefetchedToken === promise) this.prefetchedToken = null;
+      });
+      this.prefetchedToken = promise;
+    }
+    return this.prefetchedToken.then(
+      () => {},
+      () => {},
+    );
+  }
+
   async getToken(timeoutMs = 15000, signal?: AbortSignal): Promise<BotGuardToken> {
+    if (this.prefetchedToken) {
+      const pending = this.prefetchedToken;
+      this.prefetchedToken = null;
+      try {
+        const result = signal ? await raceWithSignal(pending, signal) : await pending;
+        if (Date.now() - result.generatedAtMs < 45_000) return result.token;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        // Prefetch failed; fall through to a fresh token generation.
+      }
+    }
+    return this.generateToken(timeoutMs, signal);
+  }
+
+  private async generateToken(timeoutMs = 15000, signal?: AbortSignal): Promise<BotGuardToken> {
     if (signal?.aborted) throw createAbortError(signal);
     let release!: () => void;
     const previous = this.queue;

@@ -7,6 +7,7 @@ import { redactSecrets } from "./guard.ts";
 import { countJsonTokens } from "../telemetry/tokenizer.ts";
 import type { McpToolTarget, TelemetryDB } from "../telemetry/db.ts";
 import { textResult, type McpToolEntry, type McpToolResult, type ToolExecContext } from "./pi-bridge.ts";
+import { perfLog } from "../perf.ts";
 
 export interface McpSessionLike {
   sessionId: string;
@@ -796,6 +797,16 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       const resultTokens = countJsonTokens(resultText);
       const isError = Boolean(result.isError);
 
+      perfLog("mcp_tool", {
+        session_id: session.sessionId,
+        tool_name: tool.name,
+        target: tool.target,
+        duration_ms: durationMs,
+        is_error: isError,
+        round_step: roundStep,
+        arg_tokens: argTokens,
+        result_tokens: resultTokens,
+      });
       if (telemetry && session.activeTurnUuid) {
         try {
           telemetry.recordMcpCall({

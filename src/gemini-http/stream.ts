@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { buildContextHandoffBlock, type SessionHistoryMessage } from "../acp/handoff.ts";
@@ -37,7 +37,7 @@ import {
   selectCustomMcpApp,
   type CustomMcpApp,
 } from "./custom-mcp.ts";
-import { newPerfTrace } from "../perf.ts";
+import { newPerfTrace, perfLog } from "../perf.ts";
 import type { GeminiHttpPool } from "./pool.ts";
 import { buildModelExtensionHeader, CLIENT_ID, patchCalibratedModelHeader } from "./rpc.ts";
 import { getBotGuardSolver, type BotGuardSolver } from "./botguard.ts";
@@ -421,7 +421,7 @@ export interface ChannelTimeoutOptions {
   maxConsecutiveIdleTimeouts?: number;
   requestTimeoutMs?: number;
   retry1061DelayMs?: number;
-  botGuardSolver?: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm">>;
+  botGuardSolver?: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm" | "prefetchToken">>;
 }
 
 interface ActiveRoundHandle {
@@ -453,11 +453,29 @@ export class GeminiHttpDriver implements PromptExecutor {
     return this.connectorDiskCache;
   }
 
-  private saveConnectorDiskCache(): void {
+  private saveConnectorDiskCache(removedKeys: string[] = []): void {
     if (!this.connectorDiskCache) return;
     try {
+      // Merge with the latest on-disk map so concurrent ACP processes never clobber
+      // each other's per-account connector ids.
+      const merged: ConnectorCacheFile = { version: 1, accounts: {} };
+      try {
+        if (existsSync(CONNECTOR_CACHE_PATH)) {
+          const onDisk = JSON.parse(readFileSync(CONNECTOR_CACHE_PATH, "utf8")) as Partial<ConnectorCacheFile>;
+          if (onDisk?.version === 1 && onDisk.accounts && typeof onDisk.accounts === "object") {
+            Object.assign(merged.accounts, onDisk.accounts);
+          }
+        }
+      } catch {
+        // replace unreadable file with current in-memory state
+      }
+      Object.assign(merged.accounts, this.connectorDiskCache.accounts);
+      for (const key of removedKeys) delete merged.accounts[key];
+      this.connectorDiskCache = merged;
       mkdirSync(dirname(CONNECTOR_CACHE_PATH), { recursive: true });
-      writeFileSync(CONNECTOR_CACHE_PATH, JSON.stringify(this.connectorDiskCache, null, 2) + "\n", { mode: 0o600 });
+      const tmp = `${CONNECTOR_CACHE_PATH}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+      renameSync(tmp, CONNECTOR_CACHE_PATH);
     } catch (err) {
       logStderr("gemini-http", `Connector cache write failed: ${String(err)}`);
     }
@@ -467,7 +485,7 @@ export class GeminiHttpDriver implements PromptExecutor {
   private readonly activeRounds = new Map<string, ActiveRoundHandle>();
   private readonly fallbackDriver: ArdiaFallbackDriver | null;
   private readonly channelOptions: Omit<ChannelTimeoutOptions, "botGuardSolver">;
-  private readonly botGuardSolver: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm">>;
+  private readonly botGuardSolver: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm" | "prefetchToken">>;
   private calibration: DevmodeCalibration | null;
 
   constructor(
@@ -578,6 +596,7 @@ export class GeminiHttpDriver implements PromptExecutor {
   private async resolveCustomApp(account: AccountEntry): Promise<CustomMcpApp | null> {
     const cached = this.appCache.get(account.id);
     if (cached && (cached.app !== null || Date.now() - cached.cachedAt < NULL_APP_CACHE_TTL_MS)) {
+      perfLog("connector_cache", { account_id: account.id, hit: true, source: "memory" });
       return cached.app;
     }
     const mention = this.config.mcp.devmode_app_mention;
@@ -585,10 +604,12 @@ export class GeminiHttpDriver implements PromptExecutor {
     const disk = this.loadConnectorDiskCache();
     const saved = disk.accounts[account.id];
     if (saved && saved.mention === mention && saved.publicUrl === publicUrl) {
+      perfLog("connector_cache", { account_id: account.id, hit: true, source: "disk" });
       this.appCache.set(account.id, { app: saved.app, cachedAt: Date.now() });
       this.syncConnectorCacheInBackground(account, mention, publicUrl, saved.app, saved.syncedAt);
       return saved.app;
     }
+    perfLog("connector_cache", { account_id: account.id, hit: false, source: "discovery" });
     try {
       const apps = await listCustomMcpApps(this.client, this.bootstrap, account);
       const app = selectCustomMcpApp(apps, mention, undefined, undefined, publicUrl);
@@ -605,7 +626,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         this.saveConnectorDiskCache();
       } else {
         delete disk.accounts[account.id];
-        this.saveConnectorDiskCache();
+        this.saveConnectorDiskCache([account.id]);
       }
       return app;
     } catch (err) {
@@ -709,6 +730,11 @@ export class GeminiHttpDriver implements PromptExecutor {
         },
       };
       const result = await this.executeOnAccount(account, trackedParams);
+      // Pre-generate the next turn's BotGuard token while the session is idle so a
+      // quick follow-up prompt skips the ~0.7s VM snapshot. Stale tokens expire after 45s.
+      if (result.status === "ok" && !params.signal.aborted) {
+        void this.botGuardSolver.prefetchToken?.();
+      }
       const cannotRetry = emittedOutput || Boolean(result.nonRetryable);
 
       if (
@@ -1059,6 +1085,18 @@ export class GeminiHttpDriver implements PromptExecutor {
       isRelay: boolean;
     }): Promise<RoundOutcome> => {
       const requestId = globalThis.crypto?.randomUUID?.().toUpperCase() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      // Open the processSession handshake immediately; it only needs WIZ/model headers,
+      // so it overlaps BotGuard token generation and prompt assembly.
+      const channel = new ProcessSessionChannel(this.client, this.bootstrap, wiz, account, {
+        modelHash,
+        modelMode,
+        thinkingLevel: session.thinkingLevel,
+        requestId,
+        calibrationHeader,
+        ...this.channelOptions,
+      });
+      const channelOpenPromise = channel.open(signal);
+      void channelOpenPromise.catch(() => {});
       let botguardToken: { response: string; salt: string } | null = null;
       try {
         if (consumePrefetchedBotguard) {
@@ -1068,6 +1106,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           botguardToken = await this.botGuardSolver.getToken(undefined, signal);
         }
       } catch (err) {
+        void channelOpenPromise.then(() => channel.terminate(), () => {}).catch(() => {});
         if (signal.aborted) {
           return {
             ok: false,
@@ -1116,14 +1155,6 @@ export class GeminiHttpDriver implements PromptExecutor {
         attachments: roundOpts.roundAttachments,
         botguardResponse: botguardToken?.response ?? null,
         botguardSalt: botguardToken?.salt ?? null,
-      });
-      const channel = new ProcessSessionChannel(this.client, this.bootstrap, wiz, account, {
-        modelHash,
-        modelMode,
-        thinkingLevel: session.thinkingLevel,
-        requestId,
-        calibrationHeader,
-        ...this.channelOptions,
       });
 
       let roundText = "";
@@ -1281,7 +1312,7 @@ export class GeminiHttpDriver implements PromptExecutor {
 
       let requestSent = false;
       try {
-        await channel.open(signal);
+        await channelOpenPromise;
         mark("channel-open");
         channelOpened = true;
         if (signal.aborted) {

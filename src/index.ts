@@ -7,6 +7,7 @@ import { exportArdiaCookies, readArdiaDevtoolsUrl } from "./browser/ardia-fallba
 import {
   ACCOUNTS_PATH,
   CONFIG_PATH,
+  WIZ_CACHE_PATH,
   initConfigFiles,
   loadAccounts,
   loadConfig,
@@ -170,7 +171,7 @@ async function runAcp(): Promise<void> {
     cookiesDir: config.gemini_http.cookies_dir,
     cookieRotationMode: config.gemini_http.cookie_rotation_mode,
   });
-  const bootstrap = new BootstrapCache(httpClient, undefined, { ardiaProfile: "*" });
+  const bootstrap = new BootstrapCache(httpClient, undefined, { ardiaProfile: "*", diskCachePath: WIZ_CACHE_PATH });
   const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
   pool.hydrateCooldowns(telemetry.getRecentExhaustedAccounts());
   pool.startKeepalive();
@@ -178,8 +179,14 @@ async function runAcp(): Promise<void> {
   acpStartTrace.mark("core_constructed", { accounts: accounts.length });
   // Start the BotGuard VM and pre-warm WIZ tokens for Pro accounts in the background
   // so the first user turn skips cold start (~1.5s BotGuard + ~0.9-3.6s WIZ HTML fetch).
-  void getBotGuardSolver().warm().then(
+  const botGuardSolver = getBotGuardSolver();
+  const botguardTokenPrefetch = botGuardSolver.prefetchToken();
+  void botGuardSolver.warm().then(
     () => acpStartTrace.mark("botguard_warm"),
+    () => {},
+  );
+  void botguardTokenPrefetch.then(
+    () => acpStartTrace.mark("botguard_token_prefetched"),
     () => {},
   );
   for (const acc of accounts.filter((a) => a.tier === "pro")) {
@@ -321,7 +328,7 @@ async function runUsage(args: string[]): Promise<void> {
         cookiesDir: config.gemini_http.cookies_dir,
         cookieRotationMode: config.gemini_http.cookie_rotation_mode,
       });
-      const bootstrap = new BootstrapCache(httpClient, undefined, { ardiaProfile: "*" });
+      const bootstrap = new BootstrapCache(httpClient, undefined, { ardiaProfile: "*", diskCachePath: WIZ_CACHE_PATH });
       const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
       try {
         const captured = await pool.refreshUsage(account, "manual");
