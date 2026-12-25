@@ -241,16 +241,18 @@ export function resolveT3Endpoint(
         else extraHeaders[k] = v;
       }
     }
-    const hasExposureHeader = Object.keys(extraHeaders).some(
-      (k) => k.toLowerCase() === "x-t3-mcp-tool-exposure",
-    );
-    if (!hasExposureHeader) {
-      extraHeaders["X-T3-Mcp-Tool-Exposure"] = process.env.T3_ACP_MCP_TOOL_EXPOSURE ?? "full";
+    // Do NOT forward T3's deferred-proxy exposure header. Gemini Web freezes its tool
+    // list per turn, so we request the full T3 MCP tool inventory directly (T3 lists
+    // every registered tool when the t3-tool-exposure header is absent).
+    for (const key of Object.keys(extraHeaders)) {
+      if (key.toLowerCase() === "t3-tool-exposure" || key.toLowerCase() === "x-t3-mcp-tool-exposure") {
+        delete extraHeaders[key];
+      }
     }
     return {
       url: httpEntry.url,
       authorization: authorization ?? process.env.T3_ACP_MCP_AUTHORIZATION,
-      headers: extraHeaders,
+      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
       maxDelegationDepth,
     };
   }
@@ -260,16 +262,11 @@ export function resolveT3Endpoint(
   if (stdioEntry) {
     const stdioUrl = readEnvVarFromEntry(stdioEntry, "T3_ACP_MCP_ENDPOINT");
     if (stdioUrl) {
-      const exposure =
-        readEnvVarFromEntry(stdioEntry, "T3_ACP_MCP_TOOL_EXPOSURE") ??
-        process.env.T3_ACP_MCP_TOOL_EXPOSURE ??
-        "full";
       return {
         url: stdioUrl,
         authorization:
           readEnvVarFromEntry(stdioEntry, "T3_ACP_MCP_AUTHORIZATION") ??
           process.env.T3_ACP_MCP_AUTHORIZATION,
-        headers: { "X-T3-Mcp-Tool-Exposure": exposure },
         maxDelegationDepth,
       };
     }
@@ -277,11 +274,9 @@ export function resolveT3Endpoint(
   // 3. Fallback to process environment.
   const envUrl = process.env.T3_ACP_MCP_ENDPOINT;
   if (envUrl) {
-    const exposure = process.env.T3_ACP_MCP_TOOL_EXPOSURE ?? "full";
     return {
       url: envUrl,
       authorization: process.env.T3_ACP_MCP_AUTHORIZATION,
-      headers: { "X-T3-Mcp-Tool-Exposure": exposure },
       maxDelegationDepth,
     };
   }

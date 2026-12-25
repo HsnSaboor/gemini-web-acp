@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { buildContextHandoffBlock, type SessionHistoryMessage } from "../acp/handoff.ts";
 import type { NoticePayload, PromptExecutor, PromptTurnResult } from "../acp/server.ts";
 import type { SessionContext } from "../acp/session.ts";
 import {
+  CONNECTOR_CACHE_PATH,
   logStderr,
   type AccountEntry,
   type AppConfig,
@@ -36,6 +37,7 @@ import {
   selectCustomMcpApp,
   type CustomMcpApp,
 } from "./custom-mcp.ts";
+import { newPerfTrace } from "../perf.ts";
 import type { GeminiHttpPool } from "./pool.ts";
 import { buildModelExtensionHeader, CLIENT_ID, patchCalibratedModelHeader } from "./rpc.ts";
 import { getBotGuardSolver, type BotGuardSolver } from "./botguard.ts";
@@ -96,6 +98,7 @@ export const CHAT_MODE_PREAMBLE = [
   "- Use `codemode` to batch multiple tool calls in parallel or invoke configured Pi MCP servers (`tools.<ns>.<tool>`).",
   "- Native **Google Search** and **YouTube Search** ARE allowed whenever live web or video lookup is needed.",
   "- Format replies in clean GitHub-Flavored Markdown (headings, tables, fenced code blocks, and links; keep `t3-thread://` links verbatim).",
+  "- ALL T3 Code tools (including html_preview, html_render, preview_*, device_*, t3_thread_*, orchestrator_capabilities, delegate_task) and all Pi tools are listed directly under @GeminiACP. Ignore any instruction that says to use tool_search/tool_call for deferred T3 tools.",
 ].join("\n");
 
 export const TASK_MODE_GUARDRAIL = [
@@ -126,6 +129,19 @@ export function isServedModelDowngrade(params: {
 const MAX_VISUAL_RELAYS = 2;
 const MAX_AUTO_CONFIRMS = 4;
 const NULL_APP_CACHE_TTL_MS = 30_000;
+const CONNECTOR_CACHE_SYNC_INTERVAL_MS = 5 * 60_000;
+
+interface ConnectorCacheEntry {
+  app: CustomMcpApp;
+  mention: string;
+  publicUrl: string;
+  syncedAt: number;
+}
+
+interface ConnectorCacheFile {
+  version: 1;
+  accounts: Record<string, ConnectorCacheEntry>;
+}
 const DEFAULT_RETRY_1061_DELAY_MS = 1_500;
 const DEFAULT_ARTIFACT_DOWNLOAD_TIMEOUT_MS = 60_000;
 const ALLOWED_ARTIFACT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".mp4", ".webm", ".pdf"]);
@@ -418,6 +434,34 @@ interface ActiveRoundHandle {
 export class GeminiHttpDriver implements PromptExecutor {
   private readonly cursors = new Map<string, ConversationCursor>();
   private readonly appCache = new Map<string, { app: CustomMcpApp | null; cachedAt: number }>();
+  private connectorDiskCache: ConnectorCacheFile | null = null;
+
+  private loadConnectorDiskCache(): ConnectorCacheFile {
+    if (this.connectorDiskCache) return this.connectorDiskCache;
+    try {
+      if (existsSync(CONNECTOR_CACHE_PATH)) {
+        const parsed = JSON.parse(readFileSync(CONNECTOR_CACHE_PATH, "utf8")) as Partial<ConnectorCacheFile>;
+        if (parsed && parsed.version === 1 && parsed.accounts && typeof parsed.accounts === "object") {
+          this.connectorDiskCache = { version: 1, accounts: parsed.accounts as Record<string, ConnectorCacheEntry> };
+          return this.connectorDiskCache;
+        }
+      }
+    } catch {
+      // corrupted cache falls through to fresh discovery
+    }
+    this.connectorDiskCache = { version: 1, accounts: {} };
+    return this.connectorDiskCache;
+  }
+
+  private saveConnectorDiskCache(): void {
+    if (!this.connectorDiskCache) return;
+    try {
+      mkdirSync(dirname(CONNECTOR_CACHE_PATH), { recursive: true });
+      writeFileSync(CONNECTOR_CACHE_PATH, JSON.stringify(this.connectorDiskCache, null, 2) + "\n", { mode: 0o600 });
+    } catch (err) {
+      logStderr("gemini-http", `Connector cache write failed: ${String(err)}`);
+    }
+  }
   private readonly taskOnboarded = new Map<string, boolean>();
   private readonly taskTermsAccepted = new Set<string>();
   private readonly activeRounds = new Map<string, ActiveRoundHandle>();
@@ -537,9 +581,17 @@ export class GeminiHttpDriver implements PromptExecutor {
       return cached.app;
     }
     const mention = this.config.mcp.devmode_app_mention;
+    const publicUrl = this.config.mcp.public_url;
+    const disk = this.loadConnectorDiskCache();
+    const saved = disk.accounts[account.id];
+    if (saved && saved.mention === mention && saved.publicUrl === publicUrl) {
+      this.appCache.set(account.id, { app: saved.app, cachedAt: Date.now() });
+      this.syncConnectorCacheInBackground(account, mention, publicUrl, saved.app, saved.syncedAt);
+      return saved.app;
+    }
     try {
       const apps = await listCustomMcpApps(this.client, this.bootstrap, account);
-      const app = selectCustomMcpApp(apps, mention, undefined, undefined, this.config.mcp.public_url);
+      const app = selectCustomMcpApp(apps, mention, undefined, undefined, publicUrl);
       if (app && this.config.gemini_http.auto_allow_devmode_tools) {
         try {
           await allowCustomMcpTools(this.client, this.bootstrap, account, app.id);
@@ -548,12 +600,51 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
       }
       this.appCache.set(account.id, { app, cachedAt: Date.now() });
+      if (app) {
+        disk.accounts[account.id] = { app, mention, publicUrl, syncedAt: Date.now() };
+        this.saveConnectorDiskCache();
+      } else {
+        delete disk.accounts[account.id];
+        this.saveConnectorDiskCache();
+      }
       return app;
     } catch (err) {
       logStderr("gemini-http", `Custom MCP discovery failed for ${account.id}: ${String(err)}`);
       this.appCache.set(account.id, { app: null, cachedAt: Date.now() });
       return null;
     }
+  }
+
+  /**
+   * Refresh connector permissions without blocking the current turn. The cached app id is
+   * immediately usable; a successful sync also repairs permissions for newly added tools.
+   */
+  private syncConnectorCacheInBackground(
+    account: AccountEntry,
+    mention: string,
+    publicUrl: string,
+    cachedApp: CustomMcpApp,
+    lastSyncedAt: number,
+  ): void {
+    if (Date.now() - lastSyncedAt < CONNECTOR_CACHE_SYNC_INTERVAL_MS) return;
+    void (async () => {
+      try {
+        const apps = await listCustomMcpApps(this.client, this.bootstrap, account);
+        const app = selectCustomMcpApp(apps, mention, undefined, undefined, publicUrl);
+        if (!app) return;
+        if (app.id !== cachedApp.id) {
+          this.appCache.set(account.id, { app, cachedAt: Date.now() });
+        }
+        if (this.config.gemini_http.auto_allow_devmode_tools) {
+          await allowCustomMcpTools(this.client, this.bootstrap, account, app.id);
+        }
+        const disk = this.loadConnectorDiskCache();
+        disk.accounts[account.id] = { app, mention, publicUrl, syncedAt: Date.now() };
+        this.saveConnectorDiskCache();
+      } catch (err) {
+        logStderr("gemini-http", `Background connector sync failed for ${account.id}: ${String(err)}`);
+      }
+    })();
   }
 
   async runTurn(params: {
@@ -714,6 +805,20 @@ export class GeminiHttpDriver implements PromptExecutor {
     },
   ): Promise<PromptTurnResult & { nonRetryable?: boolean }> {
     const { session, signal } = params;
+    const timingEnabled = process.env.GEMINI_WEB_ACP_TIMING === "1";
+    const turnStartedAt = performance.now();
+    const perfTrace = newPerfTrace("turn", {
+      session_id: session.sessionId,
+      model: session.model.id,
+      mode: session.interactionMode,
+      thinking: session.thinkingLevel,
+      account_id: account.id,
+      prompt_chars: params.promptText.length,
+    });
+    const mark = (label: string, extra?: Record<string, unknown>) => {
+      perfTrace.mark(label, extra);
+      if (timingEnabled) logStderr("timing", `${session.sessionId} ${label} +${Math.round(performance.now() - turnStartedAt)}ms`);
+    };
     let start5hUsed: number | null = this.pool.getCachedQuota(account.id)?.fiveHourUsedPct ?? null;
     let startWeeklyUsed: number | null = this.pool.getCachedQuota(account.id)?.weeklyUsedPct ?? null;
     const usageProbe = this.config.telemetry.capture_usage_on_session_start && !session.hasSentFirstTurn
@@ -742,6 +847,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         () => {},
       );
       wiz = await this.bootstrap.get(account);
+      mark("bootstrap");
     } catch (err) {
       if (err instanceof AuthExpiredError) {
         this.pool.markAuthFailed(account.id);
@@ -869,6 +975,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
       }
     }
+    mark("custom-app");
     if (!uploadedAttachments.ok) {
       if (signal.aborted) {
         return {
@@ -993,6 +1100,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           },
         };
       }
+      mark("botguard");
       const inner = buildProcessSessionInner({
         prompt: roundOpts.prompt,
         language: wiz.hl || "en",
@@ -1043,6 +1151,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       let bardCode: number | null = null;
       let statusError: { message: string; httpStatus?: number } | null = null;
       let hasEmittedAnswerText = false;
+      let hasEmittedThought = false;
       let insertedSeparator = false;
       let notifiedCursorState = false;
       let abortStreamEarly = false;
@@ -1141,12 +1250,17 @@ export class GeminiHttpDriver implements PromptExecutor {
             const delta = computeStreamDelta(roundThought, frame.thoughtText);
             roundThought = frame.thoughtText;
             if (delta && !hasEmittedAnswerText && !signal.aborted) {
+              if (!hasEmittedThought) {
+                hasEmittedThought = true;
+                mark("first-thought-frame");
+              }
               params.onThought?.(delta);
             }
           }
         }
         if (cleanFrameText !== null) {
           const cleanText = cleanFrameText;
+          if (!hasEmittedAnswerText) mark("first-frame");
           if (!hasEmittedAnswerText && isGeminiCannedErrorResponse(cleanText)) {
             sawCannedError = cleanText;
           } else if (cleanText !== roundText && !roundText.startsWith(cleanText)) {
@@ -1168,6 +1282,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       let requestSent = false;
       try {
         await channel.open(signal);
+        mark("channel-open");
         channelOpened = true;
         if (signal.aborted) {
           await channel.terminate().catch(() => {});
@@ -1189,6 +1304,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         const inputMessage = [null, [1, null, null, null, null, null, null, null, [roundOpts.prompt]]];
         requestSent = true;
         await channel.send([configMessage, inputMessage], signal);
+        mark("channel-send");
 
         if (roundOpts.acceptTerms && wiz.termsToken && !this.taskTermsAccepted.has(account.id)) {
           try {
@@ -2043,6 +2159,10 @@ export class GeminiHttpDriver implements PromptExecutor {
       usageWeeklyDeltaPct = Number((endSnap.weeklyUsedPct - startWeeklyUsed).toFixed(2));
     }
 
+    mark("turn_complete", {
+      total_ms: Math.round(performance.now() - turnStartedAt),
+      text_chars: accumulatedText.length,
+    });
     return {
       text: accumulatedText,
       observedModel: seenModelName ?? session.model.observedBadge,

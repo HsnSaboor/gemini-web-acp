@@ -433,6 +433,10 @@ export class SessionContext implements McpSessionLike {
     );
   }
 
+  needsToolRefresh(): boolean {
+    return Boolean(this.t3Proxy) && this.t3Tools.length === 0;
+  }
+
   async refreshTools(): Promise<void> {
     if (!this.t3Proxy) return;
     const refreshed = await this.t3Proxy.listTools(true);

@@ -543,7 +543,7 @@ describe("Track 3 MCP hardening regressions", () => {
       authorization: "Basic dXNlcjpwYXNz",
     });
     const prevExposure = process.env.T3_ACP_MCP_TOOL_EXPOSURE;
-    process.env.T3_ACP_MCP_TOOL_EXPOSURE = "full";
+    process.env.T3_ACP_MCP_TOOL_EXPOSURE = "deferred-proxy";
     try {
       const listed = await proxy.listTools();
       expect(listed[0]?.outputSchema).toBeUndefined();
@@ -557,7 +557,7 @@ describe("Track 3 MCP hardening regressions", () => {
       expect(seen.nestedTimeout).toBe(35_000);
 
       const resolved = resolveT3Endpoint([{ name: "t3-code", url: "http://127.0.0.1:9999/mcp" }]);
-      expect(resolved?.headers?.["X-T3-Mcp-Tool-Exposure"]).toBe("full");
+      expect(resolved?.headers).toBeUndefined();
     } finally {
       if (prevExposure === undefined) delete process.env.T3_ACP_MCP_TOOL_EXPOSURE;
       else process.env.T3_ACP_MCP_TOOL_EXPOSURE = prevExposure;

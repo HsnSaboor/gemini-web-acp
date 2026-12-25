@@ -31,6 +31,7 @@ import {
 } from "./telemetry/cli-report.ts";
 import { TelemetryDB } from "./telemetry/db.ts";
 import { countTokens, getActiveTokenizerId } from "./telemetry/tokenizer.ts";
+import { perfLog, newPerfTrace } from "./perf.ts";
 
 function parseFlag(args: string[], name: string): string | undefined {
   const prefix = `${name}=`;
@@ -160,6 +161,8 @@ async function runAcp(): Promise<void> {
     logStderr("acp", `Uncaught exception: ${String(err)}`);
   });
 
+  const acpStartTrace = newPerfTrace("acp_startup");
+  perfLog("acp_process_start", { pid: process.pid });
   const config = loadConfig();
   const accounts = loadAccounts();
   const telemetry = new TelemetryDB(config.telemetry.db_path);
@@ -172,11 +175,18 @@ async function runAcp(): Promise<void> {
   pool.hydrateCooldowns(telemetry.getRecentExhaustedAccounts());
   pool.startKeepalive();
   const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, config, telemetry);
+  acpStartTrace.mark("core_constructed", { accounts: accounts.length });
   // Start the BotGuard VM and pre-warm WIZ tokens for Pro accounts in the background
   // so the first user turn skips cold start (~1.5s BotGuard + ~0.9-3.6s WIZ HTML fetch).
-  void getBotGuardSolver().warm().catch(() => {});
+  void getBotGuardSolver().warm().then(
+    () => acpStartTrace.mark("botguard_warm"),
+    () => {},
+  );
   for (const acc of accounts.filter((a) => a.tier === "pro")) {
-    void bootstrap.get(acc).catch(() => {});
+    void bootstrap.get(acc).then(
+      () => acpStartTrace.mark("wiz_prewarmed", { account_id: acc.id }),
+      () => {},
+    );
   }
 
   let acpServer: AcpServer | null = null;
@@ -232,6 +242,7 @@ async function runAcp(): Promise<void> {
   process.once("SIGINT", beginShutdown);
   process.once("SIGTERM", beginShutdown);
 
+  acpStartTrace.mark("acp_ready");
   try {
     await acpServer.startStdio();
   } finally {

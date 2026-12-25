@@ -28,6 +28,7 @@ import {
 } from "./handoff.ts";
 import { buildAvailableCommands, discoverSkills, matchReferencedSkills, readSkillBody } from "./skills.ts";
 import { formatAccountUsage, formatDailyStats, formatSessionsList } from "../telemetry/cli-report.ts";
+import { perfLog } from "../perf.ts";
 import {
   extractPromptPayload,
   RpcError,
@@ -377,6 +378,7 @@ export class AcpServer {
       }
 
       if (method === "initialize") {
+        const initStarted = performance.now();
         let negotiatedVersion = 1;
         if (params.protocolVersion !== undefined) {
           if (typeof params.protocolVersion !== "number" || !Number.isInteger(params.protocolVersion)) {
@@ -397,6 +399,10 @@ export class AcpServer {
           this.clientInfo = params.clientInfo as Record<string, unknown>;
         }
         // Advertise http: true, acp: false to avoid T3 Code issue #30013 (pre-1.10 MCP-over-ACP bug).
+        perfLog("acp_initialize", {
+          elapsed_ms: Math.round(performance.now() - initStarted),
+          client: params.clientInfo,
+        });
         reply({
           result: {
             protocolVersion: negotiatedVersion,
@@ -427,6 +433,7 @@ export class AcpServer {
       }
 
       if (method === "session/new") {
+        const newSessionStarted = performance.now();
         const p = params as unknown as AcpNewSessionParams;
         const rawCwd = typeof p.cwd === "string" ? p.cwd.trim() : "";
         if (rawCwd && !isAbsolute(rawCwd)) {
@@ -471,6 +478,13 @@ export class AcpServer {
         this.lastSessionId = session.sessionId;
         this.persistSession(session);
         await this.onSessionRegistered?.(session.sessionId);
+        perfLog("acp_session_new", {
+          elapsed_ms: Math.round(performance.now() - newSessionStarted),
+          session_id: session.sessionId,
+          model: session.model.id,
+          mode: session.interactionMode,
+          tool_count: session.getTools().length,
+        });
         reply({
           result: {
             sessionId: session.sessionId,

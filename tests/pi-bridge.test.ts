@@ -351,18 +351,19 @@ describe("pi-bridge & guard", () => {
       rmSync(snapDir, { recursive: true, force: true });
     }
 
-    // 3. resolveT3Endpoint forwards T3_ACP_MCP_TOOL_EXPOSURE as X-T3-Mcp-Tool-Exposure.
+    // 3. resolveT3Endpoint intentionally omits t3-tool-exposure so T3 lists ALL tools
+    // (with deferred-proxy, T3 hides html_preview/html_render behind tool_search/tool_call).
     const resolved = resolveT3Endpoint([
       {
         name: "t3-code",
         env: [
           { name: "T3_ACP_MCP_ENDPOINT", value: "http://127.0.0.1:9999/mcp" },
           { name: "T3_ACP_MCP_AUTHORIZATION", value: "tok" },
-          { name: "T3_ACP_MCP_TOOL_EXPOSURE", value: "full" },
+          { name: "T3_ACP_MCP_TOOL_EXPOSURE", value: "deferred-proxy" },
         ],
       },
     ]);
-    expect(resolved?.headers?.["X-T3-Mcp-Tool-Exposure"]).toBe("full");
+    expect(resolved?.headers).toBeUndefined();
 
     // 4. T3McpProxy recursion guard blocks nested tool_call({ name: "delegate_task" }) at max depth.
     const proxy = new T3McpProxy({ url: "http://127.0.0.1:1/mcp", maxDelegationDepth: 2 });

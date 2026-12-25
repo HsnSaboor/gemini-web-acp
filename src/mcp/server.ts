@@ -18,6 +18,7 @@ export interface McpSessionLike {
   getTools(): McpToolEntry[];
   /** Optional refresh hook to recover/refresh remote T3 tools when missing. */
   refreshTools?(): Promise<void>;
+  needsToolRefresh?(): boolean;
   /** Current active LLM tool-round counter for exact `mcp_calls.round_step` tracking. */
   getRoundStep?(): number | null;
   beginToolRound?(): number;
@@ -553,7 +554,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         }
       }
       const tools = session ? session.getTools() : [];
-      if (session && tools.length < 15 && session.refreshTools) {
+      if (session && (tools.length < 15 || session.needsToolRefresh?.()) && session.refreshTools) {
         await session.refreshTools().catch(() => {});
       }
       const effectiveTools = session ? session.getTools() : tools;
