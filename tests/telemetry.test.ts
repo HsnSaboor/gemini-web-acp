@@ -15,6 +15,7 @@ import {
   formatDailyStats,
   formatExport,
   formatSessionsList,
+  formatUsageBreakdown,
   formatWindowStats,
 } from "../src/telemetry/cli-report.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
@@ -882,6 +883,527 @@ describe("end-to-end telemetry DB, reports, timezone & pool cooldown", () => {
       expect(bf.sessions).toBe(2); // (acc-1, s-kv, chat) and (acc-1, s-kv, task)
       verifyRows();
     } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Wave 2C Pool, Cookie Safety & Telemetry fixes", () => {
+  test("getSensitivityBreakdown does not double-count post-Jan-12 rows or charge sub-4096 contexts", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      // Pre-Jan-12 row with fresh >= 4096: should project cache-write addon (10000 / 1M * $0.75 = $0.0075)
+      db.recordTurn({
+        turn_uuid: "s-pre-big",
+        session_id: "s-sens",
+        account_id: "acc-sens",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        thinking_level: "none",
+        requested_model: "gemini-neon",
+        observed_model: "gemini-4-neon",
+        prompt_tokens: 1_000_000,
+        mcp_result_tokens: 0,
+        total_input_tokens: 1_000_000,
+        text_output_tokens: 0,
+        mcp_call_tokens: 0,
+        total_output_tokens: 0,
+        mcp_call_count: 0,
+        latency_ms: 0,
+        status: "ok",
+        created_at: "2026-12-25T00:00:00Z",
+      });
+      // Pre-Jan-12 row with fresh < 4096: should NOT get cache-write surcharge
+      db.recordTurn({
+        turn_uuid: "s-pre-small",
+        session_id: "s-sens-2",
+        account_id: "acc-sens-small",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        thinking_level: "none",
+        requested_model: "gemini-neon",
+        observed_model: "gemini-4-neon",
+        prompt_tokens: 2_000,
+        mcp_result_tokens: 0,
+        total_input_tokens: 2_000,
+        text_output_tokens: 0,
+        mcp_call_tokens: 0,
+        total_output_tokens: 0,
+        mcp_call_count: 0,
+        latency_ms: 0,
+        status: "ok",
+        created_at: "2026-12-25T00:00:00Z",
+      });
+      // Post-Jan-12 row: already billed with cost_cache_write_usd = $3.75; must NOT double-count!
+      db.recordTurn({
+        turn_uuid: "s-post",
+        session_id: "s-sens-3",
+        account_id: "acc-sens-post",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        thinking_level: "none",
+        requested_model: "gemini-neon",
+        observed_model: "gemini-4-neon",
+        prompt_tokens: 1_000_000,
+        mcp_result_tokens: 0,
+        total_input_tokens: 1_000_000,
+        text_output_tokens: 0,
+        mcp_call_tokens: 0,
+        total_output_tokens: 0,
+        mcp_call_count: 0,
+        latency_ms: 0,
+        status: "ok",
+        created_at: "2027-01-12T00:00:00Z",
+      });
+
+      const preBig = db.getSensitivityBreakdown("acc-sens");
+      expect(preBig.current_db.api_cost_usd).toBeCloseTo(3.0, 2);
+      expect(preBig.jan12_cache_write.cache_write_addon_usd).toBeCloseTo(0.75, 2);
+      expect(preBig.jan12_cache_write.projected_total_usd).toBeCloseTo(3.75, 2);
+
+      const preSmall = db.getSensitivityBreakdown("acc-sens-small");
+      expect(preSmall.jan12_cache_write.cache_write_addon_usd).toBe(0);
+      expect(preSmall.jan12_cache_write.projected_total_usd).toBe(preSmall.current_db.api_cost_usd);
+
+      const post = db.getSensitivityBreakdown("acc-sens-post");
+      expect(post.current_db.api_cost_usd).toBeCloseTo(3.75, 2);
+      expect(post.jan12_cache_write.cache_write_addon_usd).toBe(0);
+      expect(post.jan12_cache_write.projected_total_usd).toBeCloseTo(3.75, 2);
+
+      const rendered = formatUsageBreakdown(preBig, [], "table");
+      expect(rendered).toContain("uncapped (AA High)");
+      expect(rendered).not.toContain("AA High 2.35x");
+      expect(rendered).toContain("downgraded(tier)");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("was_downgraded detects any tier downgrade (Carbon->Neon, Carbon->Helium, Neon->Helium)", () => {
+    const cToN = computeTurnAccounting({
+      requested_model: "gemini-carbon",
+      observed_model: "gemini-4-neon",
+      prompt_tokens: 100,
+      mcp_result_tokens: 0,
+      text_output_tokens: 50,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 1000,
+    });
+    expect(cToN.was_downgraded).toBe(true);
+
+    const cToH = computeTurnAccounting({
+      requested_model: "gemini-carbon",
+      observed_model: "gemini-4-helium",
+      prompt_tokens: 100,
+      mcp_result_tokens: 0,
+      text_output_tokens: 50,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 1000,
+    });
+    expect(cToH.was_downgraded).toBe(true);
+
+    const hToN = computeTurnAccounting({
+      requested_model: "gemini-helium",
+      observed_model: "gemini-4-neon",
+      prompt_tokens: 100,
+      mcp_result_tokens: 0,
+      text_output_tokens: 50,
+      mcp_call_tokens: 0,
+      mcp_call_count: 0,
+      latency_ms: 1000,
+    });
+    expect(hToN.was_downgraded).toBe(false);
+  });
+
+  test("getQuotaCalibration detects resets via resets_at changes even when drop <= 15%", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      const r1 = "2026-12-25T15:00:00.000Z";
+      const r2 = "2026-12-25T20:00:00.000Z";
+      db.recordQuotaSnapshot({
+        account_id: "cal-resets",
+        window_type: "5h",
+        used_percent: 12.0,
+        remaining_percent: 88.0,
+        resets_at: r1,
+        trigger_reason: "manual",
+      });
+      // Drop from 12% to 2% (<= 15%!) with a shifted resets_at -> MUST detect reset!
+      db.recordQuotaSnapshot({
+        account_id: "cal-resets",
+        window_type: "5h",
+        used_percent: 2.0,
+        remaining_percent: 98.0,
+        resets_at: r2,
+        trigger_reason: "manual",
+      });
+      const cal = db.getQuotaCalibration("cal-resets");
+      expect(cal.length).toBe(1);
+      expect(cal[0]!.resets_detected).toBe(1);
+      expect(cal[0]!.monotonic_delta_pct).toBeCloseTo(2.0, 2);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("weekly exhaustion hydrates cooldowns (keeping longest until) and selectCandidates breaks ties by weeklyUsedPct", () => {
+    const db = new TelemetryDB(":memory:");
+    const httpClient = new GeminiHttpClient();
+    const bootstrap = new BootstrapCache(httpClient);
+    const accounts = [
+      { id: "acc-a", profile: "p1", user_index: 0, tier: "pro" as const, models: ["gemini-neon"], priority: 1 },
+      { id: "acc-b", profile: "p2", user_index: 0, tier: "pro" as const, models: ["gemini-neon"], priority: 2 },
+      { id: "acc-wk", profile: "p3", user_index: 0, tier: "pro" as const, models: ["gemini-neon"], priority: 3 },
+    ];
+    const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, defaultConfig().gemini_http);
+    try {
+      const weeklyReset = new Date(Date.now() + 3 * 24 * 3600_000).toISOString();
+      const fiveHourReset = new Date(Date.now() + 2 * 3600_000).toISOString();
+      // Weekly exhausted BEFORE 5h row; hydrateCooldowns must keep the longer weekly reset!
+      db.recordQuotaSnapshot({
+        account_id: "acc-wk",
+        window_type: "weekly",
+        used_percent: 100,
+        remaining_percent: 0,
+        resets_at: weeklyReset,
+        trigger_reason: "rate_limit",
+      });
+      db.recordQuotaSnapshot({
+        account_id: "acc-wk",
+        window_type: "5h",
+        used_percent: 100,
+        remaining_percent: 0,
+        resets_at: fiveHourReset,
+        trigger_reason: "rate_limit",
+      });
+      const exhausted = db.getRecentExhaustedAccounts();
+      expect(exhausted.filter((e) => e.account_id === "acc-wk").length).toBe(2);
+      pool.hydrateCooldowns(exhausted);
+      expect(pool.isCooledDown("acc-wk")).toBe(true);
+      expect(pool.getCooldownUntil("acc-wk")).toBe(Date.parse(weeklyReset));
+
+      // Tie-break by weeklyUsedPct when 5h usage is equal
+      pool.updateQuotaCache("acc-a", {
+        isLimited: false,
+        tierCode: null,
+        rawJson: "{}",
+        windows: [
+          { windowType: "5h", windowCode: 1, usedPercent: 10, remainingPercent: 90, remainingUnits: null, totalUnits: null, resetsAt: fiveHourReset },
+          { windowType: "weekly", windowCode: 2, usedPercent: 80, remainingPercent: 20, remainingUnits: null, totalUnits: null, resetsAt: weeklyReset },
+        ],
+      });
+      pool.updateQuotaCache("acc-b", {
+        isLimited: false,
+        tierCode: null,
+        rawJson: "{}",
+        windows: [
+          { windowType: "5h", windowCode: 1, usedPercent: 10, remainingPercent: 90, remainingUnits: null, totalUnits: null, resetsAt: fiveHourReset },
+          { windowType: "weekly", windowCode: 2, usedPercent: 15, remainingPercent: 85, remainingUnits: null, totalUnits: null, resetsAt: weeklyReset },
+        ],
+      });
+      const candidates = pool.selectCandidates({
+        id: "gemini-neon-high-pool",
+        name: "Gemini Neon Chat",
+        description: "Test",
+        interactionMode: "chat",
+        defaultThinking: "high",
+        tier: "pro",
+        accountModel: "gemini-neon",
+        observedBadge: "Neon",
+      });
+      expect(candidates.map((c) => c.id)).toEqual(["acc-b", "acc-a"]);
+    } finally {
+      pool.dispose();
+      db.close();
+    }
+  });
+});
+
+describe("Wave 6C Telemetry P0 fix, Cross-Process Pool Coordination & Jan-12/Calibration", () => {
+  test("P0: getRecentExhaustedAccounts never locks out healthy or null-remaining weekly rows", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      const future = new Date(Date.now() + 5 * 24 * 3600_000).toISOString();
+      // Healthy weekly row with trigger_reason='rate_limit' -> MUST NOT be returned
+      db.recordQuotaSnapshot({
+        account_id: "wk-healthy",
+        window_type: "weekly",
+        used_percent: 25,
+        remaining_percent: 75,
+        resets_at: future,
+        trigger_reason: "rate_limit",
+      });
+      // Null-remaining weekly row with trigger_reason='rate_limit' -> MUST NOT be returned
+      db.recordQuotaSnapshot({
+        account_id: "wk-null",
+        window_type: "weekly",
+        used_percent: null,
+        remaining_percent: null,
+        resets_at: future,
+        trigger_reason: "rate_limit",
+      });
+      // Null-remaining 5h row with trigger_reason='rate_limit' -> MUST be returned
+      db.recordQuotaSnapshot({
+        account_id: "h5-null",
+        window_type: "5h",
+        used_percent: null,
+        remaining_percent: null,
+        resets_at: new Date(Date.now() + 3600_000).toISOString(),
+        trigger_reason: "rate_limit",
+      });
+      // Exhausted weekly row (remaining <= 1) -> MUST be returned
+      db.recordQuotaSnapshot({
+        account_id: "wk-empty",
+        window_type: "weekly",
+        used_percent: 99.5,
+        remaining_percent: 0.5,
+        resets_at: future,
+        trigger_reason: "session_end",
+      });
+
+      const exhausted = db.getRecentExhaustedAccounts().map((r) => r.account_id).sort();
+      expect(exhausted).toEqual(["h5-null", "wk-empty"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("P1: getQuotaCalibration treats resets_at rollover as reset even when used_percent rises and preserves resets_at across nulls", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      const r1 = "2026-12-25T10:00:00.000Z";
+      const r2 = "2026-12-25T15:00:00.000Z";
+      db.recordQuotaSnapshot({
+        account_id: "cal-roll",
+        window_type: "5h",
+        used_percent: 5,
+        remaining_percent: 95,
+        resets_at: r1,
+        trigger_reason: "manual",
+      });
+      // Null resets_at in between must NOT erase prevResetsAtMs/prevResetsAtRaw
+      db.recordQuotaSnapshot({
+        account_id: "cal-roll",
+        window_type: "5h",
+        used_percent: 7,
+        remaining_percent: 93,
+        resets_at: null,
+        trigger_reason: "manual",
+      });
+      // Reset timestamp jumped +5h AND used_percent increased (7 -> 10) -> standalone reset!
+      db.recordQuotaSnapshot({
+        account_id: "cal-roll",
+        window_type: "5h",
+        used_percent: 10,
+        remaining_percent: 90,
+        resets_at: r2,
+        trigger_reason: "manual",
+      });
+
+      const cal = db.getQuotaCalibration("cal-roll");
+      expect(cal.length).toBe(1);
+      expect(cal[0]!.resets_detected).toBe(1);
+      // (7 - 5) + 10 = 12
+      expect(cal[0]!.monotonic_delta_pct).toBeCloseTo(12, 2);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("P1: migrateSchema upgrades legacy idx_quota_account_window_captured missing id", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      db.db.exec(`
+        DROP INDEX idx_quota_account_window_captured;
+        CREATE INDEX idx_quota_account_window_captured ON quota_snapshots(account_id, window_type, captured_at DESC);
+      `);
+      // Re-run migrateSchema via private access
+      (db as unknown as { migrateSchema: () => void }).migrateSchema();
+      const cols = db.db
+        .prepare("PRAGMA index_info(idx_quota_account_window_captured)")
+        .all() as Array<{ name: string }>;
+      expect(cols.some((c) => c.name === "id")).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("P1: Jan-12 sensitivity includes warm turns (<4096 fresh) and post-Jan-12 cost_cache_write_usd in low/high bounds", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      // Pre-Jan-12 warm turns each with fresh=2000 (<4096) -> total 20,000 fresh -> 20000/1M * 0.75 = $0.015 (rounds to $0.02)
+      for (let i = 0; i < 10; i += 1) {
+        db.recordTurn({
+          turn_uuid: `w6c-warm-${i}`,
+          session_id: `s-w6c-warm-${i}`,
+          account_id: "acc-warm",
+          account_tier: "pro",
+          interaction_mode: "chat",
+          thinking_level: "none",
+          requested_model: "gemini-neon",
+          observed_model: "gemini-4-neon",
+          prompt_tokens: 2_000,
+          mcp_result_tokens: 0,
+          total_input_tokens: 2_000,
+          text_output_tokens: 0,
+          mcp_call_tokens: 0,
+          total_output_tokens: 0,
+          mcp_call_count: 0,
+          latency_ms: 0,
+          status: "ok",
+          cache_warm: 1,
+          created_at: "2026-12-25T00:00:00Z",
+        });
+      }
+      const warm = db.getSensitivityBreakdown("acc-warm");
+      expect(warm.jan12_cache_write.cache_write_addon_usd).toBeCloseTo(0.01, 2);
+
+      // Post-Jan-12 row -> low and high must include cost_cache_write_usd ($3.75, not $3.00!)
+      db.recordTurn({
+        turn_uuid: "w6c-post",
+        session_id: "s-w6c-post",
+        account_id: "acc-post-lh",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        thinking_level: "none",
+        requested_model: "gemini-neon",
+        observed_model: "gemini-4-neon",
+        prompt_tokens: 1_000_000,
+        mcp_result_tokens: 0,
+        total_input_tokens: 1_000_000,
+        text_output_tokens: 0,
+        mcp_call_tokens: 0,
+        total_output_tokens: 0,
+        mcp_call_count: 0,
+        latency_ms: 0,
+        status: "ok",
+        created_at: "2027-01-12T00:00:00Z",
+      });
+      const post = db.getSensitivityBreakdown("acc-post-lh");
+      expect(post.low_tool_aware.api_cost_usd).toBeCloseTo(3.75, 2);
+      expect(post.uncapped_aa_high.api_cost_usd).toBeCloseTo(3.75, 2);
+
+      // Markdown format for formatUsageBreakdown + 5 new columns in formatExport
+      const md = formatUsageBreakdown(post, [], "md");
+      expect(md).toContain("| scenario | thinking_tok | eff_tok | api_cost |");
+      const csv = formatExport(db.getExportRows("acc-post-lh"), "csv");
+      for (const col of [
+        "cost_cache_write_usd",
+        "was_downgraded",
+        "context_overflow",
+        "thinking_low_tokens",
+        "thinking_high_tokens",
+      ]) {
+        expect(csv.split("\n")[0]).toContain(col);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  test("cross-process RR cursor, pool cooldowns, scoped clearPoolCooldown, and 10% banding", () => {
+    const db = new TelemetryDB(":memory:");
+    const httpClient = new GeminiHttpClient();
+    const bootstrap = new BootstrapCache(httpClient);
+    const accounts = [
+      { id: "pro-a", profile: "p1", user_index: 0, tier: "pro" as const, models: ["gemini-neon"], priority: 1 },
+      { id: "pro-b", profile: "p2", user_index: 0, tier: "pro" as const, models: ["gemini-neon"], priority: 2 },
+      { id: "pro-c", profile: "p3", user_index: 0, tier: "pro" as const, models: ["gemini-neon"], priority: 3 },
+    ];
+    const modelSpec = {
+      id: "gemini-neon-high-pool" as const,
+      name: "Gemini Neon Chat",
+      description: "Test",
+      interactionMode: "chat" as const,
+      defaultThinking: "high" as const,
+      tier: "pro" as const,
+      accountModel: "gemini-neon" as const,
+      observedBadge: "Neon" as const,
+    };
+
+    // Seed recent quota snapshots in DB: pro-a=11%, pro-b=18% (same 10% band), pro-c=25% (next band)
+    db.recordQuotaSnapshot({
+      account_id: "pro-a",
+      window_type: "5h",
+      used_percent: 11,
+      remaining_percent: 89,
+      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+      trigger_reason: "manual",
+    });
+    db.recordQuotaSnapshot({
+      account_id: "pro-b",
+      window_type: "5h",
+      used_percent: 18,
+      remaining_percent: 82,
+      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+      trigger_reason: "manual",
+    });
+    db.recordQuotaSnapshot({
+      account_id: "pro-c",
+      window_type: "5h",
+      used_percent: 25,
+      remaining_percent: 75,
+      resets_at: new Date(Date.now() + 3600_000).toISOString(),
+      trigger_reason: "manual",
+    });
+
+    const pool1 = new GeminiHttpPool(accounts, httpClient, bootstrap, defaultConfig().gemini_http, db);
+    const pool2 = new GeminiHttpPool(accounts, httpClient, bootstrap, defaultConfig().gemini_http, db);
+    try {
+      // Both pools seeded quotaCache from DB snapshots; pro-a & pro-b rotate in band 10 before pro-c (band 20)
+      const first = pool1.selectCandidates(modelSpec).map((a) => a.id);
+      const second = pool2.selectCandidates(modelSpec).map((a) => a.id);
+      expect(first[2]).toBe("pro-c");
+      expect(second[2]).toBe("pro-c");
+      expect(new Set([first[0], second[0]])).toEqual(new Set(["pro-a", "pro-b"]));
+
+      // Cooldown set in pool1 is visible in pool2
+      pool1.markRateLimited("pro-a", new Date(Date.now() + 60_000).toISOString());
+      expect(pool2.isCooledDown("pro-a")).toBe(true);
+
+      // Healthy quota poll clears rate_limit cooldown
+      pool2.updateQuotaCache("pro-a", {
+        isLimited: false,
+        tierCode: null,
+        rawJson: "{}",
+        windows: [
+          {
+            windowType: "5h",
+            windowCode: 1,
+            usedPercent: 10,
+            remainingPercent: 90,
+            remainingUnits: null,
+            totalUnits: null,
+            resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        ],
+      });
+      expect(pool1.isCooledDown("pro-a")).toBe(false);
+
+      // Non-rate_limit cooldown ('auth') must NOT be cleared by healthy quota poll
+      pool1.markAuthFailed("pro-b", 60_000);
+      pool2.updateQuotaCache("pro-b", {
+        isLimited: false,
+        tierCode: null,
+        rawJson: "{}",
+        windows: [
+          {
+            windowType: "5h",
+            windowCode: 1,
+            usedPercent: 10,
+            remainingPercent: 90,
+            remainingUnits: null,
+            totalUnits: null,
+            resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        ],
+      });
+      expect(pool2.isCooledDown("pro-b")).toBe(true);
+    } finally {
+      pool1.dispose();
+      pool2.dispose();
       db.close();
     }
   });

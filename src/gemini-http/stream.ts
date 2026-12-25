@@ -8,6 +8,7 @@ import type { SessionContext } from "../acp/session.ts";
 import {
   CONNECTOR_CACHE_PATH,
   logStderr,
+  TASK_STATE_CACHE_PATH,
   type AccountEntry,
   type AppConfig,
   type InteractionMode,
@@ -39,10 +40,10 @@ import {
 } from "./custom-mcp.ts";
 import { newPerfTrace, perfLog } from "../perf.ts";
 import type { GeminiHttpPool } from "./pool.ts";
-import { buildModelExtensionHeader, CLIENT_ID, patchCalibratedModelHeader } from "./rpc.ts";
+import { buildModelExtensionHeader, CLIENT_ID, isTransientSocketError, patchCalibratedModelHeader } from "./rpc.ts";
 import { getBotGuardSolver, type BotGuardSolver } from "./botguard.ts";
 import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "./markdown.ts";
-import { attachmentPayload, isUploadAuthError, uploadPath, type UploadedAttachment } from "./upload.ts";
+import { attachmentPayload, isUploadAuthError, uploadBuffer, uploadPath, type UploadedAttachment } from "./upload.ts";
 
 /**
  * Gemini Web's `processSession` inline form body rejects oversized prompts (~30-40K+ chars)
@@ -50,7 +51,7 @@ import { attachmentPayload, isUploadAuthError, uploadPath, type UploadedAttachme
  * Above this threshold we offload the full prompt context into an uploaded `.md` attachment,
  * which Gemini Web ingests cleanly into its 1M+ token context window.
  */
-export const MAX_INLINE_PROMPT_CHARS = 24_000;
+export const MAX_INLINE_PROMPT_CHARS = 30_000;
 
 const GEMINI_CANNED_ERROR_PATTERNS: readonly RegExp[] = [
   /^I seem to be encountering an error\.?\s*Can I try something else for you\??$/i,
@@ -72,12 +73,22 @@ export function offloadOversizedPrompt(
   userPrompt: string,
   maxChars = MAX_INLINE_PROMPT_CHARS,
 ): { inlinePrompt: string; tempFilePath: string } | null {
-  if (composedPrompt.length <= maxChars) return null;
+  const built = buildOffloadedPromptBuffer(composedPrompt, userPrompt, maxChars);
+  if (!built) return null;
   const dir = join(tmpdir(), "gemini-web-acp-prompt-offload");
   mkdirSync(dir, { recursive: true });
-  const tempFilePath = join(dir, `prompt-context-${Date.now()}-${randomBytes(4).toString("hex")}.md`);
-  writeFileSync(tempFilePath, composedPrompt, "utf8");
+  const tempFilePath = join(dir, built.fileName);
+  writeFileSync(tempFilePath, built.data);
+  return { inlinePrompt: built.inlinePrompt, tempFilePath };
+}
 
+export function buildOffloadedPromptBuffer(
+  composedPrompt: string,
+  userPrompt: string,
+  maxChars = MAX_INLINE_PROMPT_CHARS,
+): { inlinePrompt: string; fileName: string; data: Buffer } | null {
+  if (composedPrompt.length <= maxChars) return null;
+  const fileName = `prompt-context-${Date.now()}-${randomBytes(4).toString("hex")}.md`;
   const firstNewline = composedPrompt.indexOf("\n");
   const headerLine = firstNewline > 0 ? composedPrompt.slice(0, firstNewline).trim() : "";
   const userReqMatch = /<user_request>([\s\S]*?)<\/user_request>/i.exec(userPrompt);
@@ -86,10 +97,14 @@ export function offloadOversizedPrompt(
 
   const inlineParts = [
     headerLine,
-    `[Full prompt context (${composedPrompt.length} chars) was attached as "${basename(tempFilePath)}" to stay within Gemini Web's inline prompt limit. Read and follow the attached file completely before replying.]`,
+    `[Full prompt context (${composedPrompt.length} chars) was attached as "${fileName}" to stay within Gemini Web's inline prompt limit. Read and follow the attached file completely before replying.]`,
     clippedAsk ? `User request:\n${clippedAsk}` : "",
   ].filter(Boolean);
-  return { inlinePrompt: inlineParts.join("\n\n"), tempFilePath };
+  return {
+    inlinePrompt: inlineParts.join("\n\n"),
+    fileName,
+    data: Buffer.from(composedPrompt, "utf8"),
+  };
 }
 
 export const CHAT_MODE_PREAMBLE = [
@@ -126,10 +141,12 @@ export function isServedModelDowngrade(params: {
   if (params.servedHash === NEON_MODEL_ID) return true;
   return false;
 }
-const MAX_VISUAL_RELAYS = 2;
+const MAX_VISUAL_RELAYS = 4;
 const MAX_AUTO_CONFIRMS = 4;
 const NULL_APP_CACHE_TTL_MS = 30_000;
 const CONNECTOR_CACHE_SYNC_INTERVAL_MS = 5 * 60_000;
+const TASK_STATE_CACHE_TTL_MS = 30 * 24 * 60 * 60_000;
+const PREOPEN_STALE_MS = 5_000;
 
 interface ConnectorCacheEntry {
   app: CustomMcpApp;
@@ -141,6 +158,17 @@ interface ConnectorCacheEntry {
 interface ConnectorCacheFile {
   version: 1;
   accounts: Record<string, ConnectorCacheEntry>;
+}
+
+interface TaskStateCacheEntry {
+  taskOnboarded?: boolean;
+  taskTermsAccepted?: boolean;
+  updatedAt: number;
+}
+
+interface TaskStateCacheFile {
+  version: 1;
+  accounts: Record<string, TaskStateCacheEntry>;
 }
 const DEFAULT_RETRY_1061_DELAY_MS = 1_500;
 const DEFAULT_ARTIFACT_DOWNLOAD_TIMEOUT_MS = 60_000;
@@ -421,6 +449,8 @@ export interface ChannelTimeoutOptions {
   maxConsecutiveIdleTimeouts?: number;
   requestTimeoutMs?: number;
   retry1061DelayMs?: number;
+  connectorCachePath?: string;
+  taskStateCachePath?: string;
   botGuardSolver?: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm" | "prefetchToken">>;
 }
 
@@ -435,12 +465,15 @@ export class GeminiHttpDriver implements PromptExecutor {
   private readonly cursors = new Map<string, ConversationCursor>();
   private readonly appCache = new Map<string, { app: CustomMcpApp | null; cachedAt: number }>();
   private connectorDiskCache: ConnectorCacheFile | null = null;
+  private taskStateDiskCache: TaskStateCacheFile | null = null;
+  private readonly connectorCachePath: string;
+  private readonly taskStateCachePath: string;
 
   private loadConnectorDiskCache(): ConnectorCacheFile {
     if (this.connectorDiskCache) return this.connectorDiskCache;
     try {
-      if (existsSync(CONNECTOR_CACHE_PATH)) {
-        const parsed = JSON.parse(readFileSync(CONNECTOR_CACHE_PATH, "utf8")) as Partial<ConnectorCacheFile>;
+      if (existsSync(this.connectorCachePath)) {
+        const parsed = JSON.parse(readFileSync(this.connectorCachePath, "utf8")) as Partial<ConnectorCacheFile>;
         if (parsed && parsed.version === 1 && parsed.accounts && typeof parsed.accounts === "object") {
           this.connectorDiskCache = { version: 1, accounts: parsed.accounts as Record<string, ConnectorCacheEntry> };
           return this.connectorDiskCache;
@@ -460,8 +493,8 @@ export class GeminiHttpDriver implements PromptExecutor {
       // each other's per-account connector ids.
       const merged: ConnectorCacheFile = { version: 1, accounts: {} };
       try {
-        if (existsSync(CONNECTOR_CACHE_PATH)) {
-          const onDisk = JSON.parse(readFileSync(CONNECTOR_CACHE_PATH, "utf8")) as Partial<ConnectorCacheFile>;
+        if (existsSync(this.connectorCachePath)) {
+          const onDisk = JSON.parse(readFileSync(this.connectorCachePath, "utf8")) as Partial<ConnectorCacheFile>;
           if (onDisk?.version === 1 && onDisk.accounts && typeof onDisk.accounts === "object") {
             Object.assign(merged.accounts, onDisk.accounts);
           }
@@ -472,19 +505,134 @@ export class GeminiHttpDriver implements PromptExecutor {
       Object.assign(merged.accounts, this.connectorDiskCache.accounts);
       for (const key of removedKeys) delete merged.accounts[key];
       this.connectorDiskCache = merged;
-      mkdirSync(dirname(CONNECTOR_CACHE_PATH), { recursive: true });
-      const tmp = `${CONNECTOR_CACHE_PATH}.${process.pid}.tmp`;
+      mkdirSync(dirname(this.connectorCachePath), { recursive: true });
+      const tmp = `${this.connectorCachePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
       writeFileSync(tmp, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
-      renameSync(tmp, CONNECTOR_CACHE_PATH);
+      renameSync(tmp, this.connectorCachePath);
     } catch (err) {
       logStderr("gemini-http", `Connector cache write failed: ${String(err)}`);
     }
   }
+
+  private loadTaskStateDiskCache(): TaskStateCacheFile {
+    if (this.taskStateDiskCache) return this.taskStateDiskCache;
+    const now = Date.now();
+    const accounts: Record<string, TaskStateCacheEntry> = {};
+    try {
+      if (existsSync(this.taskStateCachePath)) {
+        const parsed = JSON.parse(readFileSync(this.taskStateCachePath, "utf8")) as Partial<TaskStateCacheFile>;
+        if (parsed && parsed.version === 1 && parsed.accounts && typeof parsed.accounts === "object") {
+          for (const [id, entry] of Object.entries(parsed.accounts)) {
+            if (
+              entry &&
+              typeof entry === "object" &&
+              typeof entry.updatedAt === "number" &&
+              now - entry.updatedAt < TASK_STATE_CACHE_TTL_MS
+            ) {
+              accounts[id] = {
+                ...(entry.taskOnboarded ? { taskOnboarded: true } : {}),
+                ...(entry.taskTermsAccepted ? { taskTermsAccepted: true } : {}),
+                updatedAt: entry.updatedAt,
+              };
+            }
+          }
+        }
+      }
+    } catch {
+      // corrupted cache falls through to empty state
+    }
+    this.taskStateDiskCache = { version: 1, accounts };
+    return this.taskStateDiskCache;
+  }
+
+  private saveTaskStateDiskCache(accountId: string, patch: { taskOnboarded?: boolean; taskTermsAccepted?: boolean }): void {
+    const now = Date.now();
+    const cache = this.loadTaskStateDiskCache();
+    const existing = cache.accounts[accountId];
+    cache.accounts[accountId] = {
+      ...(existing?.taskOnboarded || patch.taskOnboarded ? { taskOnboarded: true } : {}),
+      ...(existing?.taskTermsAccepted || patch.taskTermsAccepted ? { taskTermsAccepted: true } : {}),
+      updatedAt: now,
+    };
+    try {
+      // Merge with latest on-disk map so concurrent ACP processes never clobber each other.
+      const merged: TaskStateCacheFile = { version: 1, accounts: {} };
+      try {
+        if (existsSync(this.taskStateCachePath)) {
+          const onDisk = JSON.parse(readFileSync(this.taskStateCachePath, "utf8")) as Partial<TaskStateCacheFile>;
+          if (onDisk?.version === 1 && onDisk.accounts && typeof onDisk.accounts === "object") {
+            for (const [id, entry] of Object.entries(onDisk.accounts)) {
+              if (
+                entry &&
+                typeof entry === "object" &&
+                typeof entry.updatedAt === "number" &&
+                now - entry.updatedAt < TASK_STATE_CACHE_TTL_MS
+              ) {
+                merged.accounts[id] = entry;
+              }
+            }
+          }
+        }
+      } catch {
+        // replace unreadable file with current in-memory state
+      }
+      for (const [id, entry] of Object.entries(cache.accounts)) {
+        const diskEntry = merged.accounts[id];
+        if (diskEntry) {
+          merged.accounts[id] = {
+            ...(diskEntry.taskOnboarded || entry.taskOnboarded ? { taskOnboarded: true } : {}),
+            ...(diskEntry.taskTermsAccepted || entry.taskTermsAccepted ? { taskTermsAccepted: true } : {}),
+            updatedAt: Math.max(diskEntry.updatedAt, entry.updatedAt),
+          };
+        } else {
+          merged.accounts[id] = entry;
+        }
+      }
+      this.taskStateDiskCache = merged;
+      mkdirSync(dirname(this.taskStateCachePath), { recursive: true });
+      const tmp = `${this.taskStateCachePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      writeFileSync(tmp, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+      renameSync(tmp, this.taskStateCachePath);
+    } catch (err) {
+      logStderr("gemini-http", `Task state cache write failed: ${String(err)}`);
+    }
+  }
+
+  private isTaskOnboarded(accountId: string): boolean {
+    if (this.taskOnboarded.get(accountId)) return true;
+    const entry = this.loadTaskStateDiskCache().accounts[accountId];
+    if (entry?.taskOnboarded) {
+      this.taskOnboarded.set(accountId, true);
+      return true;
+    }
+    return false;
+  }
+
+  private isTaskTermsAccepted(accountId: string): boolean {
+    if (this.taskTermsAccepted.has(accountId)) return true;
+    const entry = this.loadTaskStateDiskCache().accounts[accountId];
+    if (entry?.taskTermsAccepted) {
+      this.taskTermsAccepted.add(accountId);
+      return true;
+    }
+    return false;
+  }
+
+  private markTaskOnboarded(accountId: string): void {
+    this.taskOnboarded.set(accountId, true);
+    this.saveTaskStateDiskCache(accountId, { taskOnboarded: true });
+  }
+
+  private markTaskTermsAccepted(accountId: string): void {
+    this.taskTermsAccepted.add(accountId);
+    this.saveTaskStateDiskCache(accountId, { taskTermsAccepted: true });
+  }
+
   private readonly taskOnboarded = new Map<string, boolean>();
   private readonly taskTermsAccepted = new Set<string>();
   private readonly activeRounds = new Map<string, ActiveRoundHandle>();
   private readonly fallbackDriver: ArdiaFallbackDriver | null;
-  private readonly channelOptions: Omit<ChannelTimeoutOptions, "botGuardSolver">;
+  private readonly channelOptions: Omit<ChannelTimeoutOptions, "botGuardSolver" | "connectorCachePath" | "taskStateCachePath">;
   private readonly botGuardSolver: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm" | "prefetchToken">>;
   private calibration: DevmodeCalibration | null;
 
@@ -496,8 +644,10 @@ export class GeminiHttpDriver implements PromptExecutor {
     private readonly telemetry?: TelemetryDB,
     channelOptions?: ChannelTimeoutOptions,
   ) {
-    const { botGuardSolver, ...restChannelOptions } = channelOptions ?? {};
+    const { botGuardSolver, connectorCachePath, taskStateCachePath, ...restChannelOptions } = channelOptions ?? {};
     this.channelOptions = restChannelOptions;
+    this.connectorCachePath = connectorCachePath ?? CONNECTOR_CACHE_PATH;
+    this.taskStateCachePath = taskStateCachePath ?? TASK_STATE_CACHE_PATH;
     this.botGuardSolver = botGuardSolver ?? getBotGuardSolver();
     this.calibration = loadCalibration(config.gemini_http.calibration_path);
     this.fallbackDriver = config.gemini_http.fallback_enabled
@@ -593,7 +743,16 @@ export class GeminiHttpDriver implements PromptExecutor {
     });
   }
 
-  private async resolveCustomApp(account: AccountEntry): Promise<CustomMcpApp | null> {
+  async prewarmCustomApp(account: AccountEntry): Promise<void> {
+    try {
+      const wiz = await this.bootstrap.get(account);
+      await this.resolveCustomApp(account, wiz);
+    } catch (err) {
+      logStderr("gemini-http", `prewarmCustomApp failed for ${account.id}: ${String(err)}`);
+    }
+  }
+
+  private async resolveCustomApp(account: AccountEntry, wiz?: WizGlobalData): Promise<CustomMcpApp | null> {
     const cached = this.appCache.get(account.id);
     if (cached && (cached.app !== null || Date.now() - cached.cachedAt < NULL_APP_CACHE_TTL_MS)) {
       perfLog("connector_cache", { account_id: account.id, hit: true, source: "memory" });
@@ -606,24 +765,39 @@ export class GeminiHttpDriver implements PromptExecutor {
     if (saved && saved.mention === mention && saved.publicUrl === publicUrl) {
       perfLog("connector_cache", { account_id: account.id, hit: true, source: "disk" });
       this.appCache.set(account.id, { app: saved.app, cachedAt: Date.now() });
-      this.syncConnectorCacheInBackground(account, mention, publicUrl, saved.app, saved.syncedAt);
+      this.syncConnectorCacheInBackground(account, mention, publicUrl, saved.app, saved.syncedAt, wiz);
       return saved.app;
     }
     perfLog("connector_cache", { account_id: account.id, hit: false, source: "discovery" });
     try {
-      const apps = await listCustomMcpApps(this.client, this.bootstrap, account);
+      const apps = await listCustomMcpApps(this.client, this.bootstrap, account, wiz);
       const app = selectCustomMcpApp(apps, mention, undefined, undefined, publicUrl);
-      if (app && this.config.gemini_http.auto_allow_devmode_tools) {
-        try {
-          await allowCustomMcpTools(this.client, this.bootstrap, account, app.id);
-        } catch (err) {
-          logStderr("gemini-http", `Custom MCP permission sync failed for ${account.id}: ${String(err)}`);
-        }
-      }
       this.appCache.set(account.id, { app, cachedAt: Date.now() });
       if (app) {
         disk.accounts[account.id] = { app, mention, publicUrl, syncedAt: Date.now() };
         this.saveConnectorDiskCache();
+        if (this.config.gemini_http.auto_allow_devmode_tools) {
+          // Run permission sync concurrently in the background so Turn 1 never stalls on it.
+          const permsStartedAt = performance.now();
+          void allowCustomMcpTools(this.client, this.bootstrap, account, app.id, wiz).then(
+            (allowed) => {
+              perfLog("custom_app_perms_bg", {
+                account_id: account.id,
+                allowed,
+                elapsed_ms: Math.round(performance.now() - permsStartedAt),
+                ok: true,
+              });
+            },
+            (err) => {
+              perfLog("custom_app_perms_bg", {
+                account_id: account.id,
+                elapsed_ms: Math.round(performance.now() - permsStartedAt),
+                ok: false,
+              });
+              logStderr("gemini-http", `Custom MCP permission sync failed for ${account.id}: ${String(err)}`);
+            },
+          );
+        }
       } else {
         delete disk.accounts[account.id];
         this.saveConnectorDiskCache([account.id]);
@@ -646,18 +820,19 @@ export class GeminiHttpDriver implements PromptExecutor {
     publicUrl: string,
     cachedApp: CustomMcpApp,
     lastSyncedAt: number,
+    wiz?: WizGlobalData,
   ): void {
     if (Date.now() - lastSyncedAt < CONNECTOR_CACHE_SYNC_INTERVAL_MS) return;
     void (async () => {
       try {
-        const apps = await listCustomMcpApps(this.client, this.bootstrap, account);
+        const apps = await listCustomMcpApps(this.client, this.bootstrap, account, wiz);
         const app = selectCustomMcpApp(apps, mention, undefined, undefined, publicUrl);
         if (!app) return;
         if (app.id !== cachedApp.id) {
           this.appCache.set(account.id, { app, cachedAt: Date.now() });
         }
         if (this.config.gemini_http.auto_allow_devmode_tools) {
-          await allowCustomMcpTools(this.client, this.bootstrap, account, app.id);
+          await allowCustomMcpTools(this.client, this.bootstrap, account, app.id, wiz);
         }
         const disk = this.loadConnectorDiskCache();
         disk.accounts[account.id] = { app, mention, publicUrl, syncedAt: Date.now() };
@@ -845,8 +1020,6 @@ export class GeminiHttpDriver implements PromptExecutor {
       perfTrace.mark(label, extra);
       if (timingEnabled) logStderr("timing", `${session.sessionId} ${label} +${Math.round(performance.now() - turnStartedAt)}ms`);
     };
-    let start5hUsed: number | null = this.pool.getCachedQuota(account.id)?.fiveHourUsedPct ?? null;
-    let startWeeklyUsed: number | null = this.pool.getCachedQuota(account.id)?.weeklyUsedPct ?? null;
     const usageProbe = this.config.telemetry.capture_usage_on_session_start && !session.hasSentFirstTurn
       ? this.pool.captureAccountUsage(account, "session_start")
       : Promise.resolve(null);
@@ -861,17 +1034,7 @@ export class GeminiHttpDriver implements PromptExecutor {
     let wiz: WizGlobalData;
     try {
       // Do not block Turn 1 on the jSf9Qc quota probe; capture it concurrently in the background.
-      void usageProbe.then(
-        (startSnap) => {
-          if (startSnap?.fiveHourUsedPct !== null && startSnap?.fiveHourUsedPct !== undefined) {
-            start5hUsed = startSnap.fiveHourUsedPct;
-          }
-          if (startSnap?.weeklyUsedPct !== null && startSnap?.weeklyUsedPct !== undefined) {
-            startWeeklyUsed = startSnap.weeklyUsedPct;
-          }
-        },
-        () => {},
-      );
+      void usageProbe.catch(() => {});
       wiz = await this.bootstrap.get(account);
       mark("bootstrap");
     } catch (err) {
@@ -950,17 +1113,15 @@ export class GeminiHttpDriver implements PromptExecutor {
     const userAttachmentPaths = [...(params.imagePaths ?? []), ...(params.docPaths ?? [])];
     const willOffload = composedPrompt.length > MAX_INLINE_PROMPT_CHARS;
     const attachmentPaths = userAttachmentPaths.slice(0, willOffload ? 9 : 10);
-    let offloadedPromptFile: string | null = null;
+    let offloadedPromptBuffer: { inlinePrompt: string; fileName: string; data: Buffer } | null = null;
     if (willOffload) {
-      const offloaded = offloadOversizedPrompt(composedPrompt, params.promptText);
-      if (offloaded) {
+      offloadedPromptBuffer = buildOffloadedPromptBuffer(composedPrompt, params.promptText);
+      if (offloadedPromptBuffer) {
         logStderr(
           "gemini-http",
-          `Offloaded oversized inline prompt (${composedPrompt.length} chars) to attachment ${basename(offloaded.tempFilePath)}`,
+          `Offloaded oversized inline prompt (${composedPrompt.length} chars) to in-memory attachment ${offloadedPromptBuffer.fileName}`,
         );
-        composedPrompt = offloaded.inlinePrompt;
-        offloadedPromptFile = offloaded.tempFilePath;
-        attachmentPaths.push(offloaded.tempFilePath);
+        composedPrompt = offloadedPromptBuffer.inlinePrompt;
       }
     }
     const modelHash = this.modelHashFor(session);
@@ -990,7 +1151,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         ...this.channelOptions,
       });
       const openPromise = channel.open(signal);
-      void openPromise.catch(() => {});
+      void openPromise.then(() => mark("channel-open-ready"), () => {});
       return { channel, openPromise, requestId: firstRoundRequestId };
     })();
     const cleanupPreopenedChannel = () => {
@@ -1003,63 +1164,108 @@ export class GeminiHttpDriver implements PromptExecutor {
     const taskMode = session.interactionMode === "task";
     let customApp: CustomMcpApp | null = null;
     let uploadedAttachments: { ok: true; list: UploadedAttachment[] } | { ok: false; err: unknown };
-    try {
-      const uploadTask = attachmentPaths.length > 0
-        ? Promise.all(
-            attachmentPaths.map((filePath) =>
-              uploadPath({
-                client: this.client,
-                bootstrap: this.bootstrap,
-                wiz,
-                account,
-                modelHeaderJson,
-                filePath,
-                signal,
-                onWizRefreshed: (nextWiz) => {
-                  wiz = nextWiz;
-                },
-              }),
-            ),
-          ).then(
-            (list) => {
-              mark("upload", { count: list.length });
-              return { ok: true as const, list };
-            },
-            (err) => {
-              mark("upload", { count: attachmentPaths.length, error: true });
-              return { ok: false as const, err };
-            },
-          )
-        : Promise.resolve<{ ok: true; list: UploadedAttachment[] }>({ ok: true, list: [] });
-      const customAppTask = this.resolveCustomApp(account).then((app) => {
-        mark("custom-app", { found: Boolean(app) });
-        return app;
-      });
-      const onboardTask =
-        taskMode && !this.taskOnboarded.get(account.id)
-          ? onboardTaskMode({
+    let uploadElapsedMs = 0;
+    const uploadPromises: Array<Promise<UploadedAttachment>> = attachmentPaths.map((filePath) =>
+      uploadPath({
+        client: this.client,
+        bootstrap: this.bootstrap,
+        wiz,
+        account,
+        modelHeaderJson,
+        filePath,
+        signal,
+        onWizRefreshed: (nextWiz) => {
+          wiz = nextWiz;
+          cleanupPreopenedChannel();
+        },
+      }),
+    );
+    if (offloadedPromptBuffer) {
+      uploadPromises.push(
+        uploadBuffer({
+          client: this.client,
+          bootstrap: this.bootstrap,
+          wiz,
+          account,
+          modelHeaderJson,
+          data: offloadedPromptBuffer.data,
+          fileName: offloadedPromptBuffer.fileName,
+          mimeType: "text/markdown",
+          signal,
+          onWizRefreshed: (nextWiz) => {
+            wiz = nextWiz;
+            cleanupPreopenedChannel();
+          },
+        }),
+      );
+    }
+    const uploadStartedAt = performance.now();
+    const uploadTask = uploadPromises.length > 0
+      ? Promise.all(uploadPromises).then(
+          (list) => {
+            uploadElapsedMs = Math.round(performance.now() - uploadStartedAt);
+            mark("upload", { count: list.length });
+            return { ok: true as const, list };
+          },
+          (err) => {
+            uploadElapsedMs = Math.round(performance.now() - uploadStartedAt);
+            mark("upload", { count: uploadPromises.length, error: true });
+            return { ok: false as const, err };
+          },
+        )
+      : Promise.resolve<{ ok: true; list: UploadedAttachment[] }>({ ok: true, list: [] });
+    const customAppTask = this.resolveCustomApp(account, wiz).then((app) => {
+      mark("custom-app", { found: Boolean(app) });
+      return app;
+    });
+    const onboardTask =
+      taskMode && !this.isTaskOnboarded(account.id)
+        ? onboardTaskMode({
+            client: this.client,
+            bootstrap: this.bootstrap,
+            account,
+            preferencesDone: false,
+            wiz,
+          })
+            .then(() => {
+              this.markTaskOnboarded(account.id);
+              mark("task-onboard");
+            })
+            .catch((err) => {
+              logStderr("gemini-http", `Task mode onboarding failed on ${account.id}: ${String(err)}`);
+            })
+        : Promise.resolve();
+    // For first-time accounts (cache miss), await acceptTaskTerms (UVb0T) in parallel
+    // with upload/customApp/onboard so Turn-1 never races ahead of terms acceptance.
+    const termsTask =
+      taskMode && wiz.termsToken && !this.isTaskTermsAccepted(account.id)
+        ? (() => {
+            const termsStartedAt = performance.now();
+            return acceptTaskTerms({
               client: this.client,
               bootstrap: this.bootstrap,
               account,
-              preferencesDone: false,
+              language: wiz.hl || "en",
+              termsToken: wiz.termsToken,
+              wiz,
             })
               .then(() => {
-                this.taskOnboarded.set(account.id, true);
-                mark("task-onboard");
+                this.markTaskTermsAccepted(account.id);
+                mark("task-terms", { elapsed_ms: Math.round(performance.now() - termsStartedAt) });
               })
               .catch((err) => {
-                logStderr("gemini-http", `Task mode onboarding failed on ${account.id}: ${String(err)}`);
-              })
-          : Promise.resolve();
-      [customApp, uploadedAttachments] = await Promise.all([customAppTask, uploadTask, onboardTask]);
-    } finally {
-      if (offloadedPromptFile) {
-        try {
-          unlinkSync(offloadedPromptFile);
-        } catch {
-          // Best-effort temp cleanup.
-        }
-      }
+                logStderr("gemini-http", `Task terms acceptance failed on ${account.id}: ${String(err)}`);
+              });
+          })()
+        : Promise.resolve();
+    [customApp, uploadedAttachments] = await Promise.all([customAppTask, uploadTask, onboardTask, termsTask]);
+    if (uploadElapsedMs > PREOPEN_STALE_MS && preopenedChannel) {
+      logStderr(
+        "gemini-http",
+        `Upload took ${uploadElapsedMs}ms (>${PREOPEN_STALE_MS}ms); discarding stale preopened channel on ${account.id}`,
+      );
+      mark("preopen-discarded", { upload_ms: uploadElapsedMs });
+      cleanupPreopenedChannel();
     }
     if (!uploadedAttachments.ok) {
       cleanupPreopenedChannel();
@@ -1113,13 +1319,12 @@ export class GeminiHttpDriver implements PromptExecutor {
           needsConfirm?: boolean;
           confirmMessage?: string | null;
         }
-      | { ok: false; result: PromptTurnResult; emittedAnswerText?: boolean };
+      | { ok: false; result: PromptTurnResult; emittedAnswerText?: boolean; error?: unknown };
 
     const runRound = async (roundOpts: {
       prompt: string;
       startCursor: ConversationCursor | null;
       roundAttachments: UploadedAttachment[];
-      acceptTerms: boolean;
       isRelay: boolean;
     }): Promise<RoundOutcome> => {
       const reused = preopenedChannel;
@@ -1382,21 +1587,6 @@ export class GeminiHttpDriver implements PromptExecutor {
         await channel.send([configMessage, inputMessage], signal);
         mark("channel-send");
 
-        if (roundOpts.acceptTerms && wiz.termsToken && !this.taskTermsAccepted.has(account.id)) {
-          try {
-            await acceptTaskTerms({
-              client: this.client,
-              bootstrap: this.bootstrap,
-              account,
-              language: wiz.hl || "en",
-              termsToken: wiz.termsToken,
-            });
-            this.taskTermsAccepted.add(account.id);
-          } catch (err) {
-            logStderr("gemini-http", `Task terms acceptance failed on ${account.id}: ${String(err)}`);
-          }
-        }
-
         let finished = false;
         await channel.readRecords(async (record: ChannelRecord) => {
           if (finished || abortStreamEarly) return false;
@@ -1521,6 +1711,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         return {
           ok: false,
           emittedAnswerText: hasEmittedAnswerText,
+          error: err,
           result: {
             text: combinedText() || errMsg,
             accountId: account.id,
@@ -1817,11 +2008,11 @@ export class GeminiHttpDriver implements PromptExecutor {
     let authRetried = false;
     let expiredChatRetried = false;
     let bard1061Retried = false;
+    let socketRetried = false;
     const runRoundWithAutoConfirm = async (roundOpts: {
       prompt: string;
       startCursor: ConversationCursor | null;
       roundAttachments: UploadedAttachment[];
-      acceptTerms: boolean;
       isRelay: boolean;
     }): Promise<(PromptTurnResult & { nonRetryable?: boolean }) | null> => {
       let currentOpts = roundOpts;
@@ -1886,6 +2077,34 @@ export class GeminiHttpDriver implements PromptExecutor {
           }
           if (/HTTP (?:401|403)|signed out \(status 16\)|Authentication rejected/i.test(errStr)) {
             this.pool.markAuthFailed(account.id);
+          }
+
+          // On pre-send transient socket errors (before any frames were sent/yielded), retry once after 150ms.
+          if (
+            !socketRetried &&
+            !signal.aborted &&
+            !outcome.emittedAnswerText &&
+            !outcome.result.submittedToGemini &&
+            isTransientSocketError(outcome.error ?? outcome.result.errorMessage)
+          ) {
+            socketRetried = true;
+            logStderr("gemini-http", `Transient socket error on ${account.id} before send — retrying once`);
+            const slept = await sleepWithAbort(150, signal);
+            if (!slept) {
+              return withFollowUpFlag({
+                text: accumulatedText,
+                accountId: account.id,
+                accountTier: account.tier,
+                status: "cancelled",
+                driver: "http_utls",
+                conversationUrl: latestCursor?.cid
+                  ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+                  : session.conversationUrl,
+                cursorRid: latestCursor?.rid || null,
+                cursorRcid: latestCursor?.rcid || null,
+              });
+            }
+            continue;
           }
 
           // On Bard error 1061 (transient concurrent/rejected generation), retry once after a short backoff
@@ -1954,23 +2173,26 @@ export class GeminiHttpDriver implements PromptExecutor {
             });
             let recoveryAttachments = currentOpts.roundAttachments;
             if (freshPrompt.length > MAX_INLINE_PROMPT_CHARS) {
-              const offloaded = offloadOversizedPrompt(freshPrompt, params.promptText);
+              const offloaded = buildOffloadedPromptBuffer(freshPrompt, params.promptText);
               if (offloaded) {
                 logStderr(
                   "gemini-http",
-                  `Offloaded oversized 1097 recovery prompt (${freshPrompt.length} chars) to attachment ${basename(offloaded.tempFilePath)}`,
+                  `Offloaded oversized 1097 recovery prompt (${freshPrompt.length} chars) to in-memory attachment ${offloaded.fileName}`,
                 );
                 try {
-                  const uploadedOffload = await uploadPath({
+                  const uploadedOffload = await uploadBuffer({
                     client: this.client,
                     bootstrap: this.bootstrap,
                     wiz,
                     account,
                     modelHeaderJson: this.modelHeaderJson(account, session, wiz),
-                    filePath: offloaded.tempFilePath,
+                    data: offloaded.data,
+                    fileName: offloaded.fileName,
+                    mimeType: "text/markdown",
                     signal,
                     onWizRefreshed: (nextWiz) => {
                       wiz = nextWiz;
+                      cleanupPreopenedChannel();
                     },
                   });
                   freshPrompt = offloaded.inlinePrompt;
@@ -1997,12 +2219,6 @@ export class GeminiHttpDriver implements PromptExecutor {
                     driver: "http_utls",
                     errorMessage: msg,
                   });
-                } finally {
-                  try {
-                    unlinkSync(offloaded.tempFilePath);
-                  } catch {
-                    // Best-effort temp cleanup.
-                  }
                 }
               }
             }
@@ -2039,7 +2255,6 @@ export class GeminiHttpDriver implements PromptExecutor {
             prompt: "Allow",
             startCursor: latestCursor,
             roundAttachments: [],
-            acceptTerms: false,
             isRelay: true,
           };
           continue;
@@ -2076,7 +2291,6 @@ export class GeminiHttpDriver implements PromptExecutor {
       prompt: composedPrompt,
       startCursor: latestCursor,
       roundAttachments: attachments,
-      acceptTerms: Boolean(taskMode && this.taskOnboarded.get(account.id)),
       isRelay: false,
     });
     if (firstFailure) {
@@ -2098,7 +2312,12 @@ export class GeminiHttpDriver implements PromptExecutor {
       cursorRcid: latestCursor?.rcid || null,
     });
 
+    const setVisualRelaysRemaining = (remaining: number) => {
+      (session as { setVisualRelaysRemaining?: (n: number) => void }).setVisualRelaysRemaining?.(remaining);
+    };
+
     for (let relayRound = 0; relayRound < MAX_VISUAL_RELAYS; relayRound += 1) {
+      setVisualRelaysRemaining(MAX_VISUAL_RELAYS - relayRound);
       if (signal.aborted) {
         drainAndUnlinkToolImages();
         return cancelledResult();
@@ -2131,6 +2350,7 @@ export class GeminiHttpDriver implements PromptExecutor {
               signal,
               onWizRefreshed: (nextWiz) => {
                 wiz = nextWiz;
+                cleanupPreopenedChannel();
               },
             }),
           ),
@@ -2141,6 +2361,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
         const uploaded: UploadedAttachment[] = [];
         let firstAuthErr: unknown = null;
+        let firstNonAuthErr: unknown = null;
         for (const item of settled) {
           if (item.status === "fulfilled") {
             uploaded.push(item.value);
@@ -2148,9 +2369,12 @@ export class GeminiHttpDriver implements PromptExecutor {
             logStderr("gemini-http", `Tool image relay upload failed on ${account.id}: ${String(item.reason)}`);
             if (!firstAuthErr && isUploadAuthError(item.reason)) {
               firstAuthErr = item.reason;
+            } else if (!firstNonAuthErr) {
+              firstNonAuthErr = item.reason;
             }
           }
         }
+        const toolNames = [...new Set(existing.map((img) => img.toolName).filter(Boolean))].join(", ") || "tool";
         if (uploaded.length === 0) {
           if (firstAuthErr) {
             this.pool.markAuthFailed(account.id);
@@ -2172,10 +2396,29 @@ export class GeminiHttpDriver implements PromptExecutor {
               errorMessage: msg,
             };
           }
+          const errDetail = firstNonAuthErr instanceof Error
+            ? firstNonAuthErr.message
+            : String(firstNonAuthErr ?? "unknown upload error");
+          let recoveryPrompt =
+            `[acp_session_id=${session.sessionId}]\n\n` +
+            `Visual image relay upload failed for ${toolNames}: ${errDetail}. ` +
+            `The image(s) could not be attached. Finish answering the user's request directly without waiting for the attached image, and briefly note that visual inspection was unavailable.`;
+          if (customApp) {
+            recoveryPrompt = customMcpPromptPrefix(customApp.name, recoveryPrompt);
+          }
+          const recoveryFailure = await runRoundWithAutoConfirm({
+            prompt: recoveryPrompt,
+            startCursor: latestCursor,
+            roundAttachments: [],
+            isRelay: true,
+          });
+          if (recoveryFailure) {
+            drainAndUnlinkToolImages();
+            return { ...recoveryFailure, nonRetryable: true };
+          }
           break;
         }
 
-        const toolNames = [...new Set(existing.map((img) => img.toolName).filter(Boolean))].join(", ") || "tool";
         let relayPrompt =
           `[acp_session_id=${session.sessionId}]\n\n` +
           `The ${uploaded.length} tool-returned image(s) from ${toolNames} are now attached visually. ` +
@@ -2188,7 +2431,6 @@ export class GeminiHttpDriver implements PromptExecutor {
           prompt: relayPrompt,
           startCursor: latestCursor,
           roundAttachments: uploaded,
-          acceptTerms: false,
           isRelay: true,
         });
         if (relayFailure) {
@@ -2211,29 +2453,23 @@ export class GeminiHttpDriver implements PromptExecutor {
       return cancelledResult();
     }
 
-    const endUsageTask = this.config.telemetry.capture_usage_on_session_end
-      ? this.pool.captureAccountUsage(account, "session_end")
-      : Promise.resolve(null);
-    const [artifacts, endSnap] = await Promise.all([
-      this.downloadArtifacts(account, session.cwd, [...collectedMedia], signal),
-      endUsageTask,
-    ]);
-    let usageDeltaPct: number | null = null;
-    if (
-      start5hUsed !== null &&
-      endSnap?.fiveHourUsedPct !== null &&
-      endSnap?.fiveHourUsedPct !== undefined
-    ) {
-      usageDeltaPct = Number((endSnap.fiveHourUsedPct - start5hUsed).toFixed(2));
+    if (this.config.telemetry.capture_usage_on_session_end) {
+      const endUsageStartedAt = performance.now();
+      void this.pool
+        .captureAccountUsage(account, "session_end")
+        .then(() => {
+          perfLog("session_end_usage", {
+            account_id: account.id,
+            session_id: session.sessionId,
+            elapsed_ms: Math.round(performance.now() - endUsageStartedAt),
+            ok: true,
+          });
+        })
+        .catch(() => {});
     }
-    let usageWeeklyDeltaPct: number | null = null;
-    if (
-      startWeeklyUsed !== null &&
-      endSnap?.weeklyUsedPct !== null &&
-      endSnap?.weeklyUsedPct !== undefined
-    ) {
-      usageWeeklyDeltaPct = Number((endSnap.weeklyUsedPct - startWeeklyUsed).toFixed(2));
-    }
+    const artifacts = await this.downloadArtifacts(account, session.cwd, [...collectedMedia], signal);
+    const usageDeltaPct: number | null = null;
+    const usageWeeklyDeltaPct: number | null = null;
 
     mark("turn_complete", {
       total_ms: Math.round(performance.now() - turnStartedAt),
@@ -2284,7 +2520,10 @@ export class GeminiHttpDriver implements PromptExecutor {
           method: "GET",
           signal: controller.signal,
         });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          res.body?.cancel().catch(() => {});
+          continue;
+        }
         const ct = (res.headers.get("content-type") ?? "").toLowerCase();
         const rawUrlExt = extname(new URL(mediaUrl).pathname).toLowerCase();
         const urlExt = ALLOWED_ARTIFACT_EXTS.has(rawUrlExt) ? rawUrlExt : "";

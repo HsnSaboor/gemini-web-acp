@@ -237,11 +237,12 @@ describe("Track 2 S-tier audit regressions", () => {
       await acp.handleMessage({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: dir } });
       const sid = (out.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
 
-      // Set title, then clear it with "" -> SQLite must store null
+      // Set title, then empty/whitespace title must reject with -32602 and preserve existing title
       await acp.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/set_title", params: { sessionId: sid, title: "Initial Title" } });
       expect(db.getSession(sid)?.title).toBe("Initial Title");
-      await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/set_title", params: { sessionId: sid, title: "" } });
-      expect(db.getSession(sid)?.title).toBeNull();
+      await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/set_title", params: { sessionId: sid, title: "   " } });
+      expect((out.find((m) => m.id === 3) as { error?: { code: number } })?.error?.code).toBe(-32602);
+      expect(db.getSession(sid)?.title).toBe("Initial Title");
 
       // Invalid /model, /mode, /thinking must NOT mutate state
       const beforeModel = acp.getSession(sid)!.model.id;

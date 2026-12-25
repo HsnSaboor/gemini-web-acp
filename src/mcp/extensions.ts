@@ -1,10 +1,10 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { logStderr } from "../config.ts";
-import { redactSecrets } from "./guard.ts";
-import { normalizeContentBlocks, textResult, type McpToolEntry, type ToolExecContext } from "./pi-bridge.ts";
+import { normalizeContentBlocks, redactSecrets, textResult, type McpToolEntry, type ToolExecContext } from "./result-utils.ts";
 
 interface PiExtensionToolShape {
   name?: string;
@@ -29,7 +29,7 @@ function adaptExtensionTool(raw: PiExtensionToolShape): McpToolEntry | null {
     destructive: Boolean(raw.destructive),
     async execute(args, ctx) {
       const out = raw.execute
-        ? await raw.execute(`ext-${Date.now()}`, args, ctx.signal, ctx)
+        ? await raw.execute(`ext-${Date.now()}-${randomBytes(4).toString("hex")}`, args, ctx.signal, ctx)
         : await raw.run!(args, ctx);
       if (out && typeof out === "object" && "content" in out && Array.isArray((out as { content: unknown }).content)) {
         return normalizeContentBlocks(out);

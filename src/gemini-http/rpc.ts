@@ -333,6 +333,19 @@ export function parseWarningsPayload(rawInnerJson: string): string[] {
   return out;
 }
 
+export function isTransientSocketError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof Error && err.name === "AbortError") return false;
+  const code =
+    typeof err === "object" && err !== null && "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : "";
+  if (code === "ECONNRESET" || code === "EPIPE" || code === "ETIMEDOUT") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/\babort(?:ed)?\b/i.test(msg)) return false;
+  return /ECONNRESET|EPIPE|ETIMEDOUT|socket hang up|socket connection was closed|fetch failed/i.test(msg);
+}
+
 let reqIdCounter = Math.floor(100_000 + Math.random() * 800_000);
 
 export function nextReqId(): number {
@@ -387,7 +400,15 @@ export async function callBatchExecute(params: {
   };
 
   let wiz = params.wiz ?? (await params.bootstrap.get(params.account));
-  let { res, text } = await executeOnce(wiz);
+  let res: Response;
+  let text: string;
+  try {
+    ({ res, text } = await executeOnce(wiz));
+  } catch (err) {
+    if (!isTransientSocketError(err)) throw err;
+    await new Promise((r) => setTimeout(r, 150));
+    ({ res, text } = await executeOnce(wiz));
+  }
 
   // Refresh stale cookies + SNlM0e/f.sid/bl on 401/403 (when caller didn't pin wiz), or retry once on transient 502/503/504.
   if (!res.ok && (res.status === 401 || res.status === 403) && !params.wiz) {

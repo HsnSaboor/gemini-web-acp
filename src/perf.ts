@@ -1,10 +1,12 @@
-import { appendFile, mkdirSync } from "node:fs";
+import { appendFile, mkdirSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-const DEFAULT_PERF_LOG_PATH = join(homedir(), ".local", "share", "gemini-web-acp", "perf.jsonl");
+export const DEFAULT_PERF_LOG_PATH = join(homedir(), ".local", "share", "gemini-web-acp", "perf.jsonl");
+const MAX_PERF_LOG_BYTES = 5 * 1024 * 1024;
+const ROTATE_CHECK_INTERVAL = 100;
 
-function resolvePerfLogPath(): string | null {
+export function resolvePerfLogPath(): string | null {
   const explicit = process.env.GEMINI_WEB_ACP_PERF_LOG?.trim();
   if (explicit) return explicit;
   // Never pollute the live perf log when running under `bun test`.
@@ -19,6 +21,20 @@ function resolvePerfLogPath(): string | null {
 }
 
 let dirReadyFor: string | null = null;
+let writeCount = 0;
+
+export function maybeRotatePerfLog(path: string, maxBytes = MAX_PERF_LOG_BYTES): boolean {
+  try {
+    const st = statSync(path);
+    if (st.size >= maxBytes) {
+      renameSync(path, `${path}.1`);
+      return true;
+    }
+  } catch {
+    // ignore missing file or rotation errors
+  }
+  return false;
+}
 
 /**
  * Appends one structured performance event to the local JSONL perf log asynchronously.
@@ -31,6 +47,10 @@ export function perfLog(kind: string, data: Record<string, unknown> = {}): void 
     if (dirReadyFor !== path) {
       mkdirSync(dirname(path), { recursive: true });
       dirReadyFor = path;
+    }
+    writeCount += 1;
+    if (writeCount % ROTATE_CHECK_INTERVAL === 0) {
+      maybeRotatePerfLog(path);
     }
     const event = {
       ts: new Date().toISOString(),

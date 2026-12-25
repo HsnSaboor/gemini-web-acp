@@ -2,8 +2,8 @@ import { basename, isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
 import pkg from "../../package.json" with { type: "json" };
 import {
+  isKnownModelId,
   loadAccounts,
-  MODEL_SPEC_BY_ID,
   MODEL_SPECS,
   resolveModelSpec,
   THINKING_LEVELS,
@@ -118,6 +118,8 @@ export class AcpServer {
   private readonly sessionPromptQueues = new Map<string, Promise<void>>();
   private readonly inFlightLoads = new Map<string, Promise<SessionContext>>();
   private readonly teardownEpochBySession = new Map<string, number>();
+  private accountBillingKindCache: Map<string, string | undefined> | null = null;
+  private accountBillingKindCachedAt = 0;
   private shuttingDown = false;
   private readonly writeLine: (json: string) => void;
   private readonly config: AppConfig;
@@ -411,7 +413,15 @@ export class AcpServer {
               loadSession: true,
               promptCapabilities: { embeddedContext: true, image: true, audio: true },
               mcpCapabilities: { http: true, sse: false, acp: false },
-              sessionCapabilities: { title: {}, close: {}, resume: {}, list: {}, delete: {}, fork: {} },
+              sessionCapabilities: {
+                title: {},
+                close: {},
+                resume: {},
+                list: {},
+                delete: {},
+                fork: {},
+                additionalDirectories: {},
+              },
             },
             authMethods: [],
             availableModels: MODEL_SPECS.map((m) => ({
@@ -443,6 +453,10 @@ export class AcpServer {
           throw new RpcError(-32002, "Server shutting down");
         }
         const cwd = rawCwd || process.cwd();
+        const rawAdditionalDirs = (p as { additionalDirectories?: unknown }).additionalDirectories;
+        const additionalDirectories = Array.isArray(rawAdditionalDirs)
+          ? rawAdditionalDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+          : undefined;
         const session = await SessionContext.create({
           cwd,
           modelId: typeof p.model === "string" ? p.model : undefined,
@@ -450,6 +464,7 @@ export class AcpServer {
           permissionMode: p.permissionMode,
           delegationDepth: p.delegationDepth,
           threadId: p.threadId,
+          ...(additionalDirectories && additionalDirectories.length > 0 ? { additionalDirectories } : {}),
           config: this.config,
           emitUpdate: (sid, u) => this.emitSessionUpdate(sid, u),
           askPermission: (sid, toolName, args, tcId, sig) => this.requestPermission(sid, toolName, args, tcId, sig),
@@ -512,9 +527,17 @@ export class AcpServer {
         }
         const loadTeardownEpoch = this.teardownEpochBySession.get(sid) ?? 0;
         let session = this.sessions.get(sid) ?? null;
+        const hitLiveSession = Boolean(session);
+        let joinedInFlightLoad = false;
+        const rawAdditionalDirs = (p as { additionalDirectories?: unknown }).additionalDirectories;
+        const additionalDirectories = Array.isArray(rawAdditionalDirs)
+          ? rawAdditionalDirs.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+          : undefined;
         if (!session) {
           let pendingLoad = this.inFlightLoads.get(sid);
-          if (!pendingLoad) {
+          if (pendingLoad) {
+            joinedInFlightLoad = true;
+          } else {
             const saved = this.telemetry.getSession(sid);
             if (!saved) {
               throw new RpcError(-32002, `Session not found: ${sid}`, { sessionId: sid });
@@ -539,6 +562,7 @@ export class AcpServer {
                 permissionMode: p.permissionMode,
                 delegationDepth: p.delegationDepth,
                 threadId: p.threadId ?? saved.thread_id ?? undefined,
+                ...(additionalDirectories && additionalDirectories.length > 0 ? { additionalDirectories } : {}),
                 config: this.config,
                 emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
                 askPermission: (sId, toolName, args, tcId, sig) =>
@@ -626,6 +650,12 @@ export class AcpServer {
         ) {
           throw new RpcError(-32002, `Session closed or deleted while loading: ${sid}`, {
             sessionId: sid,
+          });
+        }
+        if (hitLiveSession || joinedInFlightLoad) {
+          await session.reconcileClientConfig({
+            mcpServers: p.mcpServers,
+            permissionMode: p.permissionMode,
           });
         }
         this.lastSessionId = session.sessionId;
@@ -799,7 +829,7 @@ export class AcpServer {
             : typeof params.model === "string"
               ? params.model
               : "";
-        if (!modelId || !MODEL_SPEC_BY_ID.has(modelId)) {
+        if (!isKnownModelId(modelId)) {
           throw new RpcError(-32602, `Unknown modelId: ${modelId || "(missing)"}`);
         }
         const prevMode = session.interactionMode;
@@ -816,7 +846,7 @@ export class AcpServer {
         const value = typeof params.value === "string" ? params.value : "";
         const prevMode = session.interactionMode;
         if (configId === "model") {
-          if (!MODEL_SPEC_BY_ID.has(value)) {
+          if (!isKnownModelId(value)) {
             throw new RpcError(-32602, `Unknown model value: ${value}`);
           }
           session.setModel(value);
@@ -855,15 +885,15 @@ export class AcpServer {
         if (typeof params.title !== "string") {
           throw new RpcError(-32602, "title must be a string");
         }
-        const nextTitle = params.title;
+        const nextTitle = params.title.trim();
+        if (!nextTitle) {
+          throw new RpcError(-32602, "title must be non-empty");
+        }
         const session = this.sessions.get(sid);
         if (session) {
-          session.title = nextTitle || null;
-          session.titleLockedByClient = Boolean(session.title);
+          session.title = nextTitle;
+          session.titleLockedByClient = true;
           this.persistSession(session);
-          if (session.title === null) {
-            this.telemetry.updateSessionTitle(session.sessionId, null);
-          }
           this.emitSessionUpdate(session.sessionId, {
             sessionUpdate: "session_info_update",
             title: session.title,
@@ -876,7 +906,7 @@ export class AcpServer {
         if (!saved) {
           throw new RpcError(-32002, `Session not found: ${sid}`, { sessionId: sid });
         }
-        this.telemetry.updateSessionTitle(sid, nextTitle || null);
+        this.telemetry.updateSessionTitle(sid, nextTitle);
         reply({ result: { title: nextTitle } });
         return;
       }
@@ -959,6 +989,10 @@ export class AcpServer {
     };
     const extracted = extractPromptPayload(p.prompt ?? []);
     const rawPrompt = extracted.text;
+    perfLog("prompt_received", {
+      session_id: session.sessionId,
+      prompt_chars: rawPrompt.length,
+    });
     const cleanupExtractedTempFiles = () => {
       for (const f of extracted.tempFiles) {
         try {
@@ -976,15 +1010,13 @@ export class AcpServer {
     if (compactMatch) {
       const focus = (compactMatch[1] ?? "").trim();
       const compactionId = `cmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      this.emitSessionUpdate(session.sessionId, {
-        sessionUpdate: "compaction_update",
+      this.emitCompactionUpdate(session.sessionId, {
         compactionId,
         status: "in_progress",
       });
       if (!session.hasSentFirstTurn) {
         const msg = "Nothing to compact yet — this session has no prior turns.";
-        this.emitSessionUpdate(session.sessionId, {
-          sessionUpdate: "compaction_update",
+        this.emitCompactionUpdate(session.sessionId, {
           compactionId,
           status: "completed",
           summary: [{ type: "text", text: msg }],
@@ -1024,8 +1056,7 @@ export class AcpServer {
           turn.textOutputChunks.length > 0 ? turn.textOutputChunks.join("") : sumResult.text
         ).trim();
         if (sumResult.status === "cancelled" || session.abortController?.signal.aborted) {
-          this.emitSessionUpdate(session.sessionId, {
-            sessionUpdate: "compaction_update",
+          this.emitCompactionUpdate(session.sessionId, {
             compactionId,
             status: "failed",
             error: "Compaction cancelled",
@@ -1043,9 +1074,10 @@ export class AcpServer {
             sumResult.errorMessage || summary || `Compaction summary failed (${sumResult.status})`,
           );
         }
+        const promptTokens = session.ensurePromptTokens();
         const textOutputTokens = countTokens(summary);
         const thoughtTokens = countTokens(turn.thoughtChunks.join(""));
-        const totalInputTokens = turn.promptTokens + turn.mcpResultTokens;
+        const totalInputTokens = promptTokens + turn.mcpResultTokens;
         const totalOutputTokens = textOutputTokens + turn.mcpCallTokens + thoughtTokens;
         const latencyMs = Date.now() - turn.startedAt;
         try {
@@ -1055,13 +1087,13 @@ export class AcpServer {
             thread_id: session.threadId,
             account_id: sumResult.accountId,
             account_tier: sumResult.accountTier,
-            account_billing_kind: loadAccounts().find((a) => a.id === sumResult.accountId)?.billing_kind,
+            account_billing_kind: this.getAccountBillingKind(sumResult.accountId),
             driver: sumResult.driver ?? this.config.gemini_http.driver,
             interaction_mode: session.interactionMode,
             thinking_level: session.thinkingLevel,
             requested_model: session.model.accountModel,
             observed_model: sumResult.observedModel ?? null,
-            prompt_tokens: turn.promptTokens,
+            prompt_tokens: promptTokens,
             mcp_result_tokens: turn.mcpResultTokens,
             total_input_tokens: totalInputTokens,
             text_output_tokens: textOutputTokens,
@@ -1084,8 +1116,7 @@ export class AcpServer {
           Boolean(session.abortController?.signal.aborted);
         if (compactCancelled) {
           if (sessionPresent) {
-            this.emitSessionUpdate(session.sessionId, {
-              sessionUpdate: "compaction_update",
+            this.emitCompactionUpdate(session.sessionId, {
               compactionId,
               status: "failed",
               error: "Compaction cancelled",
@@ -1110,8 +1141,7 @@ export class AcpServer {
           );
         }
         this.persistSession(session);
-        this.emitSessionUpdate(session.sessionId, {
-          sessionUpdate: "compaction_update",
+        this.emitCompactionUpdate(session.sessionId, {
           compactionId,
           status: "completed",
           summary: [{ type: "text", text: summary }],
@@ -1131,8 +1161,7 @@ export class AcpServer {
       } catch (err) {
         const aborted = session.abortController?.signal.aborted;
         const cleanErr = stripLeadingErrorPrefix(err instanceof Error ? err.message : String(err)) || "Compaction failed";
-        this.emitSessionUpdate(session.sessionId, {
-          sessionUpdate: "compaction_update",
+        this.emitCompactionUpdate(session.sessionId, {
           compactionId,
           status: "failed",
           error: cleanErr,
@@ -1166,7 +1195,7 @@ export class AcpServer {
       const arg = args[0] ?? "";
       let reply = "";
       if (cmd === "model" && arg) {
-        if (!MODEL_SPEC_BY_ID.has(arg)) {
+        if (!isKnownModelId(arg)) {
           reply = `Unknown model \`${arg}\`. Valid models: ${MODEL_SPECS.map((m) => `\`${m.id}\``).join(", ")}.`;
         } else {
           const prevMode = session.interactionMode;
@@ -1434,9 +1463,10 @@ export class AcpServer {
         : turn.textOutputChunks.length > 0
           ? turn.textOutputChunks.join("")
           : result.text;
+      const promptTokens = session.ensurePromptTokens();
       const textOutputTokens = countTokens(fullOutputText);
       const thoughtTokens = countTokens(turn.thoughtChunks.join(""));
-      const totalInputTokens = turn.promptTokens + turn.mcpResultTokens;
+      const totalInputTokens = promptTokens + turn.mcpResultTokens;
       const totalOutputTokens = textOutputTokens + turn.mcpCallTokens + thoughtTokens;
       const latencyMs = Date.now() - turn.startedAt;
 
@@ -1457,13 +1487,13 @@ export class AcpServer {
           thread_id: session.threadId,
           account_id: result.accountId,
           account_tier: result.accountTier,
-          account_billing_kind: loadAccounts().find((a) => a.id === result.accountId)?.billing_kind,
+          account_billing_kind: this.getAccountBillingKind(result.accountId),
           driver: result.driver ?? this.config.gemini_http.driver,
           interaction_mode: session.interactionMode,
           thinking_level: session.thinkingLevel,
           requested_model: session.model.accountModel,
           observed_model: result.observedModel ?? null,
-          prompt_tokens: turn.promptTokens,
+          prompt_tokens: promptTokens,
           mcp_result_tokens: turn.mcpResultTokens,
           total_input_tokens: totalInputTokens,
           text_output_tokens: textOutputTokens,
@@ -1681,8 +1711,6 @@ export class AcpServer {
         inputTokens: totalInputTokens,
         outputTokens: totalOutputTokens,
         totalTokens: totalInputTokens + totalOutputTokens,
-        cachedReadTokens: 0,
-        cachedWriteTokens: 0,
         ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
       };
 
@@ -1695,7 +1723,7 @@ export class AcpServer {
           interactionMode: session.interactionMode,
           usage: standardUsage,
           usageBreakdown: {
-            promptTokens: turn.promptTokens,
+            promptTokens,
             mcpResultTokens: turn.mcpResultTokens,
             mcpCallTokens: turn.mcpCallTokens,
             textOutputTokens,
@@ -1845,9 +1873,27 @@ export class AcpServer {
     });
   }
 
+  private getAccountBillingKind(accountId: string): string | undefined {
+    const now = Date.now();
+    if (!this.accountBillingKindCache || now - this.accountBillingKindCachedAt > 60_000) {
+      this.accountBillingKindCache = new Map(loadAccounts().map((a) => [a.id, a.billing_kind]));
+      this.accountBillingKindCachedAt = now;
+    }
+    return this.accountBillingKindCache.get(accountId);
+  }
+
+  private emitCompactionUpdate(sessionId: string, update: Record<string, unknown>): void {
+    const sessionCaps = this.clientCapabilities?.session as Record<string, unknown> | undefined;
+    if (!sessionCaps || sessionCaps.compaction == null || sessionCaps.compaction === false) return;
+    this.emitSessionUpdate(sessionId, {
+      sessionUpdate: "compaction_update",
+      ...update,
+    });
+  }
+
   private emitNotice(sessionId: string, notice: string | NoticePayload): void {
     const sessionCaps = this.clientCapabilities?.session as Record<string, unknown> | undefined;
-    if (sessionCaps && sessionCaps.notices === false) return;
+    if (!sessionCaps || sessionCaps.notices == null || sessionCaps.notices === false) return;
     const payload: NoticePayload = typeof notice === "string" ? { severity: "info", title: notice } : notice;
     const title = payload.title.trim();
     if (!title) return;

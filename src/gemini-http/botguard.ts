@@ -1,5 +1,11 @@
-import { JSDOM } from "jsdom";
+import { mkdir, readFile, rename, unlink, writeFile, chmod } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { JSDOM } from "jsdom";
 import { BotGuardClient, parseChallengeData } from "bgutils-js/botguard";
+import { combineTimeoutSignal, raceWithSignal } from "../abort-utils.ts";
+import { perfLog } from "../perf.ts";
 
 const BOTGUARD_REQUEST_KEY = "br1aemAN9owlYRs9NnsA";
 // Base64-encoded public WAA key so static secret scanners do not flag a raw key literal.
@@ -8,9 +14,14 @@ const WAA_CREATE_URL = "https://waa-pa.clients6.google.com/$rpc/google.internal.
 const BROWSER_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 const DEFAULT_RETRY_DELAY_MS = 300;
+const DEFAULT_INTERPRETER_CACHE_DIR = join(homedir(), ".config", "gemini-web-acp", "bg-interpreter-cache");
+const PEER_HUB_TIMEOUT_MS = 1500;
+export const TOKEN_SOFT_REFRESH_MS = 40_000;
+export const TOKEN_HARD_TTL_MS = 90_000;
 const DOM_GLOBAL_KEYS = ["window", "document", "location", "origin", "navigator"] as const;
 
 type DomGlobalKey = (typeof DOM_GLOBAL_KEYS)[number];
+type JSDOMConstructor = typeof JSDOM;
 
 export interface BotGuardFetchLike {
   (input: string, init?: RequestInit): Promise<Response>;
@@ -30,6 +41,8 @@ export interface BotGuardSolverOptions {
     program: string;
   }) => Promise<BotGuardClientLike>;
   retryDelayMs?: number;
+  interpreterCacheDir?: string;
+  fetchFromHubUrl?: string;
 }
 
 interface BotGuardChallenge {
@@ -54,53 +67,6 @@ function createAbortError(signal?: AbortSignal, fallbackMessage = "BotGuard abor
   return new Error(fallbackMessage);
 }
 
-function combineSignal(
-  timeoutMs: number,
-  signal?: AbortSignal,
-): { signal: AbortSignal; cleanup: () => void } {
-  const controller = new AbortController();
-  const onParentAbort = () => controller.abort(createAbortError(signal));
-  if (signal) {
-    if (signal.aborted) {
-      onParentAbort();
-    } else {
-      signal.addEventListener("abort", onParentAbort, { once: true });
-    }
-  }
-  const timer = setTimeout(() => {
-    controller.abort(new Error(`BotGuard timed out after ${timeoutMs}ms`));
-  }, Math.max(1, timeoutMs));
-  timer.unref?.();
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener("abort", onParentAbort);
-    },
-  };
-}
-
-function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    promise.catch(() => {});
-    return Promise.reject(createAbortError(signal));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(createAbortError(signal));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (val) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(val);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(createAbortError(signal));
   if (ms <= 0) return Promise.resolve();
@@ -118,17 +84,32 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function sanitizeInterpreterHash(hash: string): string {
+  const trimmed = hash.trim();
+  if (/^[a-zA-Z0-9_-]{8,128}$/.test(trimmed)) return trimmed;
+  return createHash("sha256").update(trimmed).digest("hex");
+}
+
+function isValidTokenResponse(response: unknown): response is string {
+  return typeof response === "string" && response.length >= 100 && !response.startsWith("FNL");
+}
+
 export class BotGuardSolver {
   private clientPromise: Promise<BotGuardClientLike> | null = null;
   private client: BotGuardClientLike | null = null;
   private prefetchedToken: Promise<{ token: BotGuardToken; generatedAtMs: number }> | null = null;
+  private prefetchedTokenResult: { token: BotGuardToken; generatedAtMs: number } | null = null;
   private dom: JSDOM | null = null;
+  private jsdomCtorPromise: Promise<JSDOMConstructor> | null = null;
   private savedGlobals: Partial<Record<DomGlobalKey, PropertyDescriptor | undefined>> | null = null;
   private queue: Promise<void> = Promise.resolve();
+  private peerTokenUrl: string | null = null;
+  private peerTokenSecret: string | null = null;
   private readonly explicitApiKey?: string;
   private readonly fetchImpl: BotGuardFetchLike;
   private readonly createClientImpl: NonNullable<BotGuardSolverOptions["createClient"]>;
   private readonly retryDelayMs: number;
+  private readonly interpreterCacheDir: string;
 
   constructor(opts?: BotGuardSolverOptions) {
     this.explicitApiKey = opts?.apiKey;
@@ -138,6 +119,17 @@ export class BotGuardSolver {
       ((options) =>
         BotGuardClient.create(options as Parameters<typeof BotGuardClient.create>[0]) as Promise<BotGuardClientLike>);
     this.retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+    this.interpreterCacheDir = opts?.interpreterCacheDir ?? DEFAULT_INTERPRETER_CACHE_DIR;
+    if (opts?.fetchFromHubUrl?.trim()) {
+      this.peerTokenUrl = opts.fetchFromHubUrl.trim();
+    }
+  }
+
+  /** Configure or clear a peer hub `/internal/botguard-token` URL for fast token reuse. */
+  setPeerTokenUrl(url: string | null | undefined, secret?: string): void {
+    const trimmed = url?.trim();
+    this.peerTokenUrl = trimmed || null;
+    this.peerTokenSecret = this.peerTokenUrl ? (secret?.trim() || null) : null;
   }
 
   private resolveApiKey(): string {
@@ -148,10 +140,36 @@ export class BotGuardSolver {
     return Buffer.from(DEFAULT_BOTGUARD_API_KEY_B64, "base64").toString("utf8");
   }
 
-  private ensureDomGlobals(): void {
+  private loadJsdom(): Promise<JSDOMConstructor> {
+    if (!this.jsdomCtorPromise) {
+      const startedAt = performance.now();
+      this.jsdomCtorPromise = import("jsdom").then(
+        (mod) => {
+          perfLog("botguard", {
+            phase: "jsdom_import",
+            elapsed_ms: Math.round(performance.now() - startedAt),
+            ok: true,
+          });
+          return mod.JSDOM;
+        },
+        (err) => {
+          this.jsdomCtorPromise = null;
+          perfLog("botguard", {
+            phase: "jsdom_import",
+            elapsed_ms: Math.round(performance.now() - startedAt),
+            ok: false,
+          });
+          throw err;
+        },
+      );
+    }
+    return this.jsdomCtorPromise;
+  }
+
+  private ensureDomGlobals(JSDOMCtor: JSDOMConstructor): void {
     if (this.dom) return;
     // BotGuard VM requires `resources: "usable"` (without it, snapshot fails with FNL82,...).
-    const dom = new JSDOM("<!doctype html><html><head></head><body></body></html>", {
+    const dom = new JSDOMCtor("<!doctype html><html><head></head><body></body></html>", {
       url: "https://gemini.google.com/",
       referrer: "https://gemini.google.com/",
       pretendToBeVisual: true,
@@ -245,44 +263,138 @@ export class BotGuardSolver {
   }
 
   private async fetchChallenge(signal: AbortSignal): Promise<BotGuardChallenge> {
-    const res = await this.fetchImpl(WAA_CREATE_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json+protobuf",
-        "X-User-Agent": "grpc-web-javascript/0.1",
-        "X-Goog-Api-Key": this.resolveApiKey(),
-        Origin: "https://gemini.google.com",
-        Referer: "https://gemini.google.com/",
-        "User-Agent": BROWSER_UA,
-      },
-      body: JSON.stringify([BOTGUARD_REQUEST_KEY]),
-      signal,
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`BotGuard challenge failed: HTTP ${res.status} ${text.slice(0, 200)}`);
+    const startedAt = performance.now();
+    try {
+      const res = await this.fetchImpl(WAA_CREATE_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json+protobuf",
+          "X-User-Agent": "grpc-web-javascript/0.1",
+          "X-Goog-Api-Key": this.resolveApiKey(),
+          Origin: "https://gemini.google.com",
+          Referer: "https://gemini.google.com/",
+          "User-Agent": BROWSER_UA,
+        },
+        body: JSON.stringify([BOTGUARD_REQUEST_KEY]),
+        signal,
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(`BotGuard challenge failed: HTTP ${res.status} ${text.slice(0, 200)}`);
+      }
+      const raw = await res.json();
+      const challenge = parseChallengeData(raw as any) as BotGuardChallenge;
+      perfLog("botguard", {
+        phase: "waa_create",
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ok: true,
+        has_inline_js: Boolean(challenge.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue),
+        has_interpreter_hash: Boolean(challenge.interpreterHash),
+      });
+      return challenge;
+    } catch (err) {
+      perfLog("botguard", {
+        phase: "waa_create",
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ok: false,
+      });
+      throw err;
     }
-    const raw = await res.json();
-    return parseChallengeData(raw as any) as BotGuardChallenge;
+  }
+
+  private async readInterpreterCache(hash: string): Promise<string | null> {
+    const cacheFile = join(this.interpreterCacheDir, `${sanitizeInterpreterHash(hash)}.js`);
+    try {
+      const cached = await readFile(cacheFile, "utf8");
+      return cached.trim() ? cached : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async writeInterpreterCache(hash: string, js: string): Promise<void> {
+    if (!js.trim()) return;
+    const cacheFile = join(this.interpreterCacheDir, `${sanitizeInterpreterHash(hash)}.js`);
+    const tmpFile = `${cacheFile}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+    try {
+      await mkdir(this.interpreterCacheDir, { recursive: true });
+      await writeFile(tmpFile, js, { encoding: "utf8", mode: 0o600 });
+      await chmod(tmpFile, 0o600).catch(() => {});
+      await rename(tmpFile, cacheFile);
+    } catch {
+      await unlink(tmpFile).catch(() => {});
+    }
   }
 
   private async loadInterpreter(challenge: BotGuardChallenge, signal: AbortSignal): Promise<string> {
+    const startedAt = performance.now();
     const inline = challenge.interpreterJavascript?.privateDoNotAccessOrElseSafeScriptWrappedValue;
-    if (inline) return inline;
+    if (inline) {
+      perfLog("botguard", {
+        phase: "interpreter_fetch",
+        source: "inline",
+        bytes: Buffer.byteLength(inline, "utf8"),
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ok: true,
+      });
+      return inline;
+    }
+
+    const hash = challenge.interpreterHash?.trim() || "";
+    if (hash) {
+      const cached = await this.readInterpreterCache(hash);
+      if (cached) {
+        perfLog("botguard", {
+          phase: "interpreter_fetch",
+          source: "disk",
+          hash: sanitizeInterpreterHash(hash).slice(0, 16),
+          bytes: Buffer.byteLength(cached, "utf8"),
+          elapsed_ms: Math.round(performance.now() - startedAt),
+          ok: true,
+        });
+        return cached;
+      }
+    }
+
     const rawUrl = challenge.interpreterUrl?.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
     if (!rawUrl) throw new Error("BotGuard challenge missing interpreter URL");
     const url = rawUrl.startsWith("http") ? rawUrl : `https:${rawUrl}`;
-    const res = await this.fetchImpl(url, { headers: { "User-Agent": BROWSER_UA }, signal });
-    if (!res.ok) throw new Error(`BotGuard interpreter fetch failed: HTTP ${res.status}`);
-    return await res.text();
+    try {
+      const res = await this.fetchImpl(url, { headers: { "User-Agent": BROWSER_UA }, signal });
+      if (!res.ok) throw new Error(`BotGuard interpreter fetch failed: HTTP ${res.status}`);
+      const js = await res.text();
+      if (hash && js.trim()) {
+        await this.writeInterpreterCache(hash, js);
+      }
+      perfLog("botguard", {
+        phase: "interpreter_fetch",
+        source: "network",
+        hash: hash ? sanitizeInterpreterHash(hash).slice(0, 16) : undefined,
+        bytes: Buffer.byteLength(js, "utf8"),
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ok: true,
+      });
+      return js;
+    } catch (err) {
+      perfLog("botguard", {
+        phase: "interpreter_fetch",
+        source: "network",
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ok: false,
+      });
+      throw err;
+    }
   }
 
   private async initClient(signal: AbortSignal): Promise<BotGuardClientLike> {
-    // Start the WAA network request before constructing JSDOM so the HTML/DOM
-    // setup happens while the challenge request is in flight.
+    // Overlap the WAA network request with lazy-loading JSDOM so cold process
+    // startup skips the ~450ms static jsdom import cost.
     const challengePromise = this.fetchChallenge(signal);
-    this.ensureDomGlobals();
-    const challenge = await challengePromise;
+    const jsdomPromise = this.dom ? Promise.resolve<JSDOMConstructor | null>(null) : this.loadJsdom();
+    const [challenge, JsdomCtor] = await Promise.all([challengePromise, jsdomPromise]);
+    if (JsdomCtor) {
+      this.ensureDomGlobals(JsdomCtor);
+    }
     if (!challenge.program || !challenge.globalName) {
       throw new Error("BotGuard challenge missing program/globalName");
     }
@@ -292,17 +404,32 @@ export class BotGuardSolver {
       new Function(js)();
     }
     const g = globalThis as Record<string, unknown>;
+    const vmStartedAt = performance.now();
     const createPromise = this.createClientImpl({
       globalObject: g,
       globalName: challenge.globalName,
       program: challenge.program,
     });
-    const client = await raceWithSignal(createPromise, signal).catch((err) => {
-      createPromise.then((lateClient) => lateClient.shutdown?.(1000).catch(() => {})).catch(() => {});
+    try {
+      const client = await raceWithSignal(createPromise, signal).catch((err) => {
+        createPromise.then((lateClient) => lateClient.shutdown?.(1000).catch(() => {})).catch(() => {});
+        throw err;
+      });
+      perfLog("botguard", {
+        phase: "vm_create",
+        elapsed_ms: Math.round(performance.now() - vmStartedAt),
+        ok: true,
+      });
+      this.client = client;
+      return client;
+    } catch (err) {
+      perfLog("botguard", {
+        phase: "vm_create",
+        elapsed_ms: Math.round(performance.now() - vmStartedAt),
+        ok: false,
+      });
       throw err;
-    });
-    this.client = client;
-    return client;
+    }
   }
 
   private async getClient(signal: AbortSignal): Promise<BotGuardClientLike> {
@@ -320,7 +447,7 @@ export class BotGuardSolver {
   // Initialize the JSDOM/BotGuard VM ahead of the first turn so prompt submission
   // does not pay the ~1.5s cold-start cost.
   async warm(signal?: AbortSignal): Promise<void> {
-    const combined = combineSignal(15000, signal);
+    const combined = combineTimeoutSignal(signal, 15000, "BotGuard timed out after 15000ms");
     try {
       await this.getClient(combined.signal);
     } finally {
@@ -329,33 +456,120 @@ export class BotGuardSolver {
   }
 
   /**
-   * Pre-generate a first-turn BotGuard token while ACP is idle at startup so the first
-   * prompt does not pay the VM snapshot cost. Consumed once within 45 seconds.
+   * Pre-generate a BotGuard token while ACP is idle so turns do not pay the VM
+   * snapshot cost. Tokens are soft-refreshed in background after 40s and expire at 90s.
    */
   prefetchToken(): Promise<void> {
-    if (!this.prefetchedToken) {
-      const promise = this.generateToken(undefined, undefined).then((token) => ({
-        token,
-        generatedAtMs: Date.now(),
-      }));
+    if (this.peerTokenUrl) return Promise.resolve();
+    const cached = this.prefetchedTokenResult;
+    const shouldRefresh =
+      !this.prefetchedToken ||
+      (cached !== null && Date.now() - cached.generatedAtMs >= TOKEN_SOFT_REFRESH_MS);
+    if (shouldRefresh) {
+      this.prefetchedTokenResult = null;
+      const promise = this.generateToken(undefined, undefined).then((token) => {
+        const entry = { token, generatedAtMs: Date.now() };
+        if (this.prefetchedToken === promise) {
+          this.prefetchedTokenResult = entry;
+        }
+        return entry;
+      });
       promise.catch(() => {
-        if (this.prefetchedToken === promise) this.prefetchedToken = null;
+        if (this.prefetchedToken === promise) {
+          this.prefetchedToken = null;
+          this.prefetchedTokenResult = null;
+        }
       });
       this.prefetchedToken = promise;
     }
-    return this.prefetchedToken.then(
+    return this.prefetchedToken!.then(
       () => {},
       () => {},
     );
   }
 
+  private async fetchTokenFromPeerHub(signal?: AbortSignal): Promise<BotGuardToken | null> {
+    const url = this.peerTokenUrl;
+    if (!url) return null;
+    const startedAt = performance.now();
+    const combined = combineTimeoutSignal(
+      signal,
+      PEER_HUB_TIMEOUT_MS,
+      `BotGuard timed out after ${PEER_HUB_TIMEOUT_MS}ms`,
+    );
+    try {
+      const headers: Record<string, string> = {};
+      if (this.peerTokenSecret) {
+        headers["x-gemini-acp-secret"] = this.peerTokenSecret;
+      }
+      const res = await this.fetchImpl(url, {
+        method: "GET",
+        headers,
+        signal: combined.signal,
+      });
+      if (!res.ok) {
+        res.body?.cancel().catch(() => {});
+        perfLog("botguard", {
+          phase: "snapshot",
+          source: "peer_hub",
+          elapsed_ms: Math.round(performance.now() - startedAt),
+          ok: false,
+          status: res.status,
+        });
+        return null;
+      }
+      const raw = (await res.json()) as {
+        response?: unknown;
+        salt?: unknown;
+        token?: { response?: unknown; salt?: unknown };
+      };
+      const candidate = raw?.token ?? raw;
+      if (isValidTokenResponse(candidate?.response) && typeof candidate?.salt === "string" && candidate.salt.length > 0) {
+        perfLog("botguard", {
+          phase: "snapshot",
+          source: "peer_hub",
+          elapsed_ms: Math.round(performance.now() - startedAt),
+          ok: true,
+        });
+        return { response: candidate.response, salt: candidate.salt };
+      }
+      perfLog("botguard", {
+        phase: "snapshot",
+        source: "peer_hub",
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ok: false,
+      });
+      return null;
+    } catch (err) {
+      if (signal?.aborted) throw createAbortError(signal);
+      perfLog("botguard", {
+        phase: "snapshot",
+        source: "peer_hub",
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ok: false,
+      });
+      return null;
+    } finally {
+      combined.cleanup();
+    }
+  }
+
   async getToken(timeoutMs = 15000, signal?: AbortSignal): Promise<BotGuardToken> {
+    if (this.peerTokenUrl) {
+      const hubToken = await this.fetchTokenFromPeerHub(signal);
+      if (hubToken) return hubToken;
+    }
     if (this.prefetchedToken) {
       const pending = this.prefetchedToken;
       this.prefetchedToken = null;
+      this.prefetchedTokenResult = null;
       try {
         const result = signal ? await raceWithSignal(pending, signal) : await pending;
-        if (Date.now() - result.generatedAtMs < 45_000) return result.token;
+        const ageMs = Date.now() - result.generatedAtMs;
+        if (ageMs < TOKEN_HARD_TTL_MS) {
+          void this.prefetchToken();
+          return result.token;
+        }
       } catch (err) {
         if (signal?.aborted) throw err;
         // Prefetch failed; fall through to a fresh token generation.
@@ -382,13 +596,25 @@ export class BotGuardSolver {
       if (signal?.aborted) throw createAbortError(signal);
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (signal?.aborted) throw createAbortError(signal);
-        const combined = combineSignal(timeoutMs, signal);
+        const combined = combineTimeoutSignal(
+          signal,
+          Math.max(1, timeoutMs),
+          `BotGuard timed out after ${timeoutMs}ms`,
+        );
+        const snapshotStartedAt = performance.now();
         try {
           const client = await this.getClient(combined.signal);
           const response = await raceWithSignal(client.snapshot({}, timeoutMs), combined.signal);
-          if (typeof response !== "string" || response.length < 100 || response.startsWith("FNL")) {
+          if (!isValidTokenResponse(response)) {
             throw new Error(`BotGuard returned an invalid token (${String(response).slice(0, 80)})`);
           }
+          perfLog("botguard", {
+            phase: "snapshot",
+            source: "local",
+            attempt,
+            elapsed_ms: Math.round(performance.now() - snapshotStartedAt),
+            ok: true,
+          });
           const bytes = new Uint8Array(16);
           const c = (globalThis as any).crypto;
           if (c?.getRandomValues) c.getRandomValues(bytes);
@@ -396,6 +622,13 @@ export class BotGuardSolver {
           const salt = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
           return { response, salt };
         } catch (err) {
+          perfLog("botguard", {
+            phase: "snapshot",
+            source: "local",
+            attempt,
+            elapsed_ms: Math.round(performance.now() - snapshotStartedAt),
+            ok: false,
+          });
           await this.shutdownClient();
           if (attempt === 1 || signal?.aborted) throw err;
           await sleepAbortable(this.retryDelayMs, signal);

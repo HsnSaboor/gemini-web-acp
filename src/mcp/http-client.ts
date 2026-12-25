@@ -1,4 +1,7 @@
+import { combineTimeoutSignal, raceWithSignal } from "../abort-utils.ts";
 import { logStderr } from "../config.ts";
+
+export { raceWithSignal };
 
 export interface StreamableHttpClientOptions {
   url: string;
@@ -88,36 +91,6 @@ function isTransientNetworkError(err: unknown): boolean {
   return /ECONNRESET|ECONNREFUSED|socket|fetch failed|connection reset/i.test(msg);
 }
 
-export function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    promise.catch(() => {});
-    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (v) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(v);
-      },
-      (e) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(e);
-      },
-    );
-  });
-}
-
-function combineSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  if (!signal) return timeoutSignal;
-  return AbortSignal.any([signal, timeoutSignal]);
-}
-
 /**
  * Shared Streamable HTTP MCP client (2025-06-18 / 2025-11-25) with:
  * - single-flight `initPromise` lock + monotonic `generation` guard
@@ -191,15 +164,21 @@ export class StreamableHttpMcpClient {
     const id = this.nextId++;
     const gen = this.generation;
     const hadSession = this.sessionId !== null;
+    const { signal: rpcSignal, cleanup } = combineTimeoutSignal(
+      signal,
+      timeoutMs,
+      `MCP HTTP ${method} timed out after ${timeoutMs}ms`,
+    );
     let res: Response;
     try {
       res = await fetch(this.url, {
         method: "POST",
         headers: this.buildHeaders(),
         body: JSON.stringify({ jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) }),
-        signal: combineSignal(timeoutMs, signal),
+        signal: rpcSignal,
       });
     } catch (err) {
+      cleanup();
       if (!retried && !signal?.aborted && IDEMPOTENT_RETRY_METHODS.has(method) && isTransientNetworkError(err)) {
         logStderr(this.logTag, `Transient network error on ${method}; retrying once`);
         await Bun.sleep(150);
@@ -209,67 +188,74 @@ export class StreamableHttpMcpClient {
       throw err;
     }
 
-    if (this.generation === gen) {
-      const sid = res.headers.get("mcp-session-id");
-      if (sid) this.sessionId = sid;
-      const pver = res.headers.get("mcp-protocol-version");
-      if (pver) this.protocolVersion = pver;
-    }
-
-    if (!res.ok) {
-      const errBody = await res.text();
-      if (res.status === 401 || res.status === 403) {
-        throw new Error(`MCP authentication failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`);
+    try {
+      if (this.generation === gen) {
+        const sid = res.headers.get("mcp-session-id");
+        if (sid) this.sessionId = sid;
+        const pver = res.headers.get("mcp-protocol-version");
+        if (pver) this.protocolVersion = pver;
       }
-      if (!retried && !signal?.aborted && IDEMPOTENT_RETRY_METHODS.has(method) && isTransientStatus(res.status)) {
-        logStderr(this.logTag, `Transient HTTP ${res.status} on ${method}; retrying once`);
-        await Bun.sleep(150);
-        if (signal?.aborted) {
-          throw new Error(`MCP HTTP ${res.status}: aborted during retry`);
+
+      if (!res.ok) {
+        const errBody = await res.text();
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(`MCP authentication failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`);
         }
-        return this.rawRpc<T>(method, params, timeoutMs, signal, true);
+        if (!retried && !signal?.aborted && IDEMPOTENT_RETRY_METHODS.has(method) && isTransientStatus(res.status)) {
+          cleanup();
+          logStderr(this.logTag, `Transient HTTP ${res.status} on ${method}; retrying once`);
+          await Bun.sleep(150);
+          if (signal?.aborted) {
+            throw new Error(`MCP HTTP ${res.status}: aborted during retry`);
+          }
+          return this.rawRpc<T>(method, params, timeoutMs, signal, true);
+        }
+        const sessionExpired =
+          hadSession &&
+          (res.status === 404 || (method !== "tools/call" && MCP_SESSION_EXPIRED_RE.test(errBody)));
+        if (!retried && method !== "initialize" && sessionExpired) {
+          cleanup();
+          logStderr(this.logTag, `MCP session expired (${res.status}); re-initializing`);
+          this.resetSession(gen);
+          await this.ensureInitialized(Math.min(timeoutMs, 10_000), signal);
+          return this.rawRpc<T>(method, params, timeoutMs, signal, true);
+        }
+        throw new Error(`MCP HTTP ${res.status}: ${errBody.slice(0, 300)}`);
       }
-      const sessionExpired =
-        hadSession &&
-        (res.status === 404 || (method !== "tools/call" && MCP_SESSION_EXPIRED_RE.test(errBody)));
-      if (!retried && method !== "initialize" && sessionExpired) {
-        logStderr(this.logTag, `MCP session expired (${res.status}); re-initializing`);
-        this.resetSession(gen);
-        await this.ensureInitialized(Math.min(timeoutMs, 10_000), signal);
-        return this.rawRpc<T>(method, params, timeoutMs, signal, true);
-      }
-      throw new Error(`MCP HTTP ${res.status}: ${errBody.slice(0, 300)}`);
-    }
 
-    const contentType = res.headers.get("content-type") ?? "";
-    const text = await res.text();
-    let payload: JsonRpcEnvelope<T>;
-    if (contentType.includes("text/event-stream")) {
-      payload = parseSseJsonRpcResponse<T>(text, id);
-    } else {
-      try {
-        payload = JSON.parse(text) as JsonRpcEnvelope<T>;
-      } catch (err) {
-        throw new Error(`Invalid JSON from MCP endpoint (${this.url}): ${String(err)} — body: ${text.slice(0, 200)}`);
+      const contentType = res.headers.get("content-type") ?? "";
+      const text = await res.text();
+      let payload: JsonRpcEnvelope<T>;
+      if (contentType.includes("text/event-stream")) {
+        payload = parseSseJsonRpcResponse<T>(text, id);
+      } else {
+        try {
+          payload = JSON.parse(text) as JsonRpcEnvelope<T>;
+        } catch (err) {
+          throw new Error(`Invalid JSON from MCP endpoint (${this.url}): ${String(err)} — body: ${text.slice(0, 200)}`);
+        }
       }
-    }
 
-    if (payload.error) {
-      if (
-        !retried &&
-        method !== "initialize" &&
-        method !== "tools/call" &&
-        hadSession &&
-        MCP_SESSION_EXPIRED_RE.test(payload.error.message)
-      ) {
-        logStderr(this.logTag, `MCP session error (${payload.error.message}); re-initializing`);
-        this.resetSession(gen);
-        await this.ensureInitialized(Math.min(timeoutMs, 10_000), signal);
-        return this.rawRpc<T>(method, params, timeoutMs, signal, true);
+      if (payload.error) {
+        if (
+          !retried &&
+          method !== "initialize" &&
+          method !== "tools/call" &&
+          hadSession &&
+          MCP_SESSION_EXPIRED_RE.test(payload.error.message)
+        ) {
+          cleanup();
+          logStderr(this.logTag, `MCP session error (${payload.error.message}); re-initializing`);
+          this.resetSession(gen);
+          await this.ensureInitialized(Math.min(timeoutMs, 10_000), signal);
+          return this.rawRpc<T>(method, params, timeoutMs, signal, true);
+        }
+        throw new Error(`MCP error ${payload.error.code}: ${payload.error.message}`);
       }
-      throw new Error(`MCP error ${payload.error.code}: ${payload.error.message}`);
+      return payload.result as T;
+    } finally {
+      cleanup();
     }
-    return payload.result as T;
   }
 
   async ensureInitialized(timeoutMs = 10_000, signal?: AbortSignal): Promise<void> {

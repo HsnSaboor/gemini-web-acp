@@ -141,8 +141,8 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     expect(promptRes.usage.inputTokens).toBeGreaterThan(0);
     expect(promptRes.usage.outputTokens).toBeGreaterThan(0);
     expect(promptRes.usage.totalTokens).toBe(promptRes.usage.inputTokens + promptRes.usage.outputTokens);
-    expect(promptRes.usage.cachedReadTokens).toBe(0);
-    expect(promptRes.usage.cachedWriteTokens).toBe(0);
+    expect(promptRes.usage.cachedReadTokens).toBeUndefined();
+    expect(promptRes.usage.cachedWriteTokens).toBeUndefined();
     expect(promptRes._meta?.usage?.totalTokens).toBe(promptRes.usage.totalTokens);
 
     const usageUpdates = emitted.filter(

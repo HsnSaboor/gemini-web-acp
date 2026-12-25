@@ -690,6 +690,10 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
           return new Response("/contrib_service/ttl_1d/uploaded_shot.png", { status: 200 });
         }
         if (url.includes("push.clients6.google.com/upload/")) {
+          const cmd = new Headers(init?.headers).get("x-goog-upload-command");
+          if (cmd === "start, upload, finalize") {
+            return new Response("", { status: 400 });
+          }
           uploadStarts += 1;
           return new Response("", { status: 200, headers: { "x-goog-upload-url": "https://push.clients6.google.com/upload/finalize-1" } });
         }
@@ -2226,6 +2230,9 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         if (url.includes("/u/2/app")) return new Response(wizHtml, { status: 200 });
         if (url.includes("push.clients6.google.com/upload/")) {
           const hdrs = new Headers(init?.headers);
+          if (hdrs.get("x-goog-upload-command") === "start, upload, finalize") {
+            return new Response("", { status: 400 });
+          }
           if (hdrs.get("x-goog-upload-command") === "start") {
             startUrlSeen = url;
             return new Response("", {
@@ -2661,6 +2668,9 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         fetchImpl: async (url: string, init?: RequestInit) => {
           if (url.includes("push.clients6.google.com/upload/")) {
             const hdrs = new Headers(init?.headers);
+            if (hdrs.get("x-goog-upload-command") === "start, upload, finalize") {
+              return new Response("", { status: 400 });
+            }
             if (hdrs.get("x-goog-upload-command") === "start") {
               return new Response("", {
                 status: 200,
@@ -2743,6 +2753,9 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         fetchImpl: async (url: string, init?: RequestInit) => {
           if (url.includes("push.clients6.google.com/upload/")) {
             const hdrs = new Headers(init?.headers);
+            if (hdrs.get("x-goog-upload-command") === "start, upload, finalize") {
+              return new Response("", { status: 400 });
+            }
             if (hdrs.get("x-goog-upload-command") === "start") {
               transientCalls += 1;
               if (transientCalls === 1) return new Response("busy", { status: 503 });
@@ -3314,7 +3327,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       const upClient = new GeminiHttpClient({
         cookiesDir: dir,
         cookieRotationMode: "active",
-        fetchImpl: async (url) => {
+        fetchImpl: async (url, init) => {
           if (url.includes("RotateCookies")) {
             rotateCalls += 1;
             return new Response(")]}'\n[]", { status: 200 });
@@ -3326,6 +3339,10 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
             return new Response("/contrib_service/ttl_1d/uploaded_ok", { status: 200 });
           }
           if (url.includes("push.clients6.google.com/upload")) {
+            const cmd = new Headers(init?.headers).get("x-goog-upload-command");
+            if (cmd === "start, upload, finalize") {
+              return new Response("", { status: 400 });
+            }
             startCalls += 1;
             if (startCalls === 1) {
               // HTTP 200 Sign-In HTML page without x-goog-upload-url.
@@ -3694,7 +3711,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       // Active lockfile held by another process skips network RotateCookies cleanly.
       sharedClock += 600_000;
       const lockFile = join(dir, ".pro.rotate.lock");
-      writeFileSync(lockFile, "999999:0\n");
+      writeFileSync(lockFile, `${process.pid}:0\n`);
       const rotLocked = await peerB.rotateCookies("pro", { minIntervalSec: 600 });
       expect(rotLocked.skipped).toBe("locked_by_peer");
       expect(activeRotateHits).toBe(1);
@@ -4672,6 +4689,104 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         expect(sessionW11.pendingHandoffReason).toBeNull();
         driverW11.dispose();
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 7B-3: Visual relay non-auth upload failure sends a text-only recovery round instead of stranding waiting stub", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-relay-w7b3-"));
+    try {
+      const cfg = defaultConfig();
+      cfg.telemetry.capture_usage_on_session_start = false;
+      cfg.telemetry.capture_usage_on_session_end = false;
+      const accounts = defaultAccounts().accounts;
+      const appHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"AJ_w7","cfb2h":"boq_test","FdrFJe":"-222","TuX5cc":"en","h1eoVe":"https://push.clients6.google.com/upload/"};</script></html>`;
+
+      const makeChannelFrame = (cid: string, rid: string, rcid: string, text: string) => {
+        const payload = new Array(43).fill(null);
+        payload[1] = [cid, rid];
+        const candidate = new Array(38).fill(null);
+        candidate[0] = rcid;
+        candidate[1] = [text];
+        candidate[8] = [2];
+        payload[4] = [candidate];
+        payload[39] = "e6fa609c3fa255c0";
+        payload[42] = "Neon";
+        const msg = [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+        const f1 = JSON.stringify([[1, msg]]);
+        const f2 = JSON.stringify([[2, ["close"]]]);
+        return `${f1.length}\n${f1}${f2.length}\n${f2}`;
+      };
+
+      const img = join(dir, "non-auth-fail.png");
+      writeFileSync(img, Buffer.from("PNG_FAIL"));
+      const postedSendBodies: string[] = [];
+      let roundIdx = 0;
+
+      const client = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url, init) => {
+          if (url.includes("/app")) return new Response(appHtml, { status: 200 });
+          if (url.includes("push.clients6.google.com")) {
+            return new Response("bad upload payload", { status: 400 });
+          }
+          if (url.includes("processSession")) {
+            const body = String(init?.body ?? "");
+            if (body === "count=0") {
+              roundIdx += 1;
+              return new Response(`[["c","sid_w7_${roundIdx}"]]`, {
+                status: 200,
+                headers: { "x-http-session-id": `gsid_w7_${roundIdx}` },
+              });
+            }
+            if (body.includes("req0___data__=")) {
+              postedSendBodies.push(body);
+              return new Response("1\n0\n", { status: 200 });
+            }
+            if (roundIdx === 1) {
+              return new Response(
+                makeChannelFrame("c_w7_rec", "r_w7_1", "rc_w7_1", "Waiting for the attached image..."),
+                { status: 200 },
+              );
+            }
+            return new Response(
+              makeChannelFrame("c_w7_rec", "r_w7_2", "rc_w7_2", "Finished without visual inspection."),
+              { status: 200 },
+            );
+          }
+          return new Response(")]}'\n[]", { status: 200 });
+        },
+      });
+      client.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      const bootstrap = new BootstrapCache(client);
+      const pool = new GeminiHttpPool(accounts, client, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg, undefined, {
+        botGuardSolver: MOCK_BOTGUARD_SOLVER,
+      });
+
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      session.queueToolImage(img, "html_preview", "hash-w7-non-auth");
+
+      const res = await driver.runTurn({
+        session,
+        promptText: "Preview the layout",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("ok");
+      expect(roundIdx).toBe(2);
+      expect(postedSendBodies.length).toBe(2);
+      const recoveryBody = decodeURIComponent(postedSendBodies[1] ?? "");
+      expect(recoveryBody).toContain("Visual image relay upload failed");
+      expect(recoveryBody).toContain("html_preview");
+      expect(recoveryBody).toContain("c_w7_rec");
+      expect(res.text).toContain("Finished without visual inspection.");
+      expect(existsSync(img)).toBe(false);
+      expect(pool.isCooledDown(res.accountId)).toBe(false);
+      driver.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

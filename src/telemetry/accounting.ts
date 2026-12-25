@@ -365,6 +365,12 @@ function roundUsd(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
 }
 
+const MODEL_TIER_RANK: Record<CanonicalModelId, number> = {
+  "gemini-4-carbon": 3,
+  "gemini-4-neon": 2,
+  "gemini-4-helium": 1,
+};
+
 /**
  * Computes all S-tier telemetry fields deterministically for a single turn,
  * advancing the per-(account_id, session_id, interaction_mode) KV-cache state.
@@ -375,7 +381,8 @@ export function computeTurnAccounting(
 ): TurnAccountingResult {
   const canonicalModel = normalizeObservedModel(input.observed_model, input.requested_model);
   const requestedCanonical = mapSlugToCanonical(input.requested_model);
-  const wasDowngraded = requestedCanonical === "gemini-4-neon" && canonicalModel === "gemini-4-helium";
+  const wasDowngraded =
+    requestedCanonical !== null && MODEL_TIER_RANK[canonicalModel] < MODEL_TIER_RANK[requestedCanonical];
   const effort = normalizeEffortLevel(input.thinking_level);
   const tokenizerId = input.tokenizer_id ?? getActiveTokenizerId();
   const billingKind = resolveBillingKind(input.account_billing_kind, input.account_tier);

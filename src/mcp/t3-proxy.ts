@@ -11,6 +11,17 @@ const RECURSION_GUARDED_TOOLS = new Set([
 
 /** Keep blocking T3 wait calls comfortably under Google DevMode's ~60s MCP HTTP deadline. */
 const MAX_DEVMODE_WAIT_MS = 35_000;
+const DEFAULT_CALL_TIMEOUT_MS = 45_000;
+/** Above T3's 45s PreviewBrowser cold-install wait so PreviewBrowserInstallingError returns cleanly, under 55s hub limit. */
+const BROWSER_VISUAL_TIMEOUT_MS = 52_000;
+const BROWSER_VISUAL_TOOLS = new Set([
+  "html_preview",
+  "preview_open",
+  "preview_snapshot",
+  "device_screenshot",
+  "device_open",
+]);
+const TOOLS_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export interface T3EndpointConfig {
   url: string;
@@ -32,6 +43,7 @@ export class T3McpProxy {
   readonly authorization?: string;
   readonly maxDelegationDepth: number;
   private cachedTools: McpToolEntry[] = [];
+  private cachedToolsAt = 0;
   private readonly client: StreamableHttpMcpClient;
 
   constructor(config: T3EndpointConfig) {
@@ -63,8 +75,19 @@ export class T3McpProxy {
     await this.client.ensureInitialized(10_000, signal);
   }
 
+  invalidateToolsCache(): void {
+    this.cachedTools = [];
+    this.cachedToolsAt = 0;
+  }
+
   async listTools(refresh = false): Promise<McpToolEntry[]> {
-    if (!refresh && this.cachedTools.length > 0) return this.cachedTools;
+    if (
+      !refresh &&
+      this.cachedTools.length > 0 &&
+      Date.now() - this.cachedToolsAt < TOOLS_CACHE_TTL_MS
+    ) {
+      return this.cachedTools;
+    }
     try {
       const res = await this.client.rpc<{ tools?: ListedRemoteTool[] }>("tools/list", {}, 15_000);
       // Forward ALL T3 Code MCP tools (html_render, html_preview, preview_*, device_*, threads, etc.).
@@ -78,6 +101,7 @@ export class T3McpProxy {
         destructive: RECURSION_GUARDED_TOOLS.has(t.name),
         execute: (args, ctx) => this.callTool(t.name, args, ctx.delegationDepth, ctx.signal),
       }));
+      this.cachedToolsAt = Date.now();
     } catch (err) {
       logStderr("t3-proxy", `Failed to list T3 MCP tools: ${String(err)}`);
     }
@@ -129,6 +153,11 @@ export class T3McpProxy {
         callArgs.arguments = nestedArgs;
       }
     }
+    const effectiveToolName =
+      name === "tool_call" && typeof callArgs.name === "string" ? callArgs.name : name;
+    const timeoutMs = BROWSER_VISUAL_TOOLS.has(effectiveToolName)
+      ? BROWSER_VISUAL_TIMEOUT_MS
+      : DEFAULT_CALL_TIMEOUT_MS;
     try {
       const res = await this.client.rpc<{
         content?: Array<Record<string, unknown>>;
@@ -137,12 +166,13 @@ export class T3McpProxy {
       }>(
         "tools/call",
         { name, arguments: callArgs },
-        45_000,
+        timeoutMs,
         signal,
       );
       const normalized = normalizeContentBlocks(res);
       let content = normalized.content;
       let structuredContent = normalized.structuredContent;
+      let contentRewritten = false;
 
       // Compact orchestrator_capabilities to save Gemini quota:
       // - Always prune disabled providers with no runnable models (`!canRunChildTask && models.length === 0`)
@@ -178,15 +208,20 @@ export class T3McpProxy {
               };
               content = [{ type: "text", text: JSON.stringify(compacted) }];
               structuredContent = undefined;
+              contentRewritten = true;
             } else if (activeProviders.length < parsed.providers.length) {
               const filtered = { ...parsed, providers: activeProviders };
               content = [{ type: "text", text: JSON.stringify(filtered) }];
               structuredContent = undefined;
+              contentRewritten = true;
             }
           }
         } catch {
           // Leave raw text untouched if JSON shape changes.
         }
+      }
+      if (contentRewritten || name === "orchestrator_capabilities") {
+        structuredContent = undefined;
       }
       return {
         content,
@@ -196,6 +231,19 @@ export class T3McpProxy {
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       const clean = raw.replace(/^Error:\s*/i, "");
+      const isTimeout =
+        (err instanceof Error && err.name === "TimeoutError") ||
+        /timed out|TimeoutError/i.test(clean);
+      if (isTimeout) {
+        const hint =
+          effectiveToolName === "html_preview"
+            ? " (if T3 is still downloading chrome-headless-shell on first use, retry shortly)"
+            : "";
+        return textResult(
+          `T3 proxy error calling '${name}': timed out after ${timeoutMs}ms${hint}`,
+          true,
+        );
+      }
       return textResult(`T3 proxy error calling '${name}': ${redactSecrets(clean)}`, true);
     }
   }
@@ -241,11 +289,12 @@ export function resolveT3Endpoint(
         else extraHeaders[k] = v;
       }
     }
-    // Do NOT forward T3's deferred-proxy exposure header. Gemini Web freezes its tool
+    // Do NOT forward T3's deferred-proxy exposure headers. Gemini Web freezes its tool
     // list per turn, so we request the full T3 MCP tool inventory directly (T3 lists
-    // every registered tool when the t3-tool-exposure header is absent).
+    // every registered tool when t3-tool-exposure / t3-direct-tools headers are absent).
     for (const key of Object.keys(extraHeaders)) {
-      if (key.toLowerCase() === "t3-tool-exposure" || key.toLowerCase() === "x-t3-mcp-tool-exposure") {
+      const lower = key.toLowerCase();
+      if (lower === "t3-tool-exposure" || lower === "x-t3-mcp-tool-exposure" || lower === "t3-direct-tools") {
         delete extraHeaders[key];
       }
     }

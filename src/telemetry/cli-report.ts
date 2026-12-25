@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import type {
   AccountUsageSummary,
   DailyStatsRow,
@@ -207,10 +208,19 @@ export function formatUsageBreakdown(
   if (format === "json") {
     return JSON.stringify({ breakdown, calibration }, null, 2);
   }
+  const renderTable = (headers: string[], rows: string[][], numericCols: Set<number>) => {
+    if (format === "md") {
+      const line = (vals: string[]) => `| ${vals.map(escapeMarkdownCell).join(" | ")} |`;
+      return [line(headers), `| ${headers.map(() => "---").join(" | ")} |`, ...rows.map(line)].join(
+        "\n",
+      );
+    }
+    return formatTable(headers, rows, numericCols);
+  };
   const lines: string[] = [];
-  lines.push("Sensitivity Breakdown:");
+  lines.push(format === "md" ? "### Sensitivity Breakdown" : "Sensitivity Breakdown:");
   lines.push(
-    formatTable(
+    renderTable(
       ["scenario", "thinking_tok", "eff_tok", "api_cost"],
       [
         [
@@ -226,7 +236,7 @@ export function formatUsageBreakdown(
           fmtUsd(breakdown.current_db.api_cost_usd),
         ],
         [
-          "uncapped (AA High 2.35x)",
+          "uncapped (AA High)",
           String(breakdown.uncapped_aa_high.thinking_tokens),
           String(breakdown.uncapped_aa_high.effective_tokens),
           fmtUsd(breakdown.uncapped_aa_high.api_cost_usd),
@@ -242,13 +252,17 @@ export function formatUsageBreakdown(
     ),
   );
   lines.push(
-    `Flags: turns=${breakdown.turns}, downgraded(neon->helium)=${breakdown.downgraded_turns}, context_overflow(>1M)=${breakdown.context_overflow_turns}`,
+    `Flags: turns=${breakdown.turns}, downgraded(tier)=${breakdown.downgraded_turns}, context_overflow(>1M)=${breakdown.context_overflow_turns}`,
   );
   if (calibration.length > 0) {
     lines.push("");
-    lines.push("Quota Calibration (reset-safe monotonic positive deltas):");
     lines.push(
-      formatTable(
+      format === "md"
+        ? "### Quota Calibration (reset-safe monotonic positive deltas)"
+        : "Quota Calibration (reset-safe monotonic positive deltas):",
+    );
+    lines.push(
+      renderTable(
         ["account", "window", "snaps", "resets", "mono_delta_%", "used_%", "rem_%"],
         calibration.map((c) => [
           normalizeLegacyAccountDisplay(c.account_id),
@@ -348,6 +362,7 @@ export function formatExport(rows: ExportRow[], format: "csv" | "json"): string 
     "total_effective_tokens",
     "cost_cached_input_usd",
     "cost_fresh_input_usd",
+    "cost_cache_write_usd",
     "cost_output_usd",
     "cost_thinking_usd",
     "estimated_api_cost_usd",
@@ -355,12 +370,201 @@ export function formatExport(rows: ExportRow[], format: "csv" | "json"): string 
     "latency_ms",
     "usage_5h_delta_pct",
     "usage_weekly_delta_pct",
+    "was_downgraded",
+    "context_overflow",
+    "thinking_low_tokens",
+    "thinking_high_tokens",
     "status",
     "latest_5h_used_pct",
   ];
   const lines = [cols.join(",")];
   for (const r of rows) {
     lines.push(cols.map((c) => csvEscape(r[c])).join(","));
+  }
+  return lines.join("\n");
+}
+
+const PERF_PHASES = [
+  "acp_ready",
+  "bootstrap",
+  "custom-app",
+  "task-onboard",
+  "upload",
+  "botguard",
+  "channel-open-ready",
+  "channel-send",
+  "first-thought-frame",
+  "first-frame",
+  "turn_complete",
+  "mcp_tool",
+] as const;
+
+export interface PerfPhaseStats {
+  phase: string;
+  count: number;
+  p50_ms: number;
+  p90_ms: number;
+  max_ms: number;
+  last_ms: number;
+}
+
+export interface PerfSummaryResult {
+  log_path: string;
+  events_scanned: number;
+  phases: PerfPhaseStats[];
+  slowest_mcp_tools: Array<{
+    tool: string;
+    count: number;
+    p50_ms: number;
+    p90_ms: number;
+    max_ms: number;
+    last_ms: number;
+  }>;
+}
+
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return sorted[idx]!;
+}
+
+function computeStats(values: number[]): { count: number; p50_ms: number; p90_ms: number; max_ms: number; last_ms: number } {
+  const last = values[values.length - 1] ?? 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return {
+    count: sorted.length,
+    p50_ms: Math.round(percentile(sorted, 50)),
+    p90_ms: Math.round(percentile(sorted, 90)),
+    max_ms: Math.round(sorted[sorted.length - 1] ?? 0),
+    last_ms: Math.round(last),
+  };
+}
+
+export function formatPerfSummary(
+  logPath: string,
+  opts: { last?: number; json?: boolean } = {},
+): string {
+  const empty: PerfSummaryResult = {
+    log_path: logPath,
+    events_scanned: 0,
+    phases: [],
+    slowest_mcp_tools: [],
+  };
+  if (!existsSync(logPath)) {
+    return opts.json ? JSON.stringify(empty, null, 2) : `No perf log found at ${logPath}.`;
+  }
+
+  let rawLines: string[];
+  try {
+    rawLines = readFileSync(logPath, "utf8")
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+  } catch {
+    return opts.json ? JSON.stringify(empty, null, 2) : `Unable to read perf log at ${logPath}.`;
+  }
+
+  if (opts.last !== undefined && Number.isFinite(opts.last) && opts.last > 0) {
+    rawLines = rawLines.slice(-Math.floor(opts.last));
+  }
+
+  const phaseSet = new Set<string>(PERF_PHASES);
+  const byPhase = new Map<string, number[]>();
+  const byTool = new Map<string, number[]>();
+  let scanned = 0;
+
+  for (const line of rawLines) {
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    scanned += 1;
+    const msRaw =
+      typeof ev.elapsed_ms === "number"
+        ? ev.elapsed_ms
+        : typeof ev.duration_ms === "number"
+          ? ev.duration_ms
+          : null;
+    if (msRaw === null || !Number.isFinite(msRaw) || msRaw < 0) continue;
+
+    const kind = typeof ev.kind === "string" ? ev.kind : "";
+    const phase = typeof ev.phase === "string" ? ev.phase : "";
+    const matchedPhase = phaseSet.has(phase) ? phase : phaseSet.has(kind) ? kind : null;
+    if (matchedPhase) {
+      const list = byPhase.get(matchedPhase) ?? [];
+      list.push(msRaw);
+      byPhase.set(matchedPhase, list);
+    }
+
+    if (kind === "mcp_tool" || phase === "mcp_tool") {
+      const toolName =
+        (typeof ev.tool_name === "string" && ev.tool_name) ||
+        (typeof ev.tool === "string" && ev.tool) ||
+        (typeof ev.name === "string" && ev.name) ||
+        "unknown";
+      const list = byTool.get(toolName) ?? [];
+      list.push(msRaw);
+      byTool.set(toolName, list);
+    }
+  }
+
+  const phases: PerfPhaseStats[] = [];
+  for (const name of PERF_PHASES) {
+    const vals = byPhase.get(name);
+    if (!vals || vals.length === 0) continue;
+    phases.push({ phase: name, ...computeStats(vals) });
+  }
+
+  const slowestMcpTools = [...byTool.entries()]
+    .map(([tool, vals]) => ({ tool, ...computeStats(vals) }))
+    .sort((a, b) => b.max_ms - a.max_ms || b.p90_ms - a.p90_ms || b.last_ms - a.last_ms)
+    .slice(0, 3);
+
+  const summary: PerfSummaryResult = {
+    log_path: logPath,
+    events_scanned: scanned,
+    phases,
+    slowest_mcp_tools: slowestMcpTools,
+  };
+
+  if (opts.json) return JSON.stringify(summary, null, 2);
+  if (phases.length === 0 && slowestMcpTools.length === 0) {
+    return `No timed perf events found in ${logPath} (${scanned} event(s) scanned).`;
+  }
+
+  const lines: string[] = [];
+  lines.push(
+    formatTable(
+      ["phase", "count", "p50_ms", "p90_ms", "max_ms", "last_ms"],
+      phases.map((p) => [
+        p.phase,
+        String(p.count),
+        String(p.p50_ms),
+        String(p.p90_ms),
+        String(p.max_ms),
+        String(p.last_ms),
+      ]),
+      new Set([1, 2, 3, 4, 5]),
+    ),
+  );
+  if (slowestMcpTools.length > 0) {
+    lines.push("");
+    lines.push("Top 3 Slowest MCP Tools:");
+    lines.push(
+      formatTable(
+        ["tool", "count", "p50_ms", "p90_ms", "max_ms", "last_ms"],
+        slowestMcpTools.map((t) => [
+          t.tool,
+          String(t.count),
+          String(t.p50_ms),
+          String(t.p90_ms),
+          String(t.max_ms),
+          String(t.last_ms),
+        ]),
+        new Set([1, 2, 3, 4, 5]),
+      ),
+    );
   }
   return lines.join("\n");
 }

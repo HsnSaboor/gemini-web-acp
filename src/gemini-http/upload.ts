@@ -1,11 +1,22 @@
 import { readFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
+import { combineTimeoutSignal } from "../abort-utils.ts";
 import type { AccountEntry } from "../config.ts";
+import { mimeForFile } from "../mime-utils.ts";
+import { perfLog } from "../perf.ts";
 import { AuthExpiredError, detectAuthRedirect, type BootstrapCache, type WizGlobalData } from "./bootstrap.ts";
 import type { GeminiHttpClient } from "./client.ts";
 import { nextReqId, parseBatchexecuteResponse, type BatchExecuteFrame } from "./rpc.ts";
 
+export { mimeForFile };
+
 const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
+const SINGLE_SHOT_MAX_BYTES = 256 * 1024;
+let singleShotUnsupported = false;
+
+export function resetSingleShotCache(): void {
+  singleShotUnsupported = false;
+}
 
 export interface UploadedAttachment {
   url: string;
@@ -15,85 +26,11 @@ export interface UploadedAttachment {
   attachmentType: number;
 }
 
-const MIME_BY_EXT: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".svg": "image/svg+xml",
-  ".bmp": "image/bmp",
-  ".avif": "image/avif",
-  ".ico": "image/x-icon",
-  ".tiff": "image/tiff",
-  ".tif": "image/tiff",
-  ".heic": "image/heic",
-  ".mp4": "video/mp4",
-  ".webm": "video/webm",
-  ".mov": "video/quicktime",
-  ".mp3": "audio/mpeg",
-  ".wav": "audio/wav",
-  ".ogg": "audio/ogg",
-  ".m4a": "audio/mp4",
-  ".flac": "audio/flac",
-  ".aac": "audio/aac",
-  ".opus": "audio/opus",
-  ".pdf": "application/pdf",
-  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-  ".json": "application/json",
-  ".csv": "text/csv",
-  ".html": "text/html",
-  ".yaml": "text/yaml",
-  ".yml": "text/yaml",
-  ".xml": "application/xml",
-  ".ts": "text/plain",
-  ".tsx": "text/plain",
-  ".js": "text/plain",
-  ".jsx": "text/plain",
-  ".mjs": "text/plain",
-  ".cjs": "text/plain",
-  ".py": "text/plain",
-  ".go": "text/plain",
-  ".rs": "text/plain",
-  ".java": "text/plain",
-  ".dart": "text/plain",
-  ".kt": "text/plain",
-  ".c": "text/plain",
-  ".h": "text/plain",
-  ".cpp": "text/plain",
-  ".cc": "text/plain",
-  ".hpp": "text/plain",
-  ".cs": "text/plain",
-  ".rb": "text/plain",
-  ".php": "text/plain",
-  ".swift": "text/plain",
-  ".lua": "text/plain",
-  ".vue": "text/plain",
-  ".svelte": "text/plain",
-  ".toml": "text/plain",
-  ".log": "text/plain",
-  ".env": "text/plain",
-  ".sh": "text/x-shellscript",
-  ".bash": "text/x-shellscript",
-  ".zsh": "text/x-shellscript",
-  ".sql": "text/plain",
-  ".css": "text/css",
-  ".scss": "text/x-scss",
-};
-
 const CODE_EXTENSIONS = new Set([
   "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "py", "go", "rs", "java", "dart", "c", "h",
   "cpp", "cc", "hpp", "cs", "sh", "bash", "zsh", "css", "scss", "html", "yml", "yaml", "toml",
   "xml", "sql", "md", "swift", "kt", "rb", "php", "lua", "vue", "svelte",
 ]);
-
-export function mimeForFile(fileName: string): string {
-  return MIME_BY_EXT[extname(fileName).toLowerCase()] ?? "application/octet-stream";
-}
 
 export function attachmentTypeFor(mimeType: string, fileName: string): number {
   if (mimeType === "application/json") return 5;
@@ -139,29 +76,6 @@ function isHtmlLikeResponse(res: Response, text: string): boolean {
   if (isHtmlBody(text)) return true;
   const ct = res.headers.get("content-type") ?? "";
   return /text\/html/i.test(ct);
-}
-
-function combineUploadSignal(
-  signal: AbortSignal | undefined,
-  timeoutMs: number,
-): { signal: AbortSignal; cleanup: () => void } {
-  const controller = new AbortController();
-  const onParentAbort = () => controller.abort(signal?.reason ?? new Error("upload aborted"));
-  if (signal) {
-    if (signal.aborted) onParentAbort();
-    else signal.addEventListener("abort", onParentAbort, { once: true });
-  }
-  const timer = setTimeout(() => {
-    controller.abort(new Error(`attachment upload timed out after ${timeoutMs}ms`));
-  }, timeoutMs);
-  timer.unref?.();
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener("abort", onParentAbort);
-    },
-  };
 }
 
 export function isUploadAuthError(err: unknown): boolean {
@@ -259,8 +173,9 @@ async function uploadFile(params: {
   fileName: string;
   data: Buffer;
   mimeType: string;
+  attempt: number;
   signal?: AbortSignal;
-}): Promise<{ url: string; mimeType: string }> {
+}): Promise<{ url: string; mimeType: string; singleShot: boolean }> {
   const pushUrl = params.wiz.uploadUrl || "https://push.clients6.google.com/upload/";
   const startUrlObj = new URL(pushUrl);
   if (params.account.user_index > 0) {
@@ -277,6 +192,85 @@ async function uploadFile(params: {
     ...(params.wiz.pushId ? { "push-id": params.wiz.pushId } : {}),
     ...(params.wiz.pctx ? { "x-client-pctx": params.wiz.pctx } : {}),
   };
+  const bytes = params.data.length;
+
+  // Attempt single-shot Scotty upload for small ASCII-named files (<256KB) to eliminate an HTTP RTT.
+  // Automatically fall back to the 2-step resumable flow if the server doesn't return an upload path directly.
+  const hasNonAsciiFileName = /[^\x20-\x7E]/.test(params.fileName);
+  if (!singleShotUnsupported && bytes < SINGLE_SHOT_MAX_BYTES && !hasNonAsciiFileName) {
+    const singleStartedAt = performance.now();
+    try {
+      const singleRes = await params.client.request(params.account.profile, startUrl, {
+        method: "POST",
+        extraHeaders: {
+          ...uploadHeaders,
+          "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+          "x-goog-upload-protocol": "resumable",
+          "x-goog-upload-command": "start, upload, finalize",
+          "x-goog-upload-offset": "0",
+          "x-goog-upload-header-content-length": String(bytes),
+          "x-goog-upload-header-content-type": params.mimeType,
+          "x-goog-upload-file-name": params.fileName,
+        },
+        body: new Uint8Array(params.data),
+        signal: params.signal,
+      });
+      const singleText = (await singleRes.text().catch(() => "")).trim();
+      const singleElapsed = Math.round(performance.now() - singleStartedAt);
+      if (
+        singleRes.ok &&
+        isUploadPathBody(singleText) &&
+        !detectAuthRedirect(singleRes.url || startUrl, singleRes.status, singleText)
+      ) {
+        perfLog("upload_start", {
+          account_id: params.account.id,
+          attempt: params.attempt,
+          bytes,
+          single_shot: true,
+          elapsed_ms: singleElapsed,
+          ok: true,
+        });
+        return { url: singleText, mimeType: params.mimeType, singleShot: true };
+      }
+      if (singleRes.status === 401 || singleRes.status === 403) {
+        perfLog("upload_start", {
+          account_id: params.account.id,
+          attempt: params.attempt,
+          bytes,
+          single_shot: true,
+          elapsed_ms: singleElapsed,
+          ok: false,
+          status: singleRes.status,
+        });
+        throw new Error(`attachment upload start HTTP ${singleRes.status}: ${sanitizeResponseSnippet(singleText)}`);
+      }
+      if (singleRes.status === 400 || singleRes.status === 405 || singleRes.status === 501) {
+        singleShotUnsupported = true;
+      }
+      perfLog("upload_start", {
+        account_id: params.account.id,
+        attempt: params.attempt,
+        bytes,
+        single_shot: true,
+        elapsed_ms: singleElapsed,
+        ok: false,
+        status: singleRes.status,
+      });
+    } catch (err) {
+      if (params.signal?.aborted || isUploadAuthError(err)) throw err;
+      perfLog("upload_start", {
+        account_id: params.account.id,
+        attempt: params.attempt,
+        bytes,
+        single_shot: true,
+        elapsed_ms: Math.round(performance.now() - singleStartedAt),
+        ok: false,
+      });
+      // Fall through to 2-step upload.
+    }
+  }
+
+  const startStartedAt = performance.now();
   const startRes = await params.client.request(params.account.profile, startUrl, {
     method: "POST",
     extraHeaders: {
@@ -284,17 +278,35 @@ async function uploadFile(params: {
       "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
       "x-goog-upload-protocol": "resumable",
       "x-goog-upload-command": "start",
-      "x-goog-upload-header-content-length": String(params.data.length),
+      "x-goog-upload-header-content-length": String(bytes),
     },
     body: `File name: ${params.fileName}`,
     signal: params.signal,
   });
   if (!startRes.ok) {
+    perfLog("upload_start", {
+      account_id: params.account.id,
+      attempt: params.attempt,
+      bytes,
+      single_shot: false,
+      elapsed_ms: Math.round(performance.now() - startStartedAt),
+      ok: false,
+      status: startRes.status,
+    });
     const text = await startRes.text().catch(() => "");
     throw new Error(`attachment upload start HTTP ${startRes.status}: ${sanitizeResponseSnippet(text)}`);
   }
   const uploadUrl = startRes.headers.get("x-goog-upload-url");
   if (!uploadUrl) {
+    perfLog("upload_start", {
+      account_id: params.account.id,
+      attempt: params.attempt,
+      bytes,
+      single_shot: false,
+      elapsed_ms: Math.round(performance.now() - startStartedAt),
+      ok: false,
+      status: startRes.status,
+    });
     const body = await startRes.text().catch(() => "");
     if (detectAuthRedirect(startRes.url || startUrl, startRes.status, body) || isHtmlLikeResponse(startRes, body)) {
       throw new Error(
@@ -306,7 +318,16 @@ async function uploadFile(params: {
     );
   }
   await startRes.body?.cancel().catch(() => {});
+  perfLog("upload_start", {
+    account_id: params.account.id,
+    attempt: params.attempt,
+    bytes,
+    single_shot: false,
+    elapsed_ms: Math.round(performance.now() - startStartedAt),
+    ok: true,
+  });
 
+  const finalizeStartedAt = performance.now();
   const finalRes = await params.client.request(params.account.profile, uploadUrl, {
     method: "POST",
     extraHeaders: {
@@ -319,17 +340,44 @@ async function uploadFile(params: {
     signal: params.signal,
   });
   const path = (await finalRes.text()).trim();
+  const finalizeElapsed = Math.round(performance.now() - finalizeStartedAt);
   if (!finalRes.ok || !path) {
+    perfLog("upload_finalize", {
+      account_id: params.account.id,
+      attempt: params.attempt,
+      bytes,
+      single_shot: false,
+      elapsed_ms: finalizeElapsed,
+      ok: false,
+      status: finalRes.status,
+    });
     throw new Error(
       `attachment upload finalize HTTP ${finalRes.status}: ${sanitizeResponseSnippet(path)}`,
     );
   }
   if (detectAuthRedirect(finalRes.url || uploadUrl, finalRes.status, path) || isHtmlLikeResponse(finalRes, path)) {
+    perfLog("upload_finalize", {
+      account_id: params.account.id,
+      attempt: params.attempt,
+      bytes,
+      single_shot: false,
+      elapsed_ms: finalizeElapsed,
+      ok: false,
+      status: finalRes.status,
+    });
     throw new Error(
       `attachment upload finalize auth/HTML response (HTTP ${finalRes.status}): ${sanitizeResponseSnippet(path)}`,
     );
   }
-  return { url: path, mimeType: params.mimeType };
+  perfLog("upload_finalize", {
+    account_id: params.account.id,
+    attempt: params.attempt,
+    bytes,
+    single_shot: false,
+    elapsed_ms: finalizeElapsed,
+    ok: true,
+  });
+  return { url: path, mimeType: params.mimeType, singleShot: false };
 }
 
 async function processFile(params: {
@@ -340,8 +388,12 @@ async function processFile(params: {
   url: string;
   fileName: string;
   mimeType: string;
+  attempt: number;
+  bytes: number;
+  singleShot: boolean;
   signal?: AbortSignal;
 }): Promise<string> {
+  const startedAt = performance.now();
   const inner = JSON.stringify([
     [[params.url, null, 1, params.mimeType], params.fileName, null, null, null, null, null, null, [0]],
     null,
@@ -372,10 +424,29 @@ async function processFile(params: {
   });
   const text = await res.text();
   const snippet = sanitizeResponseSnippet(text);
+  const elapsedMs = Math.round(performance.now() - startedAt);
   if (!res.ok) {
+    perfLog("upload_process_file", {
+      account_id: params.account.id,
+      attempt: params.attempt,
+      bytes: params.bytes,
+      single_shot: params.singleShot,
+      elapsed_ms: elapsedMs,
+      ok: false,
+      status: res.status,
+    });
     throw new Error(`ProcessFile HTTP ${res.status}: ${snippet}`);
   }
   if (detectAuthRedirect(res.url || url, res.status, text) || isHtmlLikeResponse(res, text)) {
+    perfLog("upload_process_file", {
+      account_id: params.account.id,
+      attempt: params.attempt,
+      bytes: params.bytes,
+      single_shot: params.singleShot,
+      elapsed_ms: elapsedMs,
+      ok: false,
+      status: res.status,
+    });
     throw new Error(`ProcessFile auth/HTML response (HTTP ${res.status}): ${snippet}`);
   }
   const frames = parseBatchexecuteResponse(text);
@@ -384,31 +455,56 @@ async function processFile(params: {
     params.mimeType,
     params.url,
   ]);
-  if (fileId) return fileId;
+  if (fileId) {
+    perfLog("upload_process_file", {
+      account_id: params.account.id,
+      attempt: params.attempt,
+      bytes: params.bytes,
+      single_shot: params.singleShot,
+      elapsed_ms: elapsedMs,
+      ok: true,
+    });
+    return fileId;
+  }
+  perfLog("upload_process_file", {
+    account_id: params.account.id,
+    attempt: params.attempt,
+    bytes: params.bytes,
+    single_shot: params.singleShot,
+    elapsed_ms: elapsedMs,
+    ok: false,
+    error_code: errorCode,
+  });
   const codePart = errorCode !== null ? ` errorCode=${errorCode}` : "";
   throw new Error(
     `ProcessFile response did not include an attachment ID (HTTP ${res.status}${codePart}): ${snippet}`,
   );
 }
 
-export async function uploadPath(params: {
+/** Upload an in-memory Buffer directly without touching disk. */
+export async function uploadBuffer(params: {
   client: GeminiHttpClient;
   bootstrap: BootstrapCache;
   wiz: WizGlobalData;
   account: Pick<AccountEntry, "id" | "profile" | "user_index">;
   modelHeaderJson: string;
-  filePath: string;
+  data: Buffer;
+  fileName: string;
+  mimeType?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
   onWizRefreshed?: (wiz: WizGlobalData) => void;
 }): Promise<UploadedAttachment> {
-  const data = await readFile(params.filePath);
-  const fileName = basename(params.filePath);
-  const mimeType = mimeForFile(fileName);
+  const { data, fileName } = params;
+  const mimeType = params.mimeType ?? mimeForFile(fileName);
   const timeoutMs = params.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
 
-  const attemptUpload = async (wiz: WizGlobalData): Promise<UploadedAttachment> => {
-    const combined = combineUploadSignal(params.signal, timeoutMs);
+  const attemptUpload = async (wiz: WizGlobalData, attempt: number): Promise<UploadedAttachment> => {
+    const combined = combineTimeoutSignal(
+      params.signal,
+      timeoutMs,
+      `attachment upload timed out after ${timeoutMs}ms`,
+    );
     try {
       const uploaded = await uploadFile({
         client: params.client,
@@ -417,6 +513,7 @@ export async function uploadPath(params: {
         fileName,
         data,
         mimeType,
+        attempt,
         signal: combined.signal,
       });
       const fileId = await processFile({
@@ -427,6 +524,9 @@ export async function uploadPath(params: {
         url: uploaded.url,
         fileName,
         mimeType: uploaded.mimeType,
+        attempt,
+        bytes: data.length,
+        singleShot: uploaded.singleShot,
         signal: combined.signal,
       });
       return {
@@ -445,7 +545,7 @@ export async function uploadPath(params: {
   let lastErr: unknown;
   for (let attempt = 0; attempt < UPLOAD_MAX_ATTEMPTS; attempt += 1) {
     try {
-      return await attemptUpload(wiz);
+      return await attemptUpload(wiz, attempt);
     } catch (err) {
       lastErr = err;
       if (params.signal?.aborted || attempt === UPLOAD_MAX_ATTEMPTS - 1) throw err;
@@ -465,11 +565,57 @@ export async function uploadPath(params: {
         wiz = await params.bootstrap.get(params.account, true);
         params.onWizRefreshed?.(wiz);
       } else {
-        await new Promise((resolve) => setTimeout(resolve, UPLOAD_BACKOFF_MS[attempt] ?? 800));
+        const delayMs = UPLOAD_BACKOFF_MS[attempt] ?? 800;
+        await new Promise<void>((resolve, reject) => {
+          if (params.signal?.aborted) {
+            reject(params.signal.reason ?? new Error("upload aborted"));
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(params.signal?.reason ?? new Error("upload aborted"));
+          };
+          const timer = setTimeout(() => {
+            params.signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, delayMs);
+          timer.unref?.();
+          params.signal?.addEventListener("abort", onAbort, { once: true });
+        });
       }
     }
   }
   throw lastErr;
+}
+
+export async function uploadPath(params: {
+  client: GeminiHttpClient;
+  bootstrap: BootstrapCache;
+  wiz: WizGlobalData;
+  account: Pick<AccountEntry, "id" | "profile" | "user_index">;
+  modelHeaderJson: string;
+  filePath: string;
+  data?: Buffer;
+  mimeType?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  onWizRefreshed?: (wiz: WizGlobalData) => void;
+}): Promise<UploadedAttachment> {
+  const data = params.data ?? (await readFile(params.filePath));
+  const fileName = basename(params.filePath);
+  return uploadBuffer({
+    client: params.client,
+    bootstrap: params.bootstrap,
+    wiz: params.wiz,
+    account: params.account,
+    modelHeaderJson: params.modelHeaderJson,
+    data,
+    fileName,
+    mimeType: params.mimeType,
+    signal: params.signal,
+    timeoutMs: params.timeoutMs,
+    onWizRefreshed: params.onWizRefreshed,
+  });
 }
 
 export function attachmentPayload(file: UploadedAttachment): unknown[] {

@@ -44,17 +44,306 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
     expect(get.status).toBe(405);
   });
 
-  test("supports MCP 2026-07-28 server/discover and stateless _meta envelope", async () => {
+  test("supports MCP 2026-07-28 server/discover, ttlMs/cacheScope, and stateless _meta envelope", async () => {
     const res = await fetch(server.url, {
       method: "POST",
-      headers: { "content-type": "application/json", "Mcp-Method": "server/discover" },
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "server/discover",
+      },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: {} }),
     });
+    expect(res.status).toBe(200);
     const body = (await res.json()) as {
-      result: { supportedVersions: string[]; _meta: Record<string, { name?: string; version?: string }> };
+      result: {
+        supportedVersions: string[];
+        ttlMs?: number;
+        cacheScope?: string;
+        _meta: Record<string, { name?: string; version?: string }>;
+      };
     };
     expect(body.result.supportedVersions).toContain("2026-07-28");
+    expect(body.result.ttlMs).toBe(0);
+    expect(body.result.cacheScope).toBe("private");
     expect(body.result._meta["io.modelcontextprotocol/serverInfo"]?.version).toBe("2.0.0");
+
+    const modernListRes = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/list",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    expect(modernListRes.status).toBe(200);
+    const modernListJson = (await modernListRes.json()) as {
+      result: { ttlMs?: number; cacheScope?: string; tools: Array<{ name: string }> };
+    };
+    expect(modernListJson.result.ttlMs).toBe(0);
+    expect(modernListJson.result.cacheScope).toBe("private");
+    expect(modernListJson.result.tools.some((t) => t.name === "read")).toBe(true);
+  });
+
+  test("enforces SEP-2243 headers on MCP 2026-07-28 requests (-32020) while keeping 2025-* legacy compatible", async () => {
+    // Missing MCP-Protocol-Version on server/discover
+    const missingVer = await fetch(server.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", "Mcp-Method": "server/discover" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "server/discover", params: {} }),
+    });
+    expect(missingVer.status).toBe(400);
+    expect(((await missingVer.json()) as { error: { code: number } }).error.code).toBe(-32020);
+
+    // Missing Mcp-Method on modern ping
+    const missingMethod = await fetch(server.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", "MCP-Protocol-Version": "2026-07-28" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "ping" }),
+    });
+    expect(missingMethod.status).toBe(400);
+    expect(((await missingMethod.json()) as { error: { code: number } }).error.code).toBe(-32020);
+
+    // Mismatched Mcp-Method
+    const badMethod = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/list",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "ping" }),
+    });
+    expect(badMethod.status).toBe(400);
+    expect(((await badMethod.json()) as { error: { code: number } }).error.code).toBe(-32020);
+
+    // Missing Mcp-Name on modern tools/call
+    const missingName = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 13,
+        method: "tools/call",
+        params: { name: "read", arguments: { path: "note.txt", session_id: session.sessionId } },
+      }),
+    });
+    expect(missingName.status).toBe(400);
+    expect(((await missingName.json()) as { error: { code: number } }).error.code).toBe(-32020);
+
+    // Mismatched Mcp-Name on modern tools/call
+    const badName = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "write",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 14,
+        method: "tools/call",
+        params: { name: "read", arguments: { path: "note.txt", session_id: session.sessionId } },
+      }),
+    });
+    expect(badName.status).toBe(400);
+    expect(((await badName.json()) as { error: { code: number } }).error.code).toBe(-32020);
+
+    // Base64-encoded Mcp-Name matching body.params.name succeeds
+    const b64Read = `=?base64?${Buffer.from("read", "utf8").toString("base64")}?=`;
+    const okB64Name = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": b64Read,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 15,
+        method: "tools/call",
+        params: { name: "read", arguments: { path: "note.txt", session_id: session.sessionId } },
+      }),
+    });
+    expect(okB64Name.status).toBe(200);
+    const okB64Json = (await okB64Name.json()) as { result?: { isError?: boolean } };
+    expect(okB64Json.result?.isError).toBeFalsy();
+
+    // Base64-encoded Mcp-Name mismatching body.params.name fails with 400 / -32020
+    const b64Write = `=?base64?${Buffer.from("write", "utf8").toString("base64")}?=`;
+    const badB64Name = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": b64Write,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 16,
+        method: "tools/call",
+        params: { name: "read", arguments: { path: "note.txt", session_id: session.sessionId } },
+      }),
+    });
+    expect(badB64Name.status).toBe(400);
+    expect(((await badB64Name.json()) as { error: { code: number } }).error.code).toBe(-32020);
+
+    // notifications/initialized returns 202 even with 2026-07-28 and no Mcp-Method header
+    const notifNoMethod = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    expect(notifNoMethod.status).toBe(202);
+
+    // Notification WITH mismatched Mcp-Method still rejects with 400 / -32020
+    const notifBadMethod = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/list",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    expect(notifBadMethod.status).toBe(400);
+    expect(((await notifBadMethod.json()) as { error: { code: number } }).error.code).toBe(-32020);
+
+    // Tolerate omitted Mcp-Method on server/discover when MCP-Protocol-Version is 2026-07-28
+    const discoverNoMethod = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 17, method: "server/discover", params: {} }),
+    });
+    expect(discoverNoMethod.status).toBe(200);
+    const discoverJson = (await discoverNoMethod.json()) as { result: { supportedVersions: string[] } };
+    expect(discoverJson.result.supportedVersions).toContain("2026-07-28");
+  });
+
+  test("caps initialize protocolVersion negotiation to 2025-11-25 (never echoes 2026-07-28)", async () => {
+    const res = await fetch(server.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "initialize",
+        params: { protocolVersion: "2026-07-28" },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { result: { protocolVersion: string } };
+    expect(json.result.protocolVersion).toBe("2025-11-25");
+  });
+
+  test("invokes onPromoted and exposes secret when peer promotes to primary", async () => {
+    const secret = "promote-secret-0123456789";
+    const primaryCfg = defaultConfig(secret);
+    primaryCfg.mcp.port = 0;
+    const primary = startMcpServer({
+      config: primaryCfg.mcp,
+      getSession: () => null,
+    });
+    let promotedCount = 0;
+    const peerCfg = defaultConfig(secret);
+    peerCfg.mcp.port = primary.port;
+    const peer = startMcpServer({
+      config: peerCfg.mcp,
+      getSession: () => null,
+      onPromoted: () => {
+        promotedCount += 1;
+      },
+    });
+    try {
+      expect(primary.secret).toBe(secret);
+      expect(peer.secret).toBe(secret);
+      expect(peer.isPrimary).toBe(false);
+      primary.stop();
+      const deadline = Date.now() + 6_000;
+      while (!peer.isPrimary && Date.now() < deadline) {
+        await Bun.sleep(100);
+      }
+      expect(peer.isPrimary).toBe(true);
+      expect(promotedCount).toBe(1);
+    } finally {
+      peer.stop();
+      primary.stop();
+    }
+  });
+
+  test("serves GET /internal/botguard-token on primary hub only with localhost/auth guards", async () => {
+    const secret = "bg-hub-secret-0123456789";
+    const bgCfg = defaultConfig(secret);
+    bgCfg.mcp.port = 0;
+    let calls = 0;
+    const primary = startMcpServer({
+      config: bgCfg.mcp,
+      getSession: () => null,
+      getBotGuardToken: async () => {
+        calls += 1;
+        return { response: "tok-warm-abc", salt: "salt-123" };
+      },
+    });
+    const peerCfg = defaultConfig(secret);
+    peerCfg.mcp.port = primary.port;
+    const peer = startMcpServer({
+      config: peerCfg.mcp,
+      getSession: () => null,
+      getBotGuardToken: async () => ({ response: "tok-peer", salt: "salt-peer" }),
+    });
+    try {
+      const unauthRes = await fetch(`http://127.0.0.1:${primary.port}/internal/botguard-token`);
+      expect(unauthRes.status).toBe(401);
+      expect(calls).toBe(0);
+
+      const okSecretHeader = await fetch(`http://127.0.0.1:${primary.port}/internal/botguard-token`, {
+        headers: { "x-gemini-acp-secret": secret },
+      });
+      expect(okSecretHeader.status).toBe(200);
+      expect(await okSecretHeader.json()).toEqual({ ok: true, token: { response: "tok-warm-abc", salt: "salt-123" } });
+      expect(calls).toBe(1);
+
+      const okBearer = await fetch(`http://127.0.0.1:${primary.port}/internal/botguard-token`, {
+        headers: { authorization: `Bearer ${secret}` },
+      });
+      expect(okBearer.status).toBe(200);
+
+      const badAuth = await fetch(`http://127.0.0.1:${primary.port}/internal/botguard-token`, {
+        headers: { authorization: "Bearer wrong-secret" },
+      });
+      expect(badAuth.status).toBe(401);
+
+      const badOrigin = await fetch(`http://127.0.0.1:${primary.port}/internal/botguard-token`, {
+        headers: { origin: "https://gemini.google.com", "x-gemini-acp-secret": secret },
+      });
+      expect(badOrigin.status).toBe(403);
+
+      const badMethod = await fetch(`http://127.0.0.1:${primary.port}/internal/botguard-token`, { method: "POST" });
+      expect(badMethod.status).toBe(405);
+
+      expect(peer.isPrimary).toBe(false);
+      const peerRes = await fetch(`http://127.0.0.1:${peer.port}/internal/botguard-token`, {
+        headers: { "x-gemini-acp-secret": secret },
+      });
+      expect(peerRes.status).toBe(404);
+    } finally {
+      peer.stop();
+      primary.stop();
+    }
   });
 
   test("supports initialize, tools/list annotations, and tools/call telemetry", async () => {
@@ -86,9 +375,16 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
     expect(readTool.annotations.readOnlyHint).toBe(true);
     expect(readTool.annotations.destructiveHint).toBe(false);
 
+    const beforeCalls = session.activeTurn?.mcpCallCount ?? 0;
+    const beforeTokens = session.activeTurn?.mcpResultTokens ?? 0;
     const callRes = await fetch(server.url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "read",
+      },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 3,
@@ -105,8 +401,8 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
     };
     expect(callJson.result.content[0]?.text).toContain("hello mcp");
     expect(callJson.result._meta["io.modelcontextprotocol/serverInfo"]).toBeDefined();
-    expect(session.activeTurn?.mcpCallCount).toBe(1);
-    expect(session.activeTurn?.mcpResultTokens).toBeGreaterThan(0);
+    expect(session.activeTurn?.mcpCallCount).toBe(beforeCalls + 1);
+    expect(session.activeTurn?.mcpResultTokens).toBeGreaterThan(beforeTokens);
   });
 
   test("stale session_id falls back to the active local session instead of erroring", async () => {
@@ -346,13 +642,14 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
     });
     expect(badOrigin.status).toBe(403);
 
-    // Trusted Origin + MCP-Protocol-Version: 2026-07-28 -> 200 with resultType: "complete"
+    // Trusted Origin + MCP-Protocol-Version: 2026-07-28 + Mcp-Method -> 200 with resultType: "complete"
     const goodModern = await fetch(server.url, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         origin: "https://gemini.google.com",
         "mcp-protocol-version": "2026-07-28",
+        "mcp-method": "ping",
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
     });
@@ -547,7 +844,11 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
     try {
       const discRes = await fetch(srv.url, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": "server/discover",
+        },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover" }),
       });
       const discJson = (await discRes.json()) as { result: { supportedVersions: string[] } };
@@ -1358,6 +1659,167 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       expect(observed.execArgs.tool_without_session_id?.session_id).toBeUndefined();
       expect(observed.execArgs.tool_without_session_id?.query).toBe("world");
     } finally {
+      hub.stop();
+    }
+  });
+
+  test("Wave 7B-2: stages resource image blobs, strips data URIs, handles image/bmp, strips error images, and reports exhausted relay budget", async () => {
+    const cfg = defaultConfig("test-secret-wave7b2-images");
+    cfg.mcp.port = 0;
+    cfg.mcp.load_pi_extensions = false;
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    const pngB64 = pngBytes.toString("base64");
+    const bmpBytes = Buffer.from("BM\x36\x00\x00\x00", "binary");
+    const bmpB64 = bmpBytes.toString("base64");
+
+    const queued: Array<{ path: string; toolName: string; hash: string }> = [];
+    let relaysRemaining = 4;
+
+    const sess = {
+      sessionId: "wave7b2-images",
+      cwd,
+      delegationDepth: 0,
+      activeTurnUuid: "turn-wave7b2",
+      getVisualRelaysRemaining: () => relaysRemaining,
+      queueToolImage(filePath: string, toolName: string, hash: string) {
+        if (relaysRemaining <= 0) return false;
+        queued.push({ path: filePath, toolName, hash });
+        return true;
+      },
+      getTools: () => [
+        {
+          name: "resource_img_tool",
+          description: "Returns a resource image blob",
+          target: "user_mcp" as const,
+          destructive: false,
+          inputSchema: { type: "object", properties: {} },
+          async execute() {
+            return {
+              content: [
+                {
+                  type: "resource" as const,
+                  resource: {
+                    uri: "file:///tmp/screenshot.png",
+                    mimeType: "image/png; charset=binary",
+                    blob: pngB64,
+                  },
+                },
+              ],
+            };
+          },
+        },
+        {
+          name: "data_uri_bmp_tool",
+          description: "Returns a data: URI image/bmp block",
+          target: "user_mcp" as const,
+          destructive: false,
+          inputSchema: { type: "object", properties: {} },
+          async execute() {
+            return {
+              content: [
+                {
+                  type: "image" as const,
+                  mimeType: "image/bmp",
+                  data: `data:image/bmp;base64,${bmpB64}`,
+                },
+              ],
+            };
+          },
+        },
+        {
+          name: "error_with_img_tool",
+          description: "Returns isError: true with image and resource image blocks",
+          target: "user_mcp" as const,
+          destructive: false,
+          inputSchema: { type: "object", properties: {} },
+          async execute() {
+            return {
+              isError: true,
+              content: [
+                { type: "text" as const, text: "boom" },
+                { type: "image" as const, mimeType: "image/png", data: pngB64 },
+                {
+                  type: "resource" as const,
+                  resource: {
+                    uri: "mem://err.png",
+                    mimeType: "image/png",
+                    blob: pngB64,
+                  },
+                },
+              ],
+            };
+          },
+        },
+      ],
+    };
+
+    const hub = startMcpServer({
+      config: cfg.mcp,
+      getSession: (id) => (!id || id === sess.sessionId ? sess : null),
+    });
+
+    const callTool = async (id: number, name: string) =>
+      (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name, arguments: { session_id: sess.sessionId } },
+          }),
+        })
+      ).json()) as {
+        result: {
+          isError?: boolean;
+          content: Array<{ type: string; text?: string; data?: string; resource?: Record<string, unknown> }>;
+        };
+      };
+
+    const { readFileSync: readBuf, unlinkSync: rmFile } = await import("node:fs");
+    try {
+      // 1. type: "resource" image blob is staged & stripped to compact text stub
+      const r1 = await callTool(701, "resource_img_tool");
+      expect(r1.result.content.some((b) => b.type === "resource")).toBe(false);
+      expect(r1.result.content[0]?.text).toBe("[resource image: file:///tmp/screenshot.png]");
+      expect(r1.result.content.some((b) => (b.text ?? "").includes("queued for visual attachment"))).toBe(true);
+      expect(queued.length).toBe(1);
+      expect(queued[0]!.path.endsWith(".png")).toBe(true);
+      expect(readBuf(queued[0]!.path).equals(pngBytes)).toBe(true);
+
+      // 2. data:image/bmp;base64,... URI prefix stripped & .bmp extension preserved
+      const r2 = await callTool(702, "data_uri_bmp_tool");
+      expect(r2.result.content.some((b) => b.type === "image")).toBe(false);
+      expect(queued.length).toBe(2);
+      expect(queued[1]!.path.endsWith(".bmp")).toBe(true);
+      expect(readBuf(queued[1]!.path).equals(bmpBytes)).toBe(true);
+
+      // 3. isError: true strips image pixels from wire without queuing relay
+      const r3 = await callTool(703, "error_with_img_tool");
+      expect(r3.result.isError).toBe(true);
+      expect(r3.result.content.some((b) => b.type === "image" || b.type === "resource")).toBe(false);
+      const errTexts = r3.result.content.map((b) => b.text ?? "").join("\n");
+      expect(errTexts).toContain("boom");
+      expect(errTexts).toContain("[image omitted from error result]");
+      expect(errTexts).toContain("[resource image omitted from error result: mem://err.png]");
+      expect(queued.length).toBe(2);
+
+      // 4. Exhausted visual relay budget emits explicit non-waiting notice
+      relaysRemaining = 0;
+      const r4 = await callTool(704, "resource_img_tool");
+      expect(r4.result.content.some((b) => b.type === "resource")).toBe(false);
+      const r4Text = r4.result.content.map((b) => b.text ?? "").join("\n");
+      expect(r4Text).toContain("[resource image: file:///tmp/screenshot.png]");
+      expect(r4Text).toContain("per-turn visual relay limit was reached");
+      expect(r4Text).toContain("Do NOT wait for an image attachment");
+      expect(r4Text).not.toContain("queued for visual attachment");
+      expect(queued.length).toBe(2);
+    } finally {
+      for (const item of queued) {
+        try { rmFile(item.path); } catch {}
+      }
       hub.stop();
     }
   });

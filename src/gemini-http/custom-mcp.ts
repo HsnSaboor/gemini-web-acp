@@ -1,5 +1,6 @@
 import type { AccountEntry } from "../config.ts";
-import type { BootstrapCache } from "./bootstrap.ts";
+import { perfLog } from "../perf.ts";
+import type { BootstrapCache, WizGlobalData } from "./bootstrap.ts";
 import type { GeminiHttpClient } from "./client.ts";
 import { callBatchExecute, type BatchExecuteFrame } from "./rpc.ts";
 
@@ -107,22 +108,48 @@ async function customRpc(params: {
   payload: unknown;
   sourcePath?: string;
   extension: string;
+  wiz?: WizGlobalData;
+  perfMark?: string;
 }): Promise<BatchExecuteFrame> {
-  return callBatchExecute({
-    client: params.client,
-    bootstrap: params.bootstrap,
-    account: params.account,
-    rpcId: params.rpcId,
-    reqPayloadJson: JSON.stringify(params.payload),
-    sourcePath: params.sourcePath ?? "/customize/connectors",
-    clientExtension: params.extension,
-  });
+  const startedAt = performance.now();
+  try {
+    const frame = await callBatchExecute({
+      client: params.client,
+      bootstrap: params.bootstrap,
+      account: params.account,
+      rpcId: params.rpcId,
+      reqPayloadJson: JSON.stringify(params.payload),
+      sourcePath: params.sourcePath ?? "/customize/connectors",
+      wiz: params.wiz,
+      clientExtension: params.extension,
+    });
+    if (params.perfMark) {
+      perfLog(params.perfMark, {
+        account_id: params.account.id,
+        rpc_id: params.rpcId,
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ok: true,
+      });
+    }
+    return frame;
+  } catch (err) {
+    if (params.perfMark) {
+      perfLog(params.perfMark, {
+        account_id: params.account.id,
+        rpc_id: params.rpcId,
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ok: false,
+      });
+    }
+    throw err;
+  }
 }
 
 export async function listCustomMcpApps(
   client: GeminiHttpClient,
   bootstrap: BootstrapCache,
   account: Pick<AccountEntry, "id" | "profile" | "user_index">,
+  wiz?: WizGlobalData,
 ): Promise<CustomMcpApp[]> {
   const frame = await customRpc({
     client,
@@ -131,6 +158,8 @@ export async function listCustomMcpApps(
     rpcId: "SFvMZb",
     payload: [100, null, 0, 0],
     extension: "[]",
+    wiz,
+    perfMark: "custom_app_list",
   });
   return parseCustomMcpList(frame.parsed);
 }
@@ -140,6 +169,7 @@ export async function getCustomMcpPermissions(
   bootstrap: BootstrapCache,
   account: Pick<AccountEntry, "id" | "profile" | "user_index">,
   appId: string,
+  wiz?: WizGlobalData,
 ): Promise<CustomMcpToolPermission[]> {
   const frame = await customRpc({
     client,
@@ -149,6 +179,8 @@ export async function getCustomMcpPermissions(
     payload: [appId, 1, 1],
     sourcePath: "/app",
     extension: "[0]",
+    wiz,
+    perfMark: "custom_app_perms_get",
   });
   return parseCustomMcpPermissions(frame.parsed);
 }
@@ -158,8 +190,10 @@ export async function allowCustomMcpTools(
   bootstrap: BootstrapCache,
   account: Pick<AccountEntry, "id" | "profile" | "user_index">,
   appId: string,
+  wiz?: WizGlobalData,
 ): Promise<number> {
-  const perms = await getCustomMcpPermissions(client, bootstrap, account, appId);
+  const resolvedWiz = wiz ?? (await bootstrap.get(account));
+  const perms = await getCustomMcpPermissions(client, bootstrap, account, appId, resolvedWiz);
   const allow = perms.filter((p) => !p.noAlways && p.state !== 1);
   if (allow.length === 0) return 0;
   await customRpc({
@@ -170,6 +204,8 @@ export async function allowCustomMcpTools(
     payload: buildCustomMcpPermissionPayload(appId, allow, 1),
     sourcePath: "/app",
     extension: "[0]",
+    wiz: resolvedWiz,
+    perfMark: "custom_app_perms_set",
   });
   return allow.length;
 }
@@ -217,6 +253,7 @@ export async function cancelGeneration(params: {
   cid: string;
   rid: string;
   controlToken?: string;
+  wiz?: WizGlobalData;
 }): Promise<void> {
   if (!params.cid || !params.rid) return;
   await customRpc({
@@ -227,6 +264,7 @@ export async function cancelGeneration(params: {
     payload: [[params.cid, params.rid], params.controlToken ? [params.controlToken] : []],
     sourcePath: `/u/${params.account.user_index}/app`,
     extension: "[0]",
+    wiz: params.wiz,
   });
 }
 
@@ -235,6 +273,7 @@ export async function onboardTaskMode(params: {
   bootstrap: BootstrapCache;
   account: Pick<AccountEntry, "id" | "profile" | "user_index">;
   preferencesDone: boolean;
+  wiz?: WizGlobalData;
 }): Promise<boolean> {
   if (params.preferencesDone) return false;
   const message = new Array(222).fill(null);
@@ -247,6 +286,7 @@ export async function onboardTaskMode(params: {
     payload: [message, null, [222]],
     sourcePath: "/app",
     extension: "[0]",
+    wiz: params.wiz,
   });
   return true;
 }
@@ -257,6 +297,7 @@ export async function acceptTaskTerms(params: {
   account: Pick<AccountEntry, "id" | "profile" | "user_index">;
   language: string;
   termsToken: string;
+  wiz?: WizGlobalData;
 }): Promise<void> {
   await customRpc({
     client: params.client,
@@ -266,5 +307,6 @@ export async function acceptTaskTerms(params: {
     payload: [0, params.language, params.termsToken, null, null, null, null, null, null, null, null, null, null, 12, null, null, 2],
     sourcePath: "/app",
     extension: "[0]",
+    wiz: params.wiz,
   });
 }

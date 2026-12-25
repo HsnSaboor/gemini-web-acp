@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { AccountEntry } from "../config.ts";
@@ -140,10 +141,15 @@ export class BootstrapCache {
       } catch {
         // replace unreadable file with current in-memory state
       }
-      for (const [k, v] of this.cache) merged[k] = v;
+      for (const [k, v] of this.cache) {
+        const existing = merged[k];
+        if (!existing || v.fetchedAtMs >= existing.fetchedAtMs) {
+          merged[k] = v;
+        }
+      }
       if (removedKey) delete merged[removedKey];
       mkdirSync(dirname(this.diskCachePath), { recursive: true });
-      const tmp = `${this.diskCachePath}.${process.pid}.tmp`;
+      const tmp = `${this.diskCachePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
       writeFileSync(tmp, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
       renameSync(tmp, this.diskCachePath);
     } catch {

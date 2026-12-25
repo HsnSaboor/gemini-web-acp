@@ -1,29 +1,22 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname } from "node:path";
 import vm from "node:vm";
 import { resolveFsPath } from "../config.ts";
-import { assertPathAllowed, redactSecrets } from "./guard.ts";
+import { mimeForFile, stripBase64DataUri } from "../mime-utils.ts";
+import { assertPathAllowed } from "./guard.ts";
 import {
+  redactSecrets,
   textResult,
   type McpContentBlock,
   type McpToolEntry,
   type McpToolResult,
   type ToolExecContext,
-} from "./pi-bridge.ts";
+} from "./result-utils.ts";
 import { normalizeNamespaceName, type UserMcpManager, type UserMcpToolSpec } from "./user-mcp.ts";
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_TIMEOUT_MS = 45_000;
 const MAX_OUTPUT_CHARS = 32_000;
 const MAX_IMAGE_FILE_BYTES = 15 * 1024 * 1024;
-
-const EXT_MIME: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-};
 
 class ExitSignal {
   constructor(readonly value: unknown) {}
@@ -52,14 +45,25 @@ function unwrapToolResult(
   opts?: { preserveRawText?: boolean },
 ): unknown {
   const texts: string[] = [];
+  const pendingImages: Array<{ data: string; mimeType: string }> = [];
   for (const b of result.content) {
     if (b.type === "text" && typeof b.text === "string") {
       texts.push(b.text);
     } else if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
-      collectedImages.push({ data: b.data, mimeType: b.mimeType });
+      pendingImages.push({ data: b.data, mimeType: b.mimeType });
       texts.push(`[image:${b.mimeType}]`);
     } else if (b.type === "audio" && typeof b.mimeType === "string") {
       texts.push(`[audio:${b.mimeType}]`);
+    } else if (
+      b.type === "resource" &&
+      b.resource &&
+      typeof b.resource.blob === "string" &&
+      String(b.resource.mimeType ?? "").startsWith("image/")
+    ) {
+      const { base64, mimeType: detectedMime } = stripBase64DataUri(b.resource.blob);
+      const mime = detectedMime ?? String(b.resource.mimeType);
+      pendingImages.push({ data: base64, mimeType: mime });
+      texts.push(`[resource image: ${typeof b.resource.uri === "string" ? b.resource.uri : mime}]`);
     } else if (b.type === "resource" && b.resource) {
       texts.push(typeof b.resource.text === "string" ? b.resource.text : JSON.stringify(b.resource));
     } else if (b.type === "resource_link" && b.uri) {
@@ -70,6 +74,7 @@ function unwrapToolResult(
   if (result.isError) {
     throw new Error(combined || "Tool call failed");
   }
+  collectedImages.push(...pendingImages);
   if (result.structuredContent !== undefined) {
     return result.structuredContent;
   }
@@ -203,7 +208,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
             ? toolArgs
             : stripInjectedSessionId(toolArgs);
         const res = await deps.userMcp.callTool(serverName, toolName, cleanArgs, {
-          timeoutMs: Math.min(timeoutMs, 25_000),
+          timeoutMs: Math.min(timeoutMs, MAX_TIMEOUT_MS),
           signal: scriptAbort.signal,
         });
         return unwrapToolResult(res, collectedImages);
@@ -517,11 +522,11 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
               throw new Error(`Image file exceeds ${MAX_IMAGE_FILE_BYTES / (1024 * 1024)}MB limit: ${pathOrBase64}`);
             }
             b64 = readFileSync(maybePath).toString("base64");
-            mime = mimeType ?? EXT_MIME[extname(maybePath).toLowerCase()] ?? "image/png";
+            mime = mimeType ?? mimeForFile(maybePath, "image/png");
             fromFile = true;
           } else if (
             /^(?:\/|\.\.?\/|~\/)/.test(pathOrBase64) ||
-            /\.(?:png|jpe?g|webp|gif|avif|svg)$/i.test(pathOrBase64)
+            /\.(?:png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(pathOrBase64)
           ) {
             throw new Error(`Image file not found: ${pathOrBase64}`);
           }

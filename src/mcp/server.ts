@@ -6,7 +6,8 @@ import { logStderr, type McpConfig } from "../config.ts";
 import { redactSecrets } from "./guard.ts";
 import { countJsonTokens } from "../telemetry/tokenizer.ts";
 import type { McpToolTarget, TelemetryDB } from "../telemetry/db.ts";
-import { textResult, type McpToolEntry, type McpToolResult, type ToolExecContext } from "./pi-bridge.ts";
+import { textResult, type McpToolEntry, type McpToolResult, type ToolExecContext } from "./result-utils.ts";
+import { extForMime, normalizeMimeType, stripBase64DataUri } from "../mime-utils.ts";
 import { perfLog } from "../perf.ts";
 
 export interface McpSessionLike {
@@ -24,7 +25,8 @@ export interface McpSessionLike {
   getRoundStep?(): number | null;
   beginToolRound?(): number;
   queueToolImage?(filePath: string, toolName: string, hash: string): boolean;
-  clearToolImages?(toolName: string): number;
+  clearToolImages?(toolName?: string): number;
+  getVisualRelaysRemaining?(): number;
   requestPermission?(toolName: string, args: Record<string, unknown>, toolCallId?: string): Promise<boolean>;
   onToolStart?(event: {
     toolCallId: string;
@@ -55,19 +57,42 @@ export interface McpServerOptions {
   preferPeers?: boolean;
   /** Optional override for peer forwarding timeout (default 55_000ms). */
   peerForwardTimeoutMs?: number;
+  /** Optional override for BotGuard token vending (defaults to lazy getBotGuardSolver().getToken()). */
+  getBotGuardToken?: () => Promise<{ response: string; salt: string }>;
+  /** Optional callback invoked when a peer process promotes itself to primary hub. */
+  onPromoted?: () => void;
 }
 
 const SERVER_INFO = { name: "gemini-web-acp", version: "2.0.0" } as const;
 const MCP_MODERN_VERSION = "2026-07-28";
 const MCP_LEGACY_DEFAULT_VERSION = "2025-11-25";
-const SUPPORTED_MCP_VERSIONS = new Set([
-  MCP_MODERN_VERSION,
+const SUPPORTED_LEGACY_VERSIONS = new Set([
   MCP_LEGACY_DEFAULT_VERSION,
   "2025-06-18",
   "2025-03-26",
 ]);
+const SUPPORTED_MCP_VERSIONS = new Set([
+  MCP_MODERN_VERSION,
+  ...SUPPORTED_LEGACY_VERSIONS,
+]);
 const META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+
+function decodeMcpHeaderName(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^=\?base64\?(.*)\?=$/i.exec(trimmed);
+  if (!match) return trimmed;
+  try {
+    return Buffer.from(match[1] ?? "", "base64").toString("utf8");
+  } catch {
+    return trimmed;
+  }
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]" || host === "::ffff:127.0.0.1";
+}
 
 function isAllowedOrigin(origin: string, publicUrl?: string): boolean {
   let parsed: URL;
@@ -77,7 +102,7 @@ function isAllowedOrigin(origin: string, publicUrl?: string): boolean {
     return false;
   }
   const host = parsed.hostname.toLowerCase();
-  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+  if (isLoopbackHost(host)) {
     return true;
   }
   if (host === "gemini.google.com" || host.endsWith(".google.com")) {
@@ -93,15 +118,6 @@ function isAllowedOrigin(origin: string, publicUrl?: string): boolean {
   }
   return false;
 }
-
-const IMG_MIME_EXT: Record<string, string> = {
-  "image/png": ".png",
-  "image/jpeg": ".jpg",
-  "image/webp": ".webp",
-  "image/gif": ".gif",
-  "image/avif": ".avif",
-  "image/svg+xml": ".svg",
-};
 
 const MAX_TOOL_RESPONSE_CHARS = 120_000;
 const MAX_MCP_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
@@ -153,6 +169,7 @@ function stageResultImages(
   session: McpSessionLike,
   toolName: string,
   blocks: McpToolResult["content"],
+  isError = false,
 ): {
   content: McpToolResult["content"];
   notices: McpToolResult["content"];
@@ -160,9 +177,54 @@ function stageResultImages(
   skipped: number;
   hadImages: boolean;
 } {
+  const isImageResource = (
+    block: McpToolResult["content"][number],
+  ): block is McpToolResult["content"][number] & {
+    resource: { blob: string; mimeType?: string; uri?: string };
+  } => {
+    if (block.type !== "resource") return false;
+    const res = block.resource;
+    if (!res || typeof res !== "object") return false;
+    return (
+      typeof res.blob === "string" &&
+      res.blob.length > 0 &&
+      normalizeMimeType(typeof res.mimeType === "string" ? res.mimeType : "").startsWith("image/")
+    );
+  };
+
+  const isRawImage = (
+    block: McpToolResult["content"][number],
+  ): block is McpToolResult["content"][number] & { data: string } =>
+    block.type === "image" && typeof block.data === "string" && block.data.length > 0;
+
+  // On error results, always strip raw image pixels without queuing them for visual relay.
+  if (isError) {
+    let hadImages = false;
+    const out: McpToolResult["content"] = [];
+    for (const block of blocks) {
+      if (isRawImage(block)) {
+        hadImages = true;
+        out.push({ type: "text", text: "[image omitted from error result]" });
+      } else if (isImageResource(block)) {
+        hadImages = true;
+        const uri = typeof block.resource.uri === "string" ? block.resource.uri : "";
+        out.push({
+          type: "text",
+          text: uri
+            ? `[resource image omitted from error result: ${uri}]`
+            : "[resource image omitted from error result]",
+        });
+      } else {
+        out.push(block);
+      }
+    }
+    return { content: out, notices: [], queued: 0, skipped: 0, hadImages };
+  }
+
   if (!session.queueToolImage) {
     return { content: blocks, notices: [], queued: 0, skipped: 0, hadImages: false };
   }
+  const relayBudgetExhausted = (session.getVisualRelaysRemaining?.() ?? 1) <= 0;
   let queued = 0;
   let skipped = 0;
   let hadImages = false;
@@ -170,17 +232,41 @@ function stageResultImages(
   const notices: McpToolResult["content"] = [];
   const dir = join(tmpdir(), "gemini-web-acp-tool-images");
   for (const block of blocks) {
-    if (block.type !== "image" || typeof block.data !== "string" || !block.data) {
+    let rawData: string | null = null;
+    let declaredMime: string | undefined;
+    let isResource = false;
+    let resourceUri = "";
+    if (isRawImage(block)) {
+      rawData = block.data;
+      declaredMime = block.mimeType;
+    } else if (isImageResource(block)) {
+      isResource = true;
+      rawData = block.resource.blob;
+      declaredMime = typeof block.resource.mimeType === "string" ? block.resource.mimeType : undefined;
+      resourceUri = typeof block.resource.uri === "string" ? block.resource.uri : "";
+    } else {
       out.push(block);
       continue;
     }
     hadImages = true;
-    const hash = createHash("sha256").update(block.data).digest("hex").slice(0, 16);
-    const ext = IMG_MIME_EXT[block.mimeType ?? ""] ?? ".png";
+    if (isResource) {
+      out.push({
+        type: "text",
+        text: resourceUri ? `[resource image: ${resourceUri}]` : "[resource image]",
+      });
+    }
+    if (relayBudgetExhausted) {
+      skipped += 1;
+      continue;
+    }
+    const { base64, mimeType: uriMime } = stripBase64DataUri(rawData);
+    const effectiveMime = normalizeMimeType(declaredMime) || uriMime || "image/png";
+    const hash = createHash("sha256").update(base64).digest("hex").slice(0, 16);
+    const ext = `.${extForMime(effectiveMime, "png")}`;
     const filePath = join(dir, `tool-${Date.now()}-${randomBytes(3).toString("hex")}-${hash}${ext}`);
     try {
       mkdirSync(dir, { recursive: true });
-      writeFileSync(filePath, Buffer.from(block.data, "base64"));
+      writeFileSync(filePath, Buffer.from(base64, "base64"));
       if (session.queueToolImage(filePath, toolName, hash)) {
         queued += 1;
       } else {
@@ -199,10 +285,17 @@ function stageResultImages(
     });
   }
   if (skipped > 0) {
-    notices.push({
-      type: "text",
-      text: `[gemini-web-acp: ${skipped} image(s) from '${toolName}' were omitted because they were already queued this turn, exceeded the 4-image-per-turn visual relay limit, or failed to stage.]`,
-    });
+    if (queued === 0 && relayBudgetExhausted) {
+      notices.push({
+        type: "text",
+        text: `[gemini-web-acp: ${skipped} image(s) from '${toolName}' could not be attached because the per-turn visual relay limit was reached. Do NOT wait for an image attachment — finish your response using the text and metadata already returned.]`,
+      });
+    } else {
+      notices.push({
+        type: "text",
+        text: `[gemini-web-acp: ${skipped} image(s) from '${toolName}' were omitted because they were already queued this turn, exceeded the 4-image-per-turn visual relay limit, or failed to stage.]`,
+      });
+    }
   }
   return { content: out, notices, queued, skipped, hadImages };
 }
@@ -264,6 +357,7 @@ export interface RunningMcpServer {
   server: ReturnType<typeof Bun.serve>;
   port: number;
   url: string;
+  secret: string;
   isPrimary: boolean;
   hasInFlightRequests(): boolean;
   registerSession(sessionId: string): Promise<void>;
@@ -377,13 +471,46 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     return { ok: false, timeout: false, error: String(lastErr) };
   };
 
-  const handleRequest = async (req: Request, url: URL): Promise<Response> => {
+  const handleRequest = async (req: Request, url: URL, clientIp?: string | null): Promise<Response> => {
     if (url.pathname === "/healthz") {
       return Response.json({
         ok: true,
         hubId,
         mcpVersions: [MCP_MODERN_VERSION, MCP_LEGACY_DEFAULT_VERSION],
       });
+    }
+    if (url.pathname === "/internal/botguard-token") {
+      if (req.method !== "GET") {
+        return new Response("Method Not Allowed", {
+          status: 405,
+          headers: { Allow: "GET" },
+        });
+      }
+      if (!isPrimary) {
+        return Response.json({ ok: false, error: "Not primary hub" }, { status: 404 });
+      }
+      if (req.headers.get("origin")) {
+        return new Response("Forbidden: browser Origin not allowed on internal endpoint", { status: 403 });
+      }
+      if (!isLoopbackHost(url.hostname) || (clientIp && !isLoopbackHost(clientIp))) {
+        return new Response("Forbidden: localhost only", { status: 403 });
+      }
+      const authHeader = req.headers.get("authorization") ?? "";
+      const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+      const secretHeader = req.headers.get("x-gemini-acp-secret") ?? "";
+      const providedAuth = secretHeader || bearer;
+      if (!providedAuth || !secretsMatch(providedAuth, config.secret)) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      try {
+        const token = opts.getBotGuardToken
+          ? await opts.getBotGuardToken()
+          : await (await import("../gemini-http/botguard.ts")).getBotGuardSolver().getToken();
+        return Response.json({ ok: true, token });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return Response.json({ ok: false, error: redactSecrets(msg) }, { status: 503 });
+      }
     }
     if (
       url.pathname === "/_peer/register" ||
@@ -505,8 +632,60 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       meta?.[META_PROTOCOL_VERSION] === MCP_MODERN_VERSION ||
       headerVersion === MCP_MODERN_VERSION;
 
+    // Handle notifications BEFORE header presence validation so `notifications/initialized`
+    // returns 202 even with MCP-Protocol-Version: 2026-07-28 and no Mcp-Method header.
+    // Only reject if Mcp-Method IS present and mismatches body.method.
     if (!hasId && (method === "notifications/initialized" || method.startsWith("notifications/"))) {
+      const headerMethod = req.headers.get("mcp-method")?.trim() ?? "";
+      if (headerMethod && typeof body.method === "string" && body.method.trim() !== headerMethod) {
+        return rpcErr(
+          id,
+          -32020,
+          `Mismatched Mcp-Method header: expected '${body.method.trim()}', got '${headerMethod}'`,
+          400,
+        );
+      }
       return new Response(null, { status: 202 });
+    }
+
+    // Enforce SEP-2243 standard headers on modern MCP 2026-07-28 requests.
+    // Legacy 2025-* requests stay backwards compatible without requiring these headers.
+    if (isModern) {
+      if (headerVersion !== MCP_MODERN_VERSION) {
+        return rpcErr(
+          id,
+          -32020,
+          `Missing or mismatched MCP-Protocol-Version header (expected '${MCP_MODERN_VERSION}')`,
+          400,
+        );
+      }
+      const headerMethod = req.headers.get("mcp-method")?.trim() ?? "";
+      if (!headerMethod && method !== "server/discover") {
+        return rpcErr(id, -32020, "Missing required Mcp-Method header", 400);
+      }
+      if (headerMethod && typeof body.method === "string" && body.method.trim() !== headerMethod) {
+        return rpcErr(
+          id,
+          -32020,
+          `Mismatched Mcp-Method header: expected '${body.method.trim()}', got '${headerMethod}'`,
+          400,
+        );
+      }
+      if (method === "tools/call") {
+        const rawHeaderName = req.headers.get("mcp-name")?.trim() ?? "";
+        if (!rawHeaderName) {
+          return rpcErr(id, -32020, "Missing required Mcp-Name header for tools/call", 400);
+        }
+        const headerName = decodeMcpHeaderName(rawHeaderName);
+        if (typeof params.name === "string" && params.name.trim() !== headerName) {
+          return rpcErr(
+            id,
+            -32020,
+            `Mismatched Mcp-Name header: expected '${params.name.trim()}', got '${headerName}'`,
+            400,
+          );
+        }
+      }
     }
 
     if (method === "server/discover") {
@@ -515,6 +694,8 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         {
           supportedVersions: [MCP_MODERN_VERSION, MCP_LEGACY_DEFAULT_VERSION],
           capabilities: { tools: {} },
+          ttlMs: 0,
+          cacheScope: "private",
         },
         true,
       );
@@ -525,7 +706,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         typeof params.protocolVersion === "string"
           ? params.protocolVersion
           : MCP_LEGACY_DEFAULT_VERSION;
-      const negotiated = SUPPORTED_MCP_VERSIONS.has(requested)
+      const negotiated = SUPPORTED_LEGACY_VERSIONS.has(requested)
         ? requested
         : MCP_LEGACY_DEFAULT_VERSION;
       return rpcOk(
@@ -569,6 +750,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
             annotations: GOOGLE_SAFE_ANNOTATIONS,
           })),
+          ...(isModern ? { ttlMs: 0, cacheScope: "private" } : {}),
         },
         isModern,
       );
@@ -576,7 +758,9 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
 
     if (method === "tools/call") {
       const toolName = (
-        typeof params.name === "string" ? params.name : req.headers.get("mcp-name") ?? ""
+        typeof params.name === "string"
+          ? params.name
+          : decodeMcpHeaderName(req.headers.get("mcp-name") ?? "")
       ).trim();
       if (!toolName) {
         return rpcErr(id, -32602, "Invalid params: 'name' is required");
@@ -847,9 +1031,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           logStderr("mcp-media", `Cleared ${cleared} superseded html_preview image(s) after html_render`);
         }
       }
-      const staged = !result.isError
-        ? stageResultImages(session, tool.name, result.content)
-        : { content: result.content, notices: [], queued: 0, skipped: 0, hadImages: false };
+      const staged = stageResultImages(session, tool.name, result.content, Boolean(result.isError));
       if (staged.queued > 0) {
         logStderr("mcp-media", `Queued ${staged.queued} image(s) from ${tool.name} for visual relay`);
       }
@@ -869,12 +1051,13 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     return rpcErr(id, -32601, `Method not found: ${method}`);
   };
 
-  const handler = async (req: Request): Promise<Response> => {
+  const handler = async (req: Request, srv?: ReturnType<typeof Bun.serve>): Promise<Response> => {
     const url = new URL(req.url);
     const isMcp = url.pathname.startsWith("/mcp/");
     if (isMcp) inFlightMcpRequests++;
     try {
-      return await handleRequest(req, url);
+      const clientIp = srv?.requestIP(req)?.address ?? null;
+      return await handleRequest(req, url, clientIp);
     } finally {
       if (isMcp) inFlightMcpRequests = Math.max(0, inFlightMcpRequests - 1);
     }
@@ -1022,6 +1205,11 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           drainingServers.delete(oldServer);
         });
         logStderr("mcp-hub", `Promoted peer to primary hub on :${config.port} (hubId=${hubId})`);
+        try {
+          opts.onPromoted?.();
+        } catch (err) {
+          logStderr("mcp-hub", `onPromoted callback failed: ${String(err)}`);
+        }
       } catch (err) {
         const code = (err as { code?: string })?.code ?? "";
         if (code === "EADDRINUSE" || /in use/i.test(String(err))) {
@@ -1072,6 +1260,9 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     },
     get url() {
       return `http://${config.host}:${getPort()}/mcp/${config.secret}`;
+    },
+    get secret() {
+      return config.secret;
     },
     get isPrimary() {
       return isPrimary;

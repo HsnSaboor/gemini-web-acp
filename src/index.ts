@@ -1,9 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import pkg from "../package.json";
-import { AcpServer } from "./acp/server.ts";
-import { SessionContext } from "./acp/session.ts";
-import { exportArdiaCookies, readArdiaDevtoolsUrl } from "./browser/ardia-fallback.ts";
+import type { AcpServer as AcpServerType } from "./acp/server.ts";
 import {
   ACCOUNTS_PATH,
   CONFIG_PATH,
@@ -12,27 +10,9 @@ import {
   loadAccounts,
   loadConfig,
   logStderr,
+  type AccountEntry,
 } from "./config.ts";
-import { BootstrapCache } from "./gemini-http/bootstrap.ts";
-import { loadCalibration, parseCurlCommand, saveCalibration } from "./gemini-http/calibrate.ts";
-import { GeminiHttpClient } from "./gemini-http/client.ts";
-import { GeminiHttpPool } from "./gemini-http/pool.ts";
-import { GeminiHttpDriver } from "./gemini-http/stream.ts";
-import { getBotGuardSolver } from "./gemini-http/botguard.ts";
-import { startMcpServer } from "./mcp/server.ts";
-import { loadUserMcpConfigs } from "./mcp/user-mcp.ts";
-import {
-  formatAccountsList,
-  formatAccountUsage,
-  formatDailyStats,
-  formatExport,
-  formatSessionsList,
-  formatUsageBreakdown,
-  formatWindowStats,
-} from "./telemetry/cli-report.ts";
-import { TelemetryDB } from "./telemetry/db.ts";
-import { countTokens, getActiveTokenizerId } from "./telemetry/tokenizer.ts";
-import { perfLog, newPerfTrace } from "./perf.ts";
+import { DEFAULT_PERF_LOG_PATH, newPerfTrace, perfLog, resolvePerfLogPath } from "./perf.ts";
 
 function parseFlag(args: string[], name: string): string | undefined {
   const prefix = `${name}=`;
@@ -164,6 +144,25 @@ async function runAcp(): Promise<void> {
 
   const acpStartTrace = newPerfTrace("acp_startup");
   perfLog("acp_process_start", { pid: process.pid });
+  const [
+    { AcpServer },
+    { BootstrapCache },
+    { GeminiHttpClient },
+    { GeminiHttpPool },
+    { GeminiHttpDriver },
+    { getBotGuardSolver },
+    { startMcpServer },
+    { TelemetryDB },
+  ] = await Promise.all([
+    import("./acp/server.ts"),
+    import("./gemini-http/bootstrap.ts"),
+    import("./gemini-http/client.ts"),
+    import("./gemini-http/pool.ts"),
+    import("./gemini-http/stream.ts"),
+    import("./gemini-http/botguard.ts"),
+    import("./mcp/server.ts"),
+    import("./telemetry/db.ts"),
+  ]);
   const config = loadConfig();
   const accounts = loadAccounts();
   const telemetry = new TelemetryDB(config.telemetry.db_path);
@@ -177,35 +176,54 @@ async function runAcp(): Promise<void> {
   pool.startKeepalive();
   const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, config, telemetry);
   acpStartTrace.mark("core_constructed", { accounts: accounts.length });
-  // Start the BotGuard VM and pre-warm WIZ tokens for Pro accounts in the background
-  // so the first user turn skips cold start (~1.5s BotGuard + ~0.9-3.6s WIZ HTML fetch).
-  const botGuardSolver = getBotGuardSolver();
-  const botguardTokenPrefetch = botGuardSolver.prefetchToken();
-  void botGuardSolver.warm().then(
-    () => acpStartTrace.mark("botguard_warm"),
-    () => {},
-  );
-  void botguardTokenPrefetch.then(
-    () => acpStartTrace.mark("botguard_token_prefetched"),
-    () => {},
-  );
-  for (const acc of accounts.filter((a) => a.tier === "pro")) {
-    void bootstrap.get(acc).then(
-      () => acpStartTrace.mark("wiz_prewarmed", { account_id: acc.id }),
-      () => {},
-    );
-  }
 
-  let acpServer: AcpServer | null = null;
-  const mcpServer = startMcpServer({
+  let acpServer: AcpServerType | null = null;
+  const botGuardSolver = getBotGuardSolver();
+  const mcpServerOpts = {
     config: config.mcp,
     telemetry,
-    getSession: (sid) => acpServer?.getSession(sid) ?? null,
-  });
+    getSession: (sid?: string) => acpServer?.getSession(sid) ?? null,
+    onPromoted: () => {
+      botGuardSolver.setPeerTokenUrl(null);
+      void botGuardSolver.prefetchToken().catch(() => {});
+      void botGuardSolver.warm().catch(() => {});
+    },
+  };
+  const mcpServer = startMcpServer(mcpServerOpts as Parameters<typeof startMcpServer>[0]);
+  acpStartTrace.mark("mcp_server_started", { isPrimary: mcpServer.isPrimary });
   logStderr(
     "mcp",
     `Streamable HTTP MCP (${mcpServer.isPrimary ? "primary" : "peer"}) listening on ${mcpServer.url}`,
   );
+
+  // On primary hub processes, warm the local BotGuard VM + prefetch a token in the background.
+  // On peer processes, delegate token vending to the primary hub to skip JSDOM + VM cold boot (~1.5s).
+  if (mcpServer.isPrimary) {
+    const botguardTokenPrefetch = botGuardSolver.prefetchToken();
+    void botGuardSolver.warm().then(
+      () => acpStartTrace.mark("botguard_warm"),
+      () => {},
+    );
+    void botguardTokenPrefetch.then(
+      () => acpStartTrace.mark("botguard_token_prefetched"),
+      () => {},
+    );
+  } else {
+    const rawHost = config.mcp.host.trim();
+    const normalizedHost =
+      rawHost === "0.0.0.0" || rawHost === "::"
+        ? "127.0.0.1"
+        : rawHost.includes(":") && !rawHost.startsWith("[")
+          ? `[${rawHost}]`
+          : rawHost;
+    const hubOrigin = `http://${normalizedHost}:${config.mcp.port}`;
+    const mcpSecret = (mcpServer as { secret?: string }).secret ?? config.mcp.secret;
+    (
+      botGuardSolver as {
+        setPeerTokenUrl: (url: string | null | undefined, secret?: string) => void;
+      }
+    ).setPeerTokenUrl(`${hubOrigin}/internal/botguard-token`, mcpSecret);
+  }
 
   acpServer = new AcpServer({
     config,
@@ -250,6 +268,15 @@ async function runAcp(): Promise<void> {
   process.once("SIGTERM", beginShutdown);
 
   acpStartTrace.mark("acp_ready");
+  for (const acc of accounts.filter((a) => a.tier === "pro")) {
+    void bootstrap.get(acc).then(
+      () => acpStartTrace.mark("wiz_prewarmed", { account_id: acc.id }),
+      () => {},
+    );
+    void (driver as { prewarmCustomApp?: (a: AccountEntry) => Promise<void> })
+      .prewarmCustomApp?.(acc)
+      ?.catch(() => {});
+  }
   try {
     await acpServer.startStdio();
   } finally {
@@ -270,6 +297,11 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
     config.mcp.port = parsedPort;
   }
 
+  const [{ SessionContext }, { startMcpServer }, { TelemetryDB }] = await Promise.all([
+    import("./acp/session.ts"),
+    import("./mcp/server.ts"),
+    import("./telemetry/db.ts"),
+  ]);
   const telemetry = new TelemetryDB(config.telemetry.db_path);
   const session = await SessionContext.create({ cwd, config });
   const mcpServer = startMcpServer({
@@ -314,6 +346,10 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
 }
 
 async function runUsage(args: string[]): Promise<void> {
+  const [{ TelemetryDB }, { formatAccountUsage, formatUsageBreakdown }] = await Promise.all([
+    import("./telemetry/db.ts"),
+    import("./telemetry/cli-report.ts"),
+  ]);
   const config = loadConfig();
   const accounts = loadAccounts();
   const account = parseFlag(args, "--account");
@@ -324,6 +360,11 @@ async function runUsage(args: string[]): Promise<void> {
   const telemetry = new TelemetryDB(config.telemetry.db_path);
   try {
     if (live) {
+      const [{ GeminiHttpClient }, { BootstrapCache }, { GeminiHttpPool }] = await Promise.all([
+        import("./gemini-http/client.ts"),
+        import("./gemini-http/bootstrap.ts"),
+        import("./gemini-http/pool.ts"),
+      ]);
       const httpClient = new GeminiHttpClient({
         cookiesDir: config.gemini_http.cookies_dir,
         cookieRotationMode: config.gemini_http.cookie_rotation_mode,
@@ -369,6 +410,10 @@ async function runUsage(args: string[]): Promise<void> {
 }
 
 async function runImportCookies(args: string[]): Promise<void> {
+  const [{ exportArdiaCookies }, { GeminiHttpClient }] = await Promise.all([
+    import("./browser/ardia-fallback.ts"),
+    import("./gemini-http/client.ts"),
+  ]);
   const config = loadConfig();
   const accounts = loadAccounts();
   const requestedProfile = parseFlag(args, "--profile");
@@ -389,6 +434,7 @@ async function runImportCookies(args: string[]): Promise<void> {
 }
 
 async function runCalibrateDevmode(args: string[]): Promise<void> {
+  const { parseCurlCommand, saveCalibration } = await import("./gemini-http/calibrate.ts");
   const config = loadConfig();
   const filePath = parseFlag(args, "--file");
   const raw = filePath
@@ -403,7 +449,11 @@ async function runCalibrateDevmode(args: string[]): Promise<void> {
   console.log(`Calibrated ${cal.kind} (${cal.endpoint}) -> ${outPath}`);
 }
 
-function runAccounts(args: string[]): void {
+async function runAccounts(args: string[]): Promise<void> {
+  const [{ TelemetryDB }, { formatAccountsList }] = await Promise.all([
+    import("./telemetry/db.ts"),
+    import("./telemetry/cli-report.ts"),
+  ]);
   const config = loadConfig();
   const accounts = loadAccounts();
   const fmt = parseFormatFlag(args, ["table", "json"] as const, "table");
@@ -415,7 +465,11 @@ function runAccounts(args: string[]): void {
   }
 }
 
-function runSessions(args: string[]): void {
+async function runSessions(args: string[]): Promise<void> {
+  const [{ TelemetryDB }, { formatSessionsList }] = await Promise.all([
+    import("./telemetry/db.ts"),
+    import("./telemetry/cli-report.ts"),
+  ]);
   const config = loadConfig();
   const cwd = parseFlag(args, "--cwd");
   const fmt = parseFormatFlag(args, ["table", "json"] as const, "table");
@@ -427,7 +481,11 @@ function runSessions(args: string[]): void {
   }
 }
 
-function runStats(args: string[]): void {
+async function runStats(args: string[]): Promise<void> {
+  const [{ TelemetryDB }, { formatDailyStats, formatWindowStats }] = await Promise.all([
+    import("./telemetry/db.ts"),
+    import("./telemetry/cli-report.ts"),
+  ]);
   const config = loadConfig();
   const account = parseFlag(args, "--account");
   const windowHours = parseWindowHoursFlag(args);
@@ -447,7 +505,11 @@ function runStats(args: string[]): void {
   }
 }
 
-function runExport(args: string[]): void {
+async function runExport(args: string[]): Promise<void> {
+  const [{ TelemetryDB }, { formatExport }] = await Promise.all([
+    import("./telemetry/db.ts"),
+    import("./telemetry/cli-report.ts"),
+  ]);
   const config = loadConfig();
   const account = parseFlag(args, "--account");
   const fmt = parseFormatFlag(args, ["csv", "json"] as const, "csv");
@@ -459,12 +521,30 @@ function runExport(args: string[]): void {
   }
 }
 
-function runTelemetry(args: string[]): void {
+async function runPerf(args: string[]): Promise<void> {
+  const { formatPerfSummary } = await import("./telemetry/cli-report.ts");
+  const lastRaw = parseFlag(args, "--last");
+  let last: number | undefined;
+  if (lastRaw !== undefined) {
+    const n = Number(lastRaw);
+    if (!Number.isInteger(n) || n < 1) {
+      console.error(`Invalid --last value: ${lastRaw} (expected positive integer)`);
+      process.exit(1);
+    }
+    last = n;
+  }
+  const json = hasFlag(args, "--json");
+  const logPath = resolvePerfLogPath() ?? DEFAULT_PERF_LOG_PATH;
+  console.log(formatPerfSummary(logPath, { last, json }));
+}
+
+async function runTelemetry(args: string[]): Promise<void> {
   const [sub = ""] = args;
   if (sub !== "backfill") {
     console.error(`Unknown telemetry subcommand: ${sub || "(none)"} (expected: backfill)`);
     process.exit(1);
   }
+  const { TelemetryDB } = await import("./telemetry/db.ts");
   const config = loadConfig();
   const accounts = loadAccounts();
   const accountsMap = new Map<string, { billing_kind?: string }>();
@@ -485,6 +565,19 @@ function runTelemetry(args: string[]): void {
 }
 
 async function runDoctor(): Promise<void> {
+  const [
+    { GeminiHttpClient },
+    { loadCalibration },
+    { loadUserMcpConfigs },
+    { countTokens, getActiveTokenizerId },
+    { readArdiaDevtoolsUrl },
+  ] = await Promise.all([
+    import("./gemini-http/client.ts"),
+    import("./gemini-http/calibrate.ts"),
+    import("./mcp/user-mcp.ts"),
+    import("./telemetry/tokenizer.ts"),
+    import("./browser/ardia-fallback.ts"),
+  ]);
   const checks: Array<{ name: string; ok: boolean; detail: string }> = [];
   for (const bin of ["rg", "fd", "cloudflared"]) {
     const found = Bun.which(bin);
@@ -559,6 +652,7 @@ Usage:
   gemini-web-acp sessions [--cwd DIR] [--format table|json]
   gemini-web-acp stats [--account ID] [--daily | --window 5h] [--format table|json] [--tz TZ]
   gemini-web-acp export [--account ID] [--format csv|json]
+  gemini-web-acp perf [--last N] [--json]     Summarize latency percentiles from perf.jsonl
   gemini-web-acp telemetry backfill          Recompute KV-cache, hidden-thinking, and API cost telemetry
   gemini-web-acp import-cookies [--profile P] Extract live cookies from Ardia CDP into local jar
   gemini-web-acp calibrate-devmode [--file F] Parse DevTools 'Copy as cURL' into calibration JSON
@@ -587,19 +681,22 @@ async function main(): Promise<void> {
       await runCalibrateDevmode(rest);
       break;
     case "accounts":
-      runAccounts(rest);
+      await runAccounts(rest);
       break;
     case "sessions":
-      runSessions(rest);
+      await runSessions(rest);
       break;
     case "stats":
-      runStats(rest);
+      await runStats(rest);
       break;
     case "export":
-      runExport(rest);
+      await runExport(rest);
+      break;
+    case "perf":
+      await runPerf(rest);
       break;
     case "telemetry":
-      runTelemetry(rest);
+      await runTelemetry(rest);
       break;
     case "doctor":
       await runDoctor();

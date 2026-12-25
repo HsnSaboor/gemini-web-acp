@@ -326,6 +326,9 @@ describe("pi-bridge & guard", () => {
 
   test("normalizeContentBlocks synthesizes JSON text from structuredContent, snapshotBeforeMutation avoids same-ms collisions, and T3McpProxy guards nested tool_call + exposure header", async () => {
     const { normalizeContentBlocks } = await import("../src/mcp/pi-bridge.ts");
+    const resultUtils = await import("../src/mcp/result-utils.ts");
+    expect(resultUtils.normalizeContentBlocks).toBe(normalizeContentBlocks);
+    expect(resultUtils.textResult("ok")).toEqual({ content: [{ type: "text", text: "ok" }], isError: false });
     const { resolveT3Endpoint } = await import("../src/mcp/t3-proxy.ts");
 
     // 1. Synthesize text block when content is empty and structuredContent is present.

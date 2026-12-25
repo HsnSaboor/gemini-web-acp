@@ -1,8 +1,9 @@
+import { combineTimeoutSignal } from "../abort-utils.ts";
 import { logStderr } from "../config.ts";
 import type { BootstrapCache, WizGlobalData } from "./bootstrap.ts";
 import { computeMultiSapisidAuth, type GeminiHttpClient, type StoredCookie } from "./client.ts";
 import { encodeJSPBBase64 } from "./jspb.ts";
-import { buildModelExtensionHeader, CLIENT_ID, patchCalibratedModelHeader } from "./rpc.ts";
+import { buildModelExtensionHeader, CLIENT_ID, isTransientSocketError, patchCalibratedModelHeader } from "./rpc.ts";
 
 export const CHANNEL_URL = "https://geminiweb-pa.clients6.google.com/v1/processSession";
 export const CHANNEL_COMMITTED = "response_committed";
@@ -11,37 +12,6 @@ const MAX_CONSECUTIVE_EMPTY_EOFS = 3;
 export const DEFAULT_CHANNEL_IDLE_TIMEOUT_MS = 90_000;
 export const DEFAULT_CHANNEL_MAX_IDLE_TIMEOUTS = 2;
 export const DEFAULT_CHANNEL_REQUEST_TIMEOUT_MS = 30_000;
-
-function combineSignalWithTimeout(
-  signal: AbortSignal | undefined,
-  timeoutMs: number,
-): { signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean } {
-  const controller = new AbortController();
-  let timedOut = false;
-  const onParentAbort = () => {
-    controller.abort(signal?.reason ?? new Error("processSession aborted"));
-  };
-  if (signal) {
-    if (signal.aborted) {
-      onParentAbort();
-    } else {
-      signal.addEventListener("abort", onParentAbort, { once: true });
-    }
-  }
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error(`processSession request timed out after ${timeoutMs}ms`));
-  }, timeoutMs);
-  timer.unref?.();
-  return {
-    signal: controller.signal,
-    didTimeout: () => timedOut,
-    cleanup: () => {
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener("abort", onParentAbort);
-    },
-  };
-}
 
 export interface ChannelRecord {
   kind: "payload" | "end" | "bard_error" | "status_error";
@@ -382,12 +352,32 @@ export class ProcessSessionChannel {
       const query =
         `VER=8&authuser=${this.account.user_index}&RID=${rid}&CVER=22&X-HTTP-Session-Id=gsessionid` +
         `&${encodeURIComponent("$httpHeaders")}=${encodeURIComponent(headers)}&zx=${zx()}&t=1`;
-      const combined = combineSignalWithTimeout(signal, reqTimeout);
+      const combined = combineTimeoutSignal(
+        signal,
+        reqTimeout,
+        `processSession request timed out after ${reqTimeout}ms`,
+      );
       let res: Response;
       let text: string;
       try {
         res = await this.request("POST", query, "count=0", false, combined.signal);
         text = await res.text();
+      } catch (err) {
+        if (attempt === 0 && !signal?.aborted && isTransientSocketError(err)) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 150);
+            t.unref?.();
+            if (signal) {
+              const onAbort = () => {
+                clearTimeout(t);
+                resolve();
+              };
+              signal.addEventListener("abort", onAbort, { once: true });
+            }
+          });
+          continue;
+        }
+        throw err;
       } finally {
         combined.cleanup();
       }
@@ -418,7 +408,12 @@ export class ProcessSessionChannel {
       `&RID=${this.rid}&AID=${this.aid}&zx=${zx()}&t=1`;
     this.rid += 1;
     this.ofs += messages.length;
-    const combined = combineSignalWithTimeout(signal, this.params.requestTimeoutMs ?? DEFAULT_CHANNEL_REQUEST_TIMEOUT_MS);
+    const sendTimeout = this.params.requestTimeoutMs ?? DEFAULT_CHANNEL_REQUEST_TIMEOUT_MS;
+    const combined = combineTimeoutSignal(
+      signal,
+      sendTimeout,
+      `processSession request timed out after ${sendTimeout}ms`,
+    );
     let res: Response;
     try {
       res = await this.request("POST", query, bodyParts.join("&"), false, combined.signal);
@@ -444,7 +439,7 @@ export class ProcessSessionChannel {
 
   async terminate(): Promise<void> {
     if (!this.gsessionid || !this.sid) return;
-    const combined = combineSignalWithTimeout(undefined, 5_000);
+    const combined = combineTimeoutSignal(undefined, 5_000, "processSession request timed out after 5000ms");
     try {
       const query =
         `VER=8&authuser=${this.account.user_index}&gsessionid=${encodeURIComponent(this.gsessionid)}&SID=${encodeURIComponent(this.sid)}` +
@@ -467,6 +462,8 @@ export class ProcessSessionChannel {
     const maxIdleTimeouts = this.params.maxConsecutiveIdleTimeouts ?? DEFAULT_CHANNEL_MAX_IDLE_TIMEOUTS;
     let consecutiveEmptyEofs = 0;
     let consecutiveIdleTimeouts = 0;
+    let consecutiveSocketErrors = 0;
+    const maxSocketErrors = 2;
     while (true) {
       if (signal?.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
@@ -509,6 +506,7 @@ export class ProcessSessionChannel {
 
       let receivedAnyFrame = false;
       let receivedAnyBytes = false;
+      const startAid = this.aid;
       try {
         armIdleTimer();
         const res = await this.request("GET", query, undefined, false, pollController.signal);
@@ -576,7 +574,20 @@ export class ProcessSessionChannel {
         if (signal?.aborted) {
           throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
         }
-        if (!timedOut) throw err;
+        if (!timedOut) {
+          if (isTransientSocketError(err)) {
+            if (this.aid > startAid) consecutiveSocketErrors = 0;
+            if (consecutiveSocketErrors < maxSocketErrors) {
+              consecutiveSocketErrors += 1;
+              logStderr(
+                "gemini-http",
+                `processSession transient socket error (${consecutiveSocketErrors}/${maxSocketErrors}) — reconnecting long-poll at AID=${this.aid}: ${String(err)}`,
+              );
+              continue;
+            }
+          }
+          throw err;
+        }
       } finally {
         clearIdleTimer();
         if (activeReader && !readerDone) {
@@ -603,6 +614,7 @@ export class ProcessSessionChannel {
       }
       if (receivedAnyFrame || receivedAnyBytes) {
         consecutiveEmptyEofs = 0;
+        consecutiveSocketErrors = 0;
       } else {
         if (this.ended) return;
         consecutiveEmptyEofs += 1;

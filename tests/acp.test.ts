@@ -463,9 +463,9 @@ describe("ACP v1 server & T3 proxy", () => {
         isError: true,
         resultText: "denied",
       });
-      expect(updates[3]?.content).toEqual([]);
+      expect(updates[3]?.content).toEqual([{ type: "content", content: { type: "text", text: "denied" } }]);
 
-      // Bash emits structured rawOutput with exitCode.
+      // Bash emits structured rawOutput with output + exitCode.
       sess.onToolStart({ toolCallId: "tc-3", toolName: "bash", target: "pi_sdk", args: { command: "false" } });
       sess.onToolEvent({
         toolCallId: "tc-3",
@@ -479,7 +479,7 @@ describe("ACP v1 server & T3 proxy", () => {
         resultText: "[exit code: 1]",
         exitCode: 1,
       });
-      expect(updates[5]?.rawOutput).toEqual({ text: "[exit code: 1]", exitCode: 1 });
+      expect(updates[5]?.rawOutput).toEqual({ output: "[exit code: 1]", exitCode: 1 });
     } finally {
       sess.dispose();
     }
@@ -527,6 +527,15 @@ describe("ACP v1 server & T3 proxy", () => {
       writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
     });
 
+    await acp.handleMessage({
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: {
+        protocolVersion: 1,
+        clientCapabilities: { session: { notices: {}, compaction: {} } },
+      },
+    });
     await acp.handleMessage({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd } });
     const sid = (out.find((m) => m.id === 1)!.result as { sessionId: string }).sessionId;
 

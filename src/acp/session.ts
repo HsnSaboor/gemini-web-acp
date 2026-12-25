@@ -35,7 +35,9 @@ export interface ConversationSlot {
 export interface TurnCounters {
   turnUuid: string;
   startedAt: number;
+  promptText: string;
   promptTokens: number;
+  promptTokensComputed: boolean;
   mcpResultTokens: number;
   mcpCallTokens: number;
   mcpCallCount: number;
@@ -62,6 +64,7 @@ export interface SessionCreateOptions {
   permissionMode?: string;
   delegationDepth?: number;
   threadId?: string | null;
+  additionalDirectories?: string[];
   config: AppConfig;
   emitUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
   askPermission?: (
@@ -86,6 +89,7 @@ export type AcpToolKind =
   | "other";
 
 const MAX_PRE_EDIT_BYTES = 256 * 1024;
+export const DEFAULT_MAX_VISUAL_RELAYS = 4;
 
 function readPreEditText(filePath: string, cwd: string): string | undefined {
   try {
@@ -247,7 +251,7 @@ export class SessionContext implements McpSessionLike {
   readonly cwd: string;
   readonly threadId: string | null;
   readonly delegationDepth: number;
-  readonly permissionMode: string;
+  permissionMode: string;
   model: ModelSpec;
   interactionMode: InteractionMode;
   thinkingLevel: ThinkingLevel = "high";
@@ -279,15 +283,18 @@ export class SessionContext implements McpSessionLike {
 
   private readonly pendingToolImages: Array<{ path: string; toolName: string; hash: string }> = [];
   private readonly seenToolImageHashes = new Set<string>();
+  private visualRelaysRemaining = DEFAULT_MAX_VISUAL_RELAYS;
   private readonly preEditByToolCall = new Map<string, string>();
 
   private readonly piBridge: PiBridge;
-  private readonly t3Proxy: T3McpProxy | null;
+  private t3Proxy: T3McpProxy | null;
+  private t3EndpointHeaders: string;
   private readonly userMcp: UserMcpManager;
+  private readonly maxDelegationDepth: number;
   private readonly codemodeStore = new Map<string, unknown>();
   private readonly codemodeTool: McpToolEntry | null;
   private readonly extensionTools: McpToolEntry[];
-  private readonly userDirectTools: McpToolEntry[];
+  private userDirectTools: McpToolEntry[];
   private t3Tools: McpToolEntry[] = [];
   private readonly emitUpdate?: SessionCreateOptions["emitUpdate"];
   private readonly askPermission?: SessionCreateOptions["askPermission"];
@@ -297,6 +304,7 @@ export class SessionContext implements McpSessionLike {
     opts: SessionCreateOptions,
     piBridge: PiBridge,
     t3Proxy: T3McpProxy | null,
+    t3EndpointHeaders: Record<string, string> | undefined,
     userMcp: UserMcpManager,
     extensionTools: McpToolEntry[],
     userDirectTools: McpToolEntry[],
@@ -327,7 +335,9 @@ export class SessionContext implements McpSessionLike {
     this.hasSentFirstTurn = Boolean(opts.hasSentFirstTurn);
     this.piBridge = piBridge;
     this.t3Proxy = t3Proxy;
+    this.t3EndpointHeaders = SessionContext.normalizeRecord(t3EndpointHeaders);
     this.userMcp = userMcp;
+    this.maxDelegationDepth = opts.config.mcp.max_delegation_depth;
     this.extensionTools = extensionTools;
     this.userDirectTools = userDirectTools;
     this.t3Tools = t3Tools;
@@ -343,58 +353,73 @@ export class SessionContext implements McpSessionLike {
         : null;
   }
 
+  private static extractClientUserMcpConfigs(mcpServers?: AcpMcpServerEntry[]): UserMcpServerConfig[] {
+    if (!Array.isArray(mcpServers) || mcpServers.length === 0) return [];
+    const toRecord = (
+      items?: Array<{ name: string; value: string }> | Record<string, string>,
+    ): Record<string, string> | undefined => {
+      if (!items) return undefined;
+      if (Array.isArray(items)) {
+        const out: Record<string, string> = {};
+        for (const item of items) {
+          if (item?.name) out[item.name] = item.value;
+        }
+        return Object.keys(out).length > 0 ? out : undefined;
+      }
+      return Object.keys(items).length > 0 ? { ...items } : undefined;
+    };
+    const clientConfigs: UserMcpServerConfig[] = [];
+    for (const entry of mcpServers) {
+      if (!entry?.name || entry.name === "t3-code") continue;
+      if (typeof entry.url === "string" && entry.url) {
+        clientConfigs.push({
+          name: entry.name,
+          url: entry.url,
+          args: [],
+          headers: toRecord(entry.headers),
+          exposure: "direct",
+          enabled: true,
+          sourcePath: "acp:mcpServers",
+        });
+      } else if (typeof entry.command === "string" && entry.command) {
+        clientConfigs.push({
+          name: entry.name,
+          command: entry.command,
+          args: Array.isArray(entry.args) ? entry.args : [],
+          env: toRecord(entry.env),
+          exposure: "direct",
+          enabled: true,
+          sourcePath: "acp:mcpServers",
+        });
+      }
+    }
+    return clientConfigs;
+  }
+
+  private static normalizeRecord(rec?: Record<string, string>): string {
+    if (!rec) return "";
+    return JSON.stringify(
+      Object.entries(rec).sort(([a], [b]) => a.localeCompare(b)),
+    );
+  }
+
   static async create(opts: SessionCreateOptions): Promise<SessionContext> {
     const sessionId = opts.sessionId ?? `sess-${randomUUID().slice(0, 12)}`;
+    const rawAdditional = Array.isArray(opts.additionalDirectories)
+      ? opts.additionalDirectories.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+      : [];
     const piBridge = createPiBridge(opts.cwd, {
       softTimeoutSec: opts.config.mcp.bash_soft_timeout_sec,
+      ...(rawAdditional.length > 0 ? { allowlist: rawAdditional } : {}),
     });
     const userMcp = new UserMcpManager(
       opts.cwd,
       opts.config.mcp.load_user_mcp === false ? [] : undefined,
     );
     // Register any non-T3 client-supplied ACP mcpServers (HTTP or stdio) into UserMcpManager.
-    if (Array.isArray(opts.mcpServers) && opts.mcpServers.length > 0) {
-      const clientConfigs: UserMcpServerConfig[] = [];
-      for (const entry of opts.mcpServers) {
-        if (!entry?.name || entry.name === "t3-code") continue;
-        const toRecord = (
-          items?: Array<{ name: string; value: string }> | Record<string, string>,
-        ): Record<string, string> | undefined => {
-          if (!items) return undefined;
-          if (Array.isArray(items)) {
-            const out: Record<string, string> = {};
-            for (const item of items) {
-              if (item?.name) out[item.name] = item.value;
-            }
-            return Object.keys(out).length > 0 ? out : undefined;
-          }
-          return Object.keys(items).length > 0 ? { ...items } : undefined;
-        };
-        if (typeof entry.url === "string" && entry.url) {
-          clientConfigs.push({
-            name: entry.name,
-            url: entry.url,
-            args: [],
-            headers: toRecord(entry.headers),
-            exposure: "direct",
-            enabled: true,
-            sourcePath: "acp:mcpServers",
-          });
-        } else if (typeof entry.command === "string" && entry.command) {
-          clientConfigs.push({
-            name: entry.name,
-            command: entry.command,
-            args: Array.isArray(entry.args) ? entry.args : [],
-            env: toRecord(entry.env),
-            exposure: "direct",
-            enabled: true,
-            sourcePath: "acp:mcpServers",
-          });
-        }
-      }
-      if (clientConfigs.length > 0) {
-        userMcp.addServerConfigs(clientConfigs);
-      }
+    const clientConfigs = SessionContext.extractClientUserMcpConfigs(opts.mcpServers);
+    if (clientConfigs.length > 0) {
+      userMcp.addServerConfigs(clientConfigs);
     }
     const t3Endpoint = resolveT3Endpoint(
       opts.mcpServers,
@@ -426,11 +451,82 @@ export class SessionContext implements McpSessionLike {
       opts,
       piBridge,
       t3Proxy,
+      t3Endpoint?.headers,
       userMcp,
       extensionTools,
       userDirectTools,
       t3Tools,
     );
+  }
+
+  async reconcileClientConfig(opts: {
+    mcpServers?: AcpMcpServerEntry[];
+    permissionMode?: string;
+  }): Promise<void> {
+    if (typeof opts.permissionMode === "string" && opts.permissionMode.trim()) {
+      this.permissionMode = opts.permissionMode.trim();
+    }
+    if (!Array.isArray(opts.mcpServers)) return;
+
+    const refreshTasks: Promise<void>[] = [];
+
+    // 1. Reconcile T3 Code MCP proxy endpoint / bearer token / headers if changed.
+    const nextT3Endpoint = resolveT3Endpoint(opts.mcpServers, this.maxDelegationDepth);
+    const prevT3Url = this.t3Proxy?.url ?? null;
+    const prevT3Auth = this.t3Proxy?.authorization ?? null;
+    const nextT3Url = nextT3Endpoint?.url ?? null;
+    const nextT3Auth = nextT3Endpoint?.authorization ?? null;
+    const nextT3Headers = SessionContext.normalizeRecord(nextT3Endpoint?.headers);
+    if (
+      nextT3Endpoint &&
+      (nextT3Url !== prevT3Url || nextT3Auth !== prevT3Auth || nextT3Headers !== this.t3EndpointHeaders)
+    ) {
+      const oldProxy = this.t3Proxy;
+      const nextProxy = new T3McpProxy(nextT3Endpoint);
+      this.t3Proxy = nextProxy;
+      this.t3EndpointHeaders = nextT3Headers;
+      this.t3Tools = [];
+      oldProxy?.dispose();
+      refreshTasks.push(
+        nextProxy.listTools(true).then((tools) => {
+          if (this.t3Proxy === nextProxy) {
+            this.t3Tools = tools;
+          }
+        }),
+      );
+    }
+
+    // 2. Reconcile non-T3 client-supplied MCP servers (HTTP/stdio) if added or changed.
+    const nextClientConfigs = SessionContext.extractClientUserMcpConfigs(opts.mcpServers);
+    if (nextClientConfigs.length > 0) {
+      const existingByName = new Map(this.userMcp.getConfigs().map((c) => [c.name, c]));
+      const changed: UserMcpServerConfig[] = [];
+      for (const cfg of nextClientConfigs) {
+        const prev = existingByName.get(cfg.name);
+        if (
+          !prev ||
+          prev.url !== cfg.url ||
+          prev.command !== cfg.command ||
+          JSON.stringify(prev.args) !== JSON.stringify(cfg.args) ||
+          SessionContext.normalizeRecord(prev.headers) !== SessionContext.normalizeRecord(cfg.headers) ||
+          SessionContext.normalizeRecord(prev.env) !== SessionContext.normalizeRecord(cfg.env)
+        ) {
+          changed.push(cfg);
+        }
+      }
+      if (changed.length > 0) {
+        this.userMcp.addServerConfigs(changed);
+        refreshTasks.push(
+          this.userMcp.loadDirectTools().then((tools) => {
+            this.userDirectTools = tools;
+          }),
+        );
+      }
+    }
+
+    if (refreshTasks.length > 0) {
+      await Promise.all(refreshTasks);
+    }
   }
 
   needsToolRefresh(): boolean {
@@ -459,11 +555,17 @@ export class SessionContext implements McpSessionLike {
     const key = SessionContext.slotKey(slot.accountId, slot.interactionMode);
     const prev = this.conversationSlots.get(key);
     const sameConversation = prev?.conversationUrl === slot.conversationUrl;
+    const incomingSyncedId = Math.max(0, Math.floor(slot.lastSyncedMessageId));
     this.conversationSlots.set(key, {
       accountId: slot.accountId,
       interactionMode: slot.interactionMode,
       conversationUrl: slot.conversationUrl,
-      lastSyncedMessageId: Math.max(0, Math.floor(slot.lastSyncedMessageId)),
+      lastSyncedMessageId:
+        incomingSyncedId > 0
+          ? incomingSyncedId
+          : sameConversation
+            ? prev.lastSyncedMessageId
+            : 0,
       cursorRid: slot.cursorRid ?? (sameConversation ? (prev?.cursorRid ?? null) : null),
       cursorRcid: slot.cursorRcid ?? (sameConversation ? (prev?.cursorRcid ?? null) : null),
     });
@@ -599,20 +701,6 @@ export class SessionContext implements McpSessionLike {
     };
   }
 
-  toModeConfigOption() {
-    return {
-      id: "mode",
-      name: "Mode",
-      category: "mode",
-      type: "select" as const,
-      currentValue: this.interactionMode,
-      options: [
-        { value: "chat", name: "Chat Mode", description: "Fast everyday coding with Neon / Helium" },
-        { value: "task", name: "Task Mode", description: "Cloud microVM + remote browser with Neon / Helium" },
-      ],
-    };
-  }
-
   toConfigOptions() {
     const options: any[] = [this.toModelConfigOption()];
     if (this.interactionMode === "chat") options.push(this.toThinkingConfigOption());
@@ -640,6 +728,7 @@ export class SessionContext implements McpSessionLike {
 
   beginTurn(promptText: string): TurnCounters {
     this.cleanupPendingImages();
+    this.visualRelaysRemaining = DEFAULT_MAX_VISUAL_RELAYS;
     this.hasEverBegunTurn = true;
     this.turnCancelled = false;
     this.abortController = new AbortController();
@@ -648,7 +737,9 @@ export class SessionContext implements McpSessionLike {
     const counters: TurnCounters = {
       turnUuid: randomUUID(),
       startedAt: Date.now(),
-      promptTokens: countTokens(promptText),
+      promptText,
+      promptTokens: 0,
+      promptTokensComputed: false,
       mcpResultTokens: 0,
       mcpCallTokens: 0,
       mcpCallCount: 0,
@@ -660,6 +751,15 @@ export class SessionContext implements McpSessionLike {
     this.activeTurn = counters;
     this.activeTurnUuid = counters.turnUuid;
     return counters;
+  }
+
+  ensurePromptTokens(): number {
+    if (!this.activeTurn) return 0;
+    if (!this.activeTurn.promptTokensComputed) {
+      this.activeTurn.promptTokens = countTokens(this.activeTurn.promptText);
+      this.activeTurn.promptTokensComputed = true;
+    }
+    return this.activeTurn.promptTokens;
   }
 
   consumeCompactionSummary(): string | null {
@@ -678,18 +778,32 @@ export class SessionContext implements McpSessionLike {
     this.cumulativeContextTokens = Math.min(this.getContextWindowLimit(), countTokens(summary));
   }
 
+  setVisualRelaysRemaining(n: number): void {
+    this.visualRelaysRemaining = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+  }
+
+  decrementVisualRelaysRemaining(): number {
+    this.visualRelaysRemaining = Math.max(0, this.visualRelaysRemaining - 1);
+    return this.visualRelaysRemaining;
+  }
+
+  getVisualRelaysRemaining(): number {
+    return this.visualRelaysRemaining;
+  }
+
   queueToolImage(filePath: string, toolName: string, hash: string): boolean {
     if (this.isTurnCancelledOrEnded()) return false;
+    if (this.visualRelaysRemaining <= 0) return false;
     if (this.seenToolImageHashes.has(hash) || this.pendingToolImages.length >= 4) return false;
     this.seenToolImageHashes.add(hash);
     this.pendingToolImages.push({ path: filePath, toolName, hash });
     return true;
   }
 
-  clearToolImages(toolName: string): number {
+  clearToolImages(toolName?: string): number {
     let removed = 0;
     for (let i = this.pendingToolImages.length - 1; i >= 0; i--) {
-      if (this.pendingToolImages[i]!.toolName !== toolName) continue;
+      if (toolName !== undefined && this.pendingToolImages[i]!.toolName !== toolName) continue;
       const [item] = this.pendingToolImages.splice(i, 1);
       if (item) {
         this.seenToolImageHashes.delete(item.hash);
@@ -895,10 +1009,11 @@ export class SessionContext implements McpSessionLike {
       if (this.activeTurn.mcpCallCount % 3 === 0 || now - this.lastLiveUsageEmitAt >= 5000) {
         this.lastLiveUsageEmitAt = now;
         const contextLimit = this.getContextWindowLimit();
+        const promptTokens = this.ensurePromptTokens();
         const liveUsed = Math.min(
           contextLimit,
           this.cumulativeContextTokens +
-            this.activeTurn.promptTokens +
+            promptTokens +
             this.activeTurn.mcpResultTokens +
             this.activeTurn.mcpCallTokens,
         );
@@ -914,17 +1029,15 @@ export class SessionContext implements McpSessionLike {
     const clipped = event.resultText.slice(0, 4000);
     const rawOutput =
       desc.kind === "execute" && typeof event.exitCode === "number"
-        ? { text: clipped, exitCode: event.exitCode }
+        ? { output: clipped, exitCode: event.exitCode }
         : clipped;
 
     if (event.toolCallId) {
       const content = desc.content
         ? desc.content
-        : event.isError
-          ? []
-          : clipped.length > 0
-            ? [{ type: "content", content: { type: "text", text: clipped } }]
-            : undefined;
+        : clipped.length > 0
+          ? [{ type: "content", content: { type: "text", text: clipped } }]
+          : undefined;
       this.emitUpdate?.(this.sessionId, {
         sessionUpdate: "tool_call_update",
         toolCallId: event.toolCallId,
@@ -1025,12 +1138,13 @@ export class SessionContext implements McpSessionLike {
   }
 
   toModeState() {
+    const active =
+      this.interactionMode === "task"
+        ? { id: "task", name: "Task Mode", description: "Cloud microVM + remote browser with Neon / Helium" }
+        : { id: "chat", name: "Chat Mode", description: "Fast everyday coding with Neon / Helium" };
     return {
       currentModeId: this.interactionMode,
-      availableModes: [
-        { id: "chat", name: "Chat Mode", description: "Fast everyday coding with Neon / Helium" },
-        { id: "task", name: "Task Mode", description: "Cloud microVM + remote browser with Neon / Helium" },
-      ],
+      availableModes: [active],
     };
   }
 

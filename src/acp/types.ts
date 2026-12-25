@@ -13,7 +13,9 @@ import type {
 } from "@agentclientprotocol/sdk";
 import { hashFileContent } from "../config.ts";
 import type { AcpMcpServerEntry } from "../mcp/t3-proxy.ts";
+import { extForMime } from "../mime-utils.ts";
 
+export { extForMime };
 export type { ContentBlock, InitializeResponse, NewSessionResponse, SessionUpdate, StopReason };
 
 export interface JsonRpcRequest {
@@ -74,49 +76,6 @@ export interface ExtractedPrompt {
   imagePaths: string[];
   docPaths: string[];
   tempFiles: string[];
-}
-
-const MIME_EXT: Record<string, string> = {
-  "image/png": ".png",
-  "image/jpeg": ".jpg",
-  "image/webp": ".webp",
-  "image/gif": ".gif",
-  "image/jpg": ".jpg",
-  "image/bmp": ".bmp",
-  "image/avif": ".avif",
-  "image/svg+xml": ".svg",
-  "application/pdf": ".pdf",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
-  "text/plain": ".txt",
-  "text/markdown": ".md",
-  "text/csv": ".csv",
-  "text/html": ".html",
-  "text/yaml": ".yaml",
-  "application/json": ".json",
-  "application/xml": ".xml",
-  "audio/mpeg": ".mp3",
-  "audio/mp3": ".mp3",
-  "audio/wav": ".wav",
-  "audio/x-wav": ".wav",
-  "audio/ogg": ".ogg",
-  "audio/webm": ".webm",
-  "audio/mp4": ".m4a",
-  "audio/m4a": ".m4a",
-  "audio/x-m4a": ".m4a",
-  "audio/flac": ".flac",
-  "audio/aac": ".aac",
-  "audio/opus": ".opus",
-  "video/mp4": ".mp4",
-  "video/webm": ".webm",
-  "video/quicktime": ".mov",
-};
-
-function extForMime(mimeType: unknown): string {
-  if (typeof mimeType !== "string" || !mimeType.trim()) return ".bin";
-  const normalized = mimeType.split(";")[0]!.trim().toLowerCase();
-  return MIME_EXT[normalized] ?? ".bin";
 }
 
 const IMAGE_VIDEO_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".svg", ".mp4", ".webm", ".mov"]);
@@ -215,7 +174,7 @@ export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
     const buffer = Buffer.from(data, "base64");
     const hash = sha256Hex(buffer);
     if (seenHashes.has(hash)) return null;
-    const ext = extForMime(mimeType);
+    const ext = `.${extForMime(mimeType)}`;
     const dir = join(tmpdir(), "gemini-web-acp-uploads");
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
@@ -269,7 +228,7 @@ export function extractPromptPayload(blocks: ContentBlock[]): ExtractedPrompt {
         parts.push(uri ? `[resource: ${uri}]\n${b.resource.text}` : b.resource.text);
       } else if ("blob" in b.resource && typeof b.resource.blob === "string" && b.resource.blob.length > 0) {
         const mime = typeof b.resource.mimeType === "string" ? b.resource.mimeType : "application/octet-stream";
-        const ext = extForMime(mime);
+        const ext = `.${extForMime(mime)}`;
         const bucket = IMAGE_VIDEO_EXTS.has(ext) ? imagePaths : docPaths;
         materialize(b.resource.blob, mime, bucket);
         if (typeof b.resource.uri === "string" && b.resource.uri) {

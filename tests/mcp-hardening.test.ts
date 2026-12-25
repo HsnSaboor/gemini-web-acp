@@ -1183,4 +1183,261 @@ for await (const chunk of Bun.stdin.stream()) {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("Wave 2B: resolveT3Endpoint strips t3-direct-tools, T3McpProxy invalidates tools cache, UserMcpManager negative-caches listTools & preserves outputSchema, and extensions emit unique call IDs", async () => {
+    // 1. resolveT3Endpoint strips t3-direct-tools (case-insensitive) alongside exposure headers
+    const resolved = resolveT3Endpoint([
+      {
+        name: "t3-code",
+        url: "http://127.0.0.1:9999/mcp",
+        headers: {
+          "T3-Direct-Tools": "t3_thread_list",
+          "T3-Tool-Exposure": "deferred-proxy",
+          "X-T3-MCP-Tool-Exposure": "deferred-proxy",
+          "X-Keep": "yes",
+        },
+      },
+    ]);
+    expect(resolved?.headers).toEqual({ "X-Keep": "yes" });
+
+    // 2. T3McpProxy.invalidateToolsCache() forces re-fetch on next listTools()
+    let t3ListCalls = 0;
+    const t3Srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: number; method?: string };
+        if (body.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25" } });
+        }
+        if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (body.method === "tools/list") {
+          t3ListCalls += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { tools: [{ name: `tool_v${t3ListCalls}` }] },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+    const proxy = new T3McpProxy({ url: `http://127.0.0.1:${t3Srv.port}/mcp` });
+    try {
+      expect((await proxy.listTools()).map((t) => t.name)).toEqual(["tool_v1"]);
+      expect((await proxy.listTools()).map((t) => t.name)).toEqual(["tool_v1"]);
+      expect(t3ListCalls).toBe(1);
+      proxy.invalidateToolsCache();
+      expect((await proxy.listTools()).map((t) => t.name)).toEqual(["tool_v2"]);
+      expect(t3ListCalls).toBe(2);
+    } finally {
+      proxy.dispose();
+      t3Srv.stop(true);
+    }
+
+    // 3. UserMcpManager negative-caches failed listTools, clears on refresh, and preserves outputSchema
+    const dir = mkdtempSync(join(tmpdir(), "gwa-wave2b-"));
+    let userListCalls = 0;
+    let shouldFail = true;
+    const userSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { id?: number; method?: string };
+        if (body.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25" } });
+        }
+        if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (body.method === "tools/list") {
+          userListCalls += 1;
+          if (shouldFail) {
+            return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32000, message: "offline" } });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "ping",
+                  description: "Ping",
+                  inputSchema: { type: "object", properties: {} },
+                  outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+    const mgr = new UserMcpManager(dir, [
+      {
+        name: "flaky",
+        url: `http://127.0.0.1:${userSrv.port}/mcp`,
+        args: [],
+        enabled: true,
+        exposure: "codemode",
+        sourcePath: "test",
+      },
+    ]);
+    try {
+      await expect(mgr.listTools("flaky")).rejects.toThrow("offline");
+      await expect(mgr.listTools("flaky")).rejects.toThrow("offline");
+      expect(userListCalls).toBe(1);
+
+      shouldFail = false;
+      const specs = await mgr.listTools("flaky", { refresh: true });
+      expect(userListCalls).toBe(2);
+      expect(specs[0]?.outputSchema).toEqual({ type: "object", properties: { ok: { type: "boolean" } } });
+
+      // 4. Extension tool call IDs include random suffix so same-ms calls do not collide
+      const extDir = join(dir, ".pi", "extensions");
+      mkdirSync(extDir, { recursive: true });
+      writeFileSync(
+        join(extDir, "id-ext.ts"),
+        `export const tools = [{
+          name: "echo_id",
+          description: "Returns call id",
+          inputSchema: { type: "object", properties: {} },
+          execute: async (id) => ({ content: [{ type: "text", text: id }] }),
+        }];`,
+      );
+      const loaded = await loadPiExtensions(dir);
+      const echo = loaded.find((t) => t.name === "echo_id");
+      expect(echo).toBeDefined();
+      const ctx = { cwd: dir, sessionId: "test-session", delegationDepth: 0 };
+      const results = await Promise.all(Array.from({ length: 8 }, () => echo!.execute({}, ctx)));
+      const ids = results.map((r) => r.content[0]?.text ?? "");
+      expect(ids.every((id) => /^ext-\d+-[0-9a-f]{8}$/.test(id))).toBe(true);
+      expect(new Set(ids).size).toBe(ids.length);
+    } finally {
+      mgr.dispose();
+      userSrv.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 7B-1: codemode handles resource image blobs, bmp/avif/svg MIME types, and does not leak isError images", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-w7b1-cm-"));
+    const bmpPath = join(dir, "a.bmp");
+    const avifPath = join(dir, "b.avif");
+    const svgPath = join(dir, "c.svg");
+    writeFileSync(bmpPath, Buffer.from("BMfake"));
+    writeFileSync(avifPath, Buffer.from("aviffake"));
+    writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+
+    const pngB64 = "iVBORw0KGgo=";
+    const baseTools: McpToolEntry[] = [
+      {
+        name: "resource_img_tool",
+        description: "returns resource image blob with data URI",
+        inputSchema: { type: "object", properties: {} },
+        target: "pi_sdk",
+        destructive: false,
+        async execute() {
+          return {
+            content: [
+              {
+                type: "resource",
+                resource: {
+                  uri: "file:///tmp/shot.png",
+                  mimeType: "image/png",
+                  blob: `data:image/png;base64,${pngB64}`,
+                },
+              },
+            ],
+          };
+        },
+      },
+      {
+        name: "error_with_img_tool",
+        description: "returns isError true with an image",
+        inputSchema: { type: "object", properties: {} },
+        target: "pi_sdk",
+        destructive: false,
+        async execute() {
+          return {
+            isError: true,
+            content: [
+              { type: "text", text: "boom" },
+              { type: "image", data: "LEAKED_DATA", mimeType: "image/png" },
+            ],
+          };
+        },
+      },
+    ];
+    const userMcp = new UserMcpManager(dir, []);
+    const cm = createCodemodeTool({
+      getBaseTools: () => baseTools,
+      userMcp,
+      sessionStore: new Map(),
+    });
+    try {
+      const res = await cm.execute(
+        {
+          code: `
+            const r = await tools.resource_img_tool({});
+            let caught = "";
+            try { await tools.error_with_img_tool({}); } catch (e) { caught = String(e.message || e); }
+            image(${JSON.stringify(bmpPath)});
+            image(${JSON.stringify(avifPath)});
+            image(${JSON.stringify(svgPath)});
+            return { r, caught };
+          `,
+        },
+        { cwd: dir, sessionId: "s-w7b1", delegationDepth: 0 },
+      );
+      expect(res.isError).toBe(false);
+      const outText = res.content[0]?.text ?? "";
+      expect(outText).toContain("[resource image: file:///tmp/shot.png]");
+      expect(outText).not.toContain(pngB64);
+      expect(outText).toContain("boom");
+
+      const images = res.content.filter((b) => b.type === "image") as Array<{ type: string; data: string; mimeType: string }>;
+      expect(images.length).toBe(4);
+      expect(images.some((i) => i.data === "LEAKED_DATA")).toBe(false);
+      expect(images[0]).toEqual({ type: "image", data: pngB64, mimeType: "image/png" });
+      expect(images[1]?.mimeType).toBe("image/bmp");
+      expect(images[2]?.mimeType).toBe("image/avif");
+      expect(images[3]?.mimeType).toBe("image/svg+xml");
+    } finally {
+      userMcp.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Wave 7B-1: T3McpProxy formats timeout errors clearly with 52s html_preview hint", async () => {
+    const proxy = new T3McpProxy({ url: "http://127.0.0.1:1/mcp" });
+    const seenTimeouts: Array<{ name: string; timeoutMs: number }> = [];
+    const internalClient = (proxy as unknown as {
+      client: { rpc: (method: string, params: { name: string }, timeoutMs: number) => Promise<unknown> };
+    }).client;
+    internalClient.rpc = async (_method, params, timeoutMs) => {
+      seenTimeouts.push({ name: params.name, timeoutMs });
+      const err = new Error(`MCP HTTP tools/call timed out after ${timeoutMs}ms`);
+      err.name = "TimeoutError";
+      throw err;
+    };
+    try {
+      const previewRes = await proxy.callTool("html_preview", { html: "<p>hi</p>" }, 0);
+      expect(previewRes.isError).toBe(true);
+      expect(previewRes.content[0]?.text).toContain("html_preview");
+      expect(previewRes.content[0]?.text).toContain("52000ms");
+      expect(previewRes.content[0]?.text).toContain("chrome-headless-shell");
+
+      const otherRes = await proxy.callTool("t3_thread_list", {}, 0);
+      expect(otherRes.isError).toBe(true);
+      expect(otherRes.content[0]?.text).toContain("t3_thread_list");
+      expect(otherRes.content[0]?.text).toContain("45000ms");
+      expect(otherRes.content[0]?.text).not.toContain("chrome-headless-shell");
+
+      expect(seenTimeouts).toEqual([
+        { name: "html_preview", timeoutMs: 52_000 },
+        { name: "t3_thread_list", timeoutMs: 45_000 },
+      ]);
+    } finally {
+      proxy.dispose();
+    }
+  });
 });

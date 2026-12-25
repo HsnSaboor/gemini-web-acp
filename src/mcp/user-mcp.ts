@@ -2,16 +2,16 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { expandHome, logStderr } from "../config.ts";
-import { redactSecrets } from "./guard.ts";
 import { StreamableHttpMcpClient, raceWithSignal } from "./http-client.ts";
 import {
   normalizeContentBlocks,
+  redactSecrets,
   redactUriCredentials,
   textResult,
   type McpToolEntry,
   type McpToolResult,
   type ToolExecContext,
-} from "./pi-bridge.ts";
+} from "./result-utils.ts";
 
 export type McpExposureMode = "codemode" | "direct";
 
@@ -48,6 +48,7 @@ export interface UserMcpToolSpec {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
 }
 
 export interface UserMcpResource {
@@ -68,6 +69,7 @@ interface JsonRpcMessage {
 
 const HAS_SETSID = process.platform !== "win32" && Boolean(Bun.which("setsid"));
 const MAX_STDIO_STDOUT_BUFFER_CHARS = 16 * 1024 * 1024;
+const LIST_TOOLS_FAILURE_TTL_MS = 20_000;
 
 /** Pure synchronous expansion of `${VAR}`, `${VAR:-default}`, and leading `~/` in MCP config values. */
 export function expandMcpValue(raw: string, opts?: { expandTilde?: boolean }): string {
@@ -717,6 +719,8 @@ export class UserMcpManager {
   private readonly aliasToName = new Map<string, string>();
   private readonly clients = new Map<string, McpClientTransport>();
   private readonly toolsCache = new Map<string, UserMcpToolSpec[]>();
+  private readonly listToolsFailures = new Map<string, { error: Error; expiresAt: number }>();
+  private readonly invalidationGen = new Map<string, number>();
   private readonly inFlightListTools = new Map<string, Promise<UserMcpToolSpec[]>>();
 
   constructor(cwd: string, configs?: UserMcpServerConfig[]) {
@@ -752,7 +756,9 @@ export class UserMcpManager {
           this.clients.delete(cfg.name);
         }
         this.toolsCache.delete(cfg.name);
+        this.listToolsFailures.delete(cfg.name);
         this.inFlightListTools.delete(cfg.name);
+        this.invalidationGen.set(cfg.name, (this.invalidationGen.get(cfg.name) ?? 0) + 1);
       } else {
         this.configs.push(cfg);
       }
@@ -796,6 +802,8 @@ export class UserMcpManager {
         ? new HttpMcpClient(cfg)
         : new StdioMcpClient(cfg, this.cwd, () => {
             this.toolsCache.delete(resolved);
+            this.listToolsFailures.delete(resolved);
+            this.invalidationGen.set(resolved, (this.invalidationGen.get(resolved) ?? 0) + 1);
           });
       this.clients.set(resolved, client);
     }
@@ -811,6 +819,17 @@ export class UserMcpManager {
     if (!opts?.refresh && this.toolsCache.has(resolved)) {
       return this.toolsCache.get(resolved)!;
     }
+    if (opts?.refresh) {
+      this.listToolsFailures.delete(resolved);
+    } else {
+      const cachedFailure = this.listToolsFailures.get(resolved);
+      if (cachedFailure) {
+        if (Date.now() < cachedFailure.expiresAt) {
+          throw cachedFailure.error;
+        }
+        this.listToolsFailures.delete(resolved);
+      }
+    }
     if (opts?.signal?.aborted) {
       throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error("Aborted");
     }
@@ -819,9 +838,15 @@ export class UserMcpManager {
       if (existing) return raceWithSignal(existing, opts?.signal);
     }
     const client = this.getClient(resolved);
+    const startGen = this.invalidationGen.get(resolved) ?? 0;
     const promise = client
       .rpc<{
-        tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
+        tools?: Array<{
+          name: string;
+          description?: string;
+          inputSchema?: Record<string, unknown>;
+          outputSchema?: Record<string, unknown>;
+        }>;
       }>("tools/list", {}, opts?.timeoutMs ?? 12_000)
       .then((res) => {
         const specs: UserMcpToolSpec[] = (res?.tools ?? []).map((t) => ({
@@ -829,9 +854,23 @@ export class UserMcpManager {
           name: t.name,
           description: t.description ?? `${resolved}.${t.name}`,
           inputSchema: t.inputSchema ?? { type: "object", properties: {} },
+          ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
         }));
-        this.toolsCache.set(resolved, specs);
+        if ((this.invalidationGen.get(resolved) ?? 0) === startGen) {
+          this.toolsCache.set(resolved, specs);
+          this.listToolsFailures.delete(resolved);
+        }
         return specs;
+      })
+      .catch((err) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        if ((this.invalidationGen.get(resolved) ?? 0) === startGen) {
+          this.listToolsFailures.set(resolved, {
+            error,
+            expiresAt: Date.now() + LIST_TOOLS_FAILURE_TTL_MS,
+          });
+        }
+        throw error;
       })
       .finally(() => {
         if (this.inFlightListTools.get(resolved) === promise) {
@@ -855,7 +894,7 @@ export class UserMcpManager {
       const res = await client.rpc<{ content?: Array<Record<string, unknown>>; isError?: boolean }>(
         "tools/call",
         { name: toolName, arguments: args ?? {} },
-        opts?.timeoutMs ?? 25_000,
+        opts?.timeoutMs ?? 35_000,
         opts?.signal,
       );
       return normalizeContentBlocks(res);
@@ -958,6 +997,8 @@ export class UserMcpManager {
     }
     this.clients.clear();
     this.toolsCache.clear();
+    this.listToolsFailures.clear();
+    this.invalidationGen.clear();
     this.inFlightListTools.clear();
   }
 }

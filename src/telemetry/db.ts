@@ -14,6 +14,7 @@ import {
 } from "../config.ts";
 import {
   computeTurnAccounting,
+  IMPLICIT_CACHE_MIN_TOKENS,
   MODEL_PRICING_USD_PER_M,
   type CanonicalModelId,
   type McpCallForAccounting,
@@ -202,6 +203,7 @@ export interface ExportRow {
   total_effective_tokens: number;
   cost_cached_input_usd: number;
   cost_fresh_input_usd: number;
+  cost_cache_write_usd: number;
   cost_output_usd: number;
   cost_thinking_usd: number;
   estimated_api_cost_usd: number;
@@ -209,6 +211,10 @@ export interface ExportRow {
   latency_ms: number;
   usage_5h_delta_pct: number | null;
   usage_weekly_delta_pct: number | null;
+  was_downgraded: number;
+  context_overflow: number;
+  thinking_low_tokens: number;
+  thinking_high_tokens: number;
   status: string;
   latest_5h_used_pct: number | null;
 }
@@ -322,15 +328,21 @@ CREATE TABLE IF NOT EXISTS turns (
   total_effective_tokens INTEGER NOT NULL DEFAULT 0,
   cost_cached_input_usd REAL NOT NULL DEFAULT 0,
   cost_fresh_input_usd REAL NOT NULL DEFAULT 0,
+  cost_cache_write_usd REAL NOT NULL DEFAULT 0,
   cost_output_usd REAL NOT NULL DEFAULT 0,
   cost_thinking_usd REAL NOT NULL DEFAULT 0,
   estimated_api_cost_usd REAL NOT NULL DEFAULT 0,
-  usage_weekly_delta_pct REAL
+  usage_weekly_delta_pct REAL,
+  was_downgraded INTEGER NOT NULL DEFAULT 0,
+  context_overflow INTEGER NOT NULL DEFAULT 0,
+  thinking_low_tokens INTEGER NOT NULL DEFAULT 0,
+  thinking_high_tokens INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_turns_account_created ON turns(account_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_turns_mode_created ON turns(interaction_mode, created_at);
 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id);
+CREATE INDEX IF NOT EXISTS idx_turns_kv_lookup ON turns(account_id, session_id, interaction_mode, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS mcp_calls (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -361,7 +373,7 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_quota_account_captured ON quota_snapshots(account_id, captured_at);
-CREATE INDEX IF NOT EXISTS idx_quota_account_window_captured ON quota_snapshots(account_id, window_type, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_quota_account_window_captured ON quota_snapshots(account_id, window_type, captured_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS session_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -391,6 +403,19 @@ CREATE TABLE IF NOT EXISTS session_conversations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_session_conversations_session ON session_conversations(session_id);
+
+CREATE TABLE IF NOT EXISTS pool_rr_state (
+  rr_key TEXT PRIMARY KEY,
+  cursor INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pool_cooldowns (
+  account_id TEXT PRIMARY KEY,
+  until_ms INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `;
 
 function formatDateInTz(isoTimestamp: string, timeZone: string): string {
@@ -457,7 +482,7 @@ export class TelemetryDB {
       mkdirSync(dirname(resolved), { recursive: true });
     }
     this.db = new Database(resolved);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
+    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
     this.db.exec(SCHEMA_SQL);
     this.migrateSchema();
 
@@ -755,6 +780,19 @@ export class TelemetryDB {
     addColIfMissing("turns", "thinking_high_tokens", "INTEGER NOT NULL DEFAULT 0");
 
     addColIfMissing("mcp_calls", "round_step", "INTEGER");
+
+    const idxStmt = this.db.prepare("PRAGMA index_info(idx_quota_account_window_captured)");
+    try {
+      const idxCols = idxStmt.all() as Array<{ name: string }>;
+      if (!idxCols.some((c) => c.name === "id")) {
+        this.db.exec(`
+          DROP INDEX IF EXISTS idx_quota_account_window_captured;
+          CREATE INDEX idx_quota_account_window_captured ON quota_snapshots(account_id, window_type, captured_at DESC, id DESC);
+        `);
+      }
+    } finally {
+      idxStmt.finalize();
+    }
   }
 
   private mapSessionRow(row: Record<string, unknown> | null): SessionRecord | null {
@@ -991,23 +1029,27 @@ export class TelemetryDB {
     return Math.min(maxTokens, Math.max(0, Math.floor(row?.used ?? 0)));
   }
 
-  getRecentExhaustedAccounts(): Array<{ account_id: string; resets_at: string | null; captured_at: string }> {
+  getRecentExhaustedAccounts(): Array<{ account_id: string; window_type: "5h" | "weekly"; resets_at: string | null; captured_at: string }> {
     const sql = `
-      SELECT q.account_id, q.resets_at, q.captured_at, q.remaining_percent, q.trigger_reason
+      SELECT q.account_id, q.window_type, q.resets_at, q.captured_at, q.remaining_percent, q.trigger_reason
       FROM quota_snapshots q
       INNER JOIN (
-        SELECT account_id, MAX(id) AS max_id
+        SELECT account_id, window_type, MAX(id) AS max_id
         FROM quota_snapshots
-        WHERE window_type = '5h'
-        GROUP BY account_id
+        WHERE window_type IN ('5h', 'weekly')
+        GROUP BY account_id, window_type
       ) latest ON latest.max_id = q.id
-      WHERE q.window_type = '5h'
-        AND (q.trigger_reason = 'rate_limit' OR (q.remaining_percent IS NOT NULL AND q.remaining_percent <= 1))
-        AND datetime(q.captured_at) >= datetime('now', '-5 hours')
+      WHERE q.window_type IN ('5h', 'weekly')
+        AND ((q.remaining_percent IS NOT NULL AND q.remaining_percent <= 1) OR (q.remaining_percent IS NULL AND q.trigger_reason = 'rate_limit' AND q.window_type = '5h'))
+        AND (
+          (q.window_type = '5h' AND datetime(q.captured_at) >= datetime('now', '-5 hours'))
+          OR (q.window_type = 'weekly' AND datetime(q.captured_at) >= datetime('now', '-7 days'))
+        )
     `;
     const stmt = this.db.prepare(sql);
     let rows: Array<{
       account_id: string;
+      window_type: "5h" | "weekly";
       resets_at: string | null;
       captured_at: string;
     }>;
@@ -1490,7 +1532,7 @@ export class TelemetryDB {
         estimated_api_cost_usd: number;
       }>;
 
-      const buckets = new Map<string, DailyStatsRow & { hasDelta: boolean }>();
+      const buckets = new Map<string, DailyStatsRow>();
       for (const t of turnRows) {
         const day = formatDateInTz(t.created_at, timeZone);
         const key = `${day}\0${t.interaction_mode}`;
@@ -1515,7 +1557,6 @@ export class TelemetryDB {
             estimated_thinking_tokens: 0,
             total_effective_tokens: 0,
             estimated_api_cost_usd: 0,
-            hasDelta: false,
           };
           buckets.set(key, row);
         }
@@ -1529,7 +1570,6 @@ export class TelemetryDB {
         if (t.status === "rate_limited") row.rate_limit_hits += 1;
         if (t.usage_5h_delta_pct !== null && t.usage_5h_delta_pct !== undefined) {
           row.usage_5h_delta_sum = (row.usage_5h_delta_sum ?? 0) + t.usage_5h_delta_pct;
-          row.hasDelta = true;
         }
         row.fresh_input_tokens += t.fresh_input_tokens ?? 0;
         row.cached_input_tokens += t.cached_input_tokens ?? 0;
@@ -1541,9 +1581,8 @@ export class TelemetryDB {
       const result: DailyStatsRow[] = [];
       for (const r of buckets.values()) {
         const denom = r.fresh_input_tokens + r.cached_input_tokens;
-        const { hasDelta: _, ...clean } = r;
-        clean.cache_hit_rate = denom > 0 ? r.cached_input_tokens / denom : 0;
-        result.push(clean);
+        r.cache_hit_rate = denom > 0 ? r.cached_input_tokens / denom : 0;
+        result.push(r);
       }
       result.sort((a, b) =>
         a.day !== b.day
@@ -1699,6 +1738,7 @@ export class TelemetryDB {
         t.total_effective_tokens,
         t.cost_cached_input_usd,
         t.cost_fresh_input_usd,
+        t.cost_cache_write_usd,
         t.cost_output_usd,
         t.cost_thinking_usd,
         t.estimated_api_cost_usd,
@@ -1706,6 +1746,10 @@ export class TelemetryDB {
         t.latency_ms,
         t.usage_5h_delta_pct,
         t.usage_weekly_delta_pct,
+        t.was_downgraded,
+        t.context_overflow,
+        t.thinking_low_tokens,
+        t.thinking_high_tokens,
         t.status,
         (
           SELECT q.used_percent
@@ -1735,7 +1779,7 @@ export class TelemetryDB {
   getQuotaCalibration(accountId?: string, resetThresholdPct = 15): QuotaCalibrationRow[] {
     const where = accountId ? "WHERE account_id = $account_id" : "";
     const stmt = this.db.prepare(`
-      SELECT account_id, window_type, used_percent, remaining_percent, captured_at, id
+      SELECT account_id, window_type, used_percent, remaining_percent, resets_at, captured_at, id
       FROM quota_snapshots
       ${where}
       ORDER BY account_id ASC, window_type ASC, captured_at ASC, id ASC
@@ -1746,10 +1790,14 @@ export class TelemetryDB {
         window_type: "5h" | "weekly";
         used_percent: number | null;
         remaining_percent: number | null;
+        resets_at: string | null;
         captured_at: string;
         id: number;
       }>;
-      const groups = new Map<string, QuotaCalibrationRow & { prevUsed: number | null }>();
+      const groups = new Map<
+        string,
+        QuotaCalibrationRow & { prevUsed: number | null; prevResetsAtMs: number | null; prevResetsAtRaw: string | null }
+      >();
       for (const r of rows) {
         const key = `${r.account_id}\0${r.window_type}`;
         let g = groups.get(key);
@@ -1763,15 +1811,31 @@ export class TelemetryDB {
             latest_used_pct: null,
             latest_remaining_pct: null,
             prevUsed: null,
+            prevResetsAtMs: null,
+            prevResetsAtRaw: null,
           };
           groups.set(key, g);
         }
         g.snapshots += 1;
         g.latest_used_pct = r.used_percent;
         g.latest_remaining_pct = r.remaining_percent;
+        const capMs = Date.parse(r.captured_at);
+        const currResetMs = parseResetTimestampMs(r.resets_at, Number.isFinite(capMs) ? capMs : Date.now());
+        const resetAdvanced =
+          currResetMs !== null && g.prevResetsAtMs !== null
+            ? currResetMs > g.prevResetsAtMs + 60_000
+            : false;
+        const resetsAtChanged =
+          currResetMs !== null && g.prevResetsAtMs !== null
+            ? Math.abs(currResetMs - g.prevResetsAtMs) > 60_000
+            : Boolean(r.resets_at && g.prevResetsAtRaw && r.resets_at !== g.prevResetsAtRaw);
         if (r.used_percent !== null && Number.isFinite(r.used_percent)) {
           if (g.prevUsed !== null) {
-            if (g.prevUsed - r.used_percent > resetThresholdPct) {
+            if (
+              g.prevUsed - r.used_percent > resetThresholdPct ||
+              resetAdvanced ||
+              (resetsAtChanged && r.used_percent < g.prevUsed)
+            ) {
               g.resets_detected += 1;
               g.monotonic_delta_pct += Math.max(0, r.used_percent);
             } else if (r.used_percent > g.prevUsed) {
@@ -1780,8 +1844,12 @@ export class TelemetryDB {
           }
           g.prevUsed = r.used_percent;
         }
+        if (r.resets_at !== null) {
+          g.prevResetsAtMs = currResetMs;
+          g.prevResetsAtRaw = r.resets_at;
+        }
       }
-      return [...groups.values()].map(({ prevUsed: _, ...row }) => ({
+      return [...groups.values()].map(({ prevUsed: _, prevResetsAtMs: __, prevResetsAtRaw: ___, ...row }) => ({
         ...row,
         monotonic_delta_pct: Math.round(row.monotonic_delta_pct * 100) / 100,
       }));
@@ -1797,11 +1865,16 @@ export class TelemetryDB {
         observed_model,
         fresh_input_tokens,
         cached_input_tokens,
+        cache_warm,
         total_output_tokens,
         estimated_thinking_tokens,
         thinking_low_tokens,
         thinking_high_tokens,
         total_effective_tokens,
+        cost_fresh_input_usd,
+        cost_cache_write_usd,
+        cost_cached_input_usd,
+        cost_output_usd,
         estimated_api_cost_usd,
         was_downgraded,
         context_overflow
@@ -1813,11 +1886,16 @@ export class TelemetryDB {
         observed_model: string | null;
         fresh_input_tokens: number;
         cached_input_tokens: number;
+        cache_warm: number;
         total_output_tokens: number;
         estimated_thinking_tokens: number;
         thinking_low_tokens: number;
         thinking_high_tokens: number;
         total_effective_tokens: number;
+        cost_fresh_input_usd: number;
+        cost_cache_write_usd: number;
+        cost_cached_input_usd: number;
+        cost_output_usd: number;
         estimated_api_cost_usd: number;
         was_downgraded: number;
         context_overflow: number;
@@ -1849,10 +1927,15 @@ export class TelemetryDB {
         const ct = Math.max(0, r.estimated_thinking_tokens ?? 0);
         const ht = Math.max(0, r.thinking_high_tokens ?? r.estimated_thinking_tokens ?? 0);
 
-        const baseIoCost =
-          (fresh / 1_000_000) * rates.freshInput +
-          (cached / 1_000_000) * rates.cachedInput +
-          (out / 1_000_000) * rates.output;
+        const isPostJan12Row = (r.cost_cache_write_usd ?? 0) > 0;
+        const baseIoCost = isPostJan12Row
+          ? (r.cost_fresh_input_usd ?? 0) +
+            (r.cost_cache_write_usd ?? 0) +
+            (r.cost_cached_input_usd ?? 0) +
+            (r.cost_output_usd ?? 0)
+          : (fresh / 1_000_000) * rates.freshInput +
+            (cached / 1_000_000) * rates.cachedInput +
+            (out / 1_000_000) * rates.output;
 
         if (r.was_downgraded) downgradedTurns += 1;
         if (r.context_overflow) overflowTurns += 1;
@@ -1869,7 +1952,13 @@ export class TelemetryDB {
         highEff += fresh + cached + out + ht;
         highCost += baseIoCost + (ht / 1_000_000) * rates.thinking;
 
-        if (rates.cacheWrite !== null) {
+        // Only project cache-write surcharge on pre-Jan-12 rows (where cost_cache_write_usd == 0)
+        // for warm turns or fresh contexts meeting Google's 4,096-token implicit cache minimum.
+        if (
+          rates.cacheWrite !== null &&
+          !isPostJan12Row &&
+          (r.cache_warm === 1 || fresh >= IMPLICIT_CACHE_MIN_TOKENS)
+        ) {
           cacheWriteAddon += (fresh / 1_000_000) * Math.max(0, rates.cacheWrite - rates.freshInput);
         }
       }
@@ -1887,6 +1976,124 @@ export class TelemetryDB {
           projected_total_usd: round2(curCost + cacheWriteAddon),
         },
       };
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  claimNextRrOffset(rrKey: string, modulo: number): number {
+    if (!Number.isFinite(modulo) || modulo <= 1) return 0;
+    const stmt = this.db.prepare(`
+      INSERT INTO pool_rr_state (rr_key, cursor, updated_at)
+      VALUES ($rr_key, 1, $now_ms)
+      ON CONFLICT(rr_key) DO UPDATE SET
+        cursor = cursor + 1,
+        updated_at = excluded.updated_at
+      RETURNING cursor - 1 AS offset
+    `);
+    try {
+      const row = stmt.get({ $rr_key: rrKey, $now_ms: Date.now() }) as { offset: number } | null;
+      const raw = row?.offset ?? 0;
+      return ((raw % modulo) + modulo) % modulo;
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  setPoolCooldown(accountId: string, untilMs: number, reason: string): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO pool_cooldowns (account_id, until_ms, reason, updated_at)
+      VALUES ($account_id, $until_ms, $reason, $now_ms)
+      ON CONFLICT(account_id) DO UPDATE SET
+        until_ms = excluded.until_ms,
+        reason = excluded.reason,
+        updated_at = excluded.updated_at
+    `);
+    try {
+      stmt.run({
+        $account_id: accountId,
+        $until_ms: untilMs,
+        $reason: reason,
+        $now_ms: Date.now(),
+      });
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  clearPoolCooldown(accountId: string, expectedReason?: string): boolean {
+    const sql = expectedReason
+      ? `DELETE FROM pool_cooldowns WHERE account_id = $account_id AND reason = $reason`
+      : `DELETE FROM pool_cooldowns WHERE account_id = $account_id`;
+    const stmt = this.db.prepare(sql);
+    try {
+      const info = stmt.run(
+        expectedReason
+          ? { $account_id: accountId, $reason: expectedReason }
+          : { $account_id: accountId },
+      );
+      return info.changes > 0;
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  getActivePoolCooldowns(
+    nowMs = Date.now(),
+  ): Array<{ account_id: string; until_ms: number; reason: string }> {
+    const stmt = this.db.prepare(`
+      SELECT account_id, until_ms, reason
+      FROM pool_cooldowns
+      WHERE until_ms > $now_ms
+    `);
+    try {
+      return stmt.all({ $now_ms: nowMs }) as Array<{
+        account_id: string;
+        until_ms: number;
+        reason: string;
+      }>;
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  getRecentQuotaSnapshots(
+    maxAge5hMs = 5 * 60 * 60 * 1000,
+    maxAgeWeeklyMs = 7 * 24 * 60 * 60 * 1000,
+  ): Array<{
+    account_id: string;
+    window_type: "5h" | "weekly";
+    used_percent: number | null;
+    remaining_percent: number | null;
+    resets_at: string | null;
+    captured_at: string;
+  }> {
+    const now = Date.now();
+    const stmt = this.db.prepare(`
+      SELECT q.account_id, q.window_type, q.used_percent, q.remaining_percent, q.resets_at, q.captured_at
+      FROM quota_snapshots q
+      INNER JOIN (
+        SELECT account_id, window_type, MAX(id) AS max_id
+        FROM quota_snapshots
+        WHERE window_type IN ('5h', 'weekly')
+        GROUP BY account_id, window_type
+      ) latest ON latest.max_id = q.id
+    `);
+    try {
+      const rows = stmt.all() as Array<{
+        account_id: string;
+        window_type: "5h" | "weekly";
+        used_percent: number | null;
+        remaining_percent: number | null;
+        resets_at: string | null;
+        captured_at: string;
+      }>;
+      return rows.filter((r) => {
+        const capMs = Date.parse(r.captured_at);
+        if (!Number.isFinite(capMs)) return false;
+        const maxAge = r.window_type === "5h" ? maxAge5hMs : maxAgeWeeklyMs;
+        return now - capMs <= maxAge;
+      });
     } finally {
       stmt.finalize();
     }

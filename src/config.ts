@@ -87,6 +87,11 @@ const LEGACY_MODEL_ALIASES: Readonly<Record<string, LogicalModelId>> = {
   "gemini-helium-high-pool": "gemini-helium-high-pro-pool",
 };
 
+export function isKnownModelId(modelId: string): boolean {
+  if (!modelId) return false;
+  return MODEL_SPEC_BY_ID.has(modelId) || Object.hasOwn(LEGACY_MODEL_ALIASES, modelId);
+}
+
 export function resolveModelSpec(modelId?: string): ModelSpec {
   if (modelId) {
     const exact = MODEL_SPEC_BY_ID.get(modelId);
@@ -161,6 +166,7 @@ export const ACCOUNTS_PATH = join(CONFIG_DIR, "accounts.json");
 export const COOKIES_DIR = join(CONFIG_DIR, "cookies");
 export const CALIBRATION_PATH = join(CONFIG_DIR, "devmode-calibration.json");
 export const CONNECTOR_CACHE_PATH = join(CONFIG_DIR, "connector-cache.json");
+export const TASK_STATE_CACHE_PATH = join(CONFIG_DIR, "task-state.json");
 export const WIZ_CACHE_PATH = join(CONFIG_DIR, "wiz-cache.json");
 export const DEFAULT_DB_PATH = join(
   homedir(),

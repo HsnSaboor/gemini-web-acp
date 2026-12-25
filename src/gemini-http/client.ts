@@ -50,6 +50,19 @@ const CORE_AUTH_COOKIE_NAMES = new Set([
 ]);
 
 const ROTATE_LOCK_STALE_MS = 60_000;
+const COOKIE_MERGE_LOCK_STALE_MS = 5_000;
+const COOKIE_MERGE_LOCK_TIMEOUT_MS = 250;
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
 
 export const CHROME_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
@@ -260,10 +273,6 @@ export function extractSetCookies(res: Response): string[] {
   return single ? [single] : [];
 }
 
-export function buildBrowserHeaders(extra?: Record<string, string>): Record<string, string> {
-  return { ...BASE_CHROME_HEADERS, ...(extra ?? {}) };
-}
-
 export interface HttpFetchLike {
   (input: string, init?: RequestInit): Promise<Response>;
 }
@@ -429,16 +438,88 @@ export class GeminiHttpClient {
     return list.some((c) => c.name === "__Secure-1PSID" || c.name === "SID" || c.name === "SAPISID");
   }
 
-  mergeSetCookies(profile: string, setCookies: string[], host: string, persist = true): number {
-    if (setCookies.length === 0) return 0;
-    const { cookies: current, updated } = applySetCookies(this.loadProfileCookies(profile), setCookies, host);
-    if (updated > 0) {
-      this.jars.set(profile, current);
-      if (persist && (existsSync(this.cookieFilePath(profile)) || this.cookieSourcePaths.has(profile))) {
-        this.saveProfileCookies(profile, current);
+  private acquireCookieMergeLock(profile: string): string | null {
+    mkdirSync(this.cookiesDir, { recursive: true });
+    const lockPath = join(this.cookiesDir, `.${profile}.merge.lock`);
+    const deadline = Date.now() + COOKIE_MERGE_LOCK_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      try {
+        const fd = openSync(lockPath, "wx", 0o600);
+        try {
+          writeFileSync(fd, `${process.pid}:${Date.now()}\n`);
+        } finally {
+          closeSync(fd);
+        }
+        return lockPath;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") return null;
+        let stale = false;
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > COOKIE_MERGE_LOCK_STALE_MS) {
+            stale = true;
+          } else {
+            const raw = readFileSync(lockPath, "utf8").trim();
+            const pid = Number(raw.split(":")[0]);
+            if (Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid)) {
+              stale = true;
+            }
+          }
+        } catch {
+          continue;
+        }
+        if (stale) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // another waiter removed it
+          }
+          continue;
+        }
+        Atomics.wait(SLEEP_BUF, 0, 0, 10);
       }
     }
-    return updated;
+    return null;
+  }
+
+  mergeSetCookies(profile: string, setCookies: string[], host: string, persist = true): number {
+    if (setCookies.length === 0) return 0;
+    const shouldPersist =
+      persist && (existsSync(this.cookieFilePath(profile)) || this.cookieSourcePaths.has(profile));
+    if (!shouldPersist) {
+      const { cookies: current, updated } = applySetCookies(this.loadProfileCookies(profile), setCookies, host);
+      if (updated > 0) this.jars.set(profile, current);
+      return updated;
+    }
+    const lockPath = this.acquireCookieMergeLock(profile);
+    if (!lockPath) {
+      const { cookies: current, updated } = applySetCookies(this.loadProfileCookies(profile), setCookies, host);
+      if (updated > 0) this.jars.set(profile, current);
+      logStderr("gemini-http", `Cookie merge lock busy for "${profile}"; skipped disk write`);
+      return updated;
+    }
+    try {
+      const file = this.cookieSourcePaths.get(profile) ?? this.cookieFilePath(profile);
+      const diskInfo = this.readCookieFile(file);
+      const baseCookies =
+        diskInfo && diskInfo.cookies.length > 0 ? diskInfo.cookies : this.loadProfileCookies(profile);
+      const { cookies: merged, updated } = applySetCookies(baseCookies, setCookies, host);
+      if (updated > 0) {
+        this.jars.set(profile, merged);
+        const lastRotatedAt =
+          diskInfo?.lastRotatedAtMs !== undefined
+            ? new Date(diskInfo.lastRotatedAtMs).toISOString()
+            : undefined;
+        this.saveProfileCookies(profile, merged, lastRotatedAt ? { lastRotatedAt } : undefined);
+      } else if (diskInfo && diskInfo.cookies.length > 0) {
+        this.jars.set(profile, diskInfo.cookies);
+        this.cookieFileMtimes.set(profile, diskInfo.mtimeMs);
+      }
+      return updated;
+    } finally {
+      this.releaseRotateLock(lockPath);
+    }
   }
 
   async request(
@@ -518,13 +599,27 @@ export class GeminiHttpClient {
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code !== "EEXIST") return null;
+        let stale = false;
         try {
           const st = statSync(lockPath);
           if (Date.now() - st.mtimeMs > ROTATE_LOCK_STALE_MS) {
-            unlinkSync(lockPath);
-            continue;
+            stale = true;
+          } else {
+            const raw = readFileSync(lockPath, "utf8").trim();
+            const pid = Number(raw.split(":")[0]);
+            if (Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid)) {
+              stale = true;
+            }
           }
         } catch {
+          continue;
+        }
+        if (stale) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // another waiter removed it
+          }
           continue;
         }
         return null;
