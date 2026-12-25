@@ -1,22 +1,36 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFile, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-const PERF_LOG_PATH =
-  process.env.GEMINI_WEB_ACP_PERF_LOG ??
-  join(homedir(), ".local", "share", "gemini-web-acp", "perf.jsonl");
+const DEFAULT_PERF_LOG_PATH = join(homedir(), ".local", "share", "gemini-web-acp", "perf.jsonl");
 
-let dirReady = false;
+function resolvePerfLogPath(): string | null {
+  const explicit = process.env.GEMINI_WEB_ACP_PERF_LOG?.trim();
+  if (explicit) return explicit;
+  // Never pollute the live perf log when running under `bun test`.
+  if (
+    process.env.NODE_ENV === "test" ||
+    process.env.BUN_ENV === "test" ||
+    process.argv.some((a) => a === "test" || a.endsWith(".test.ts"))
+  ) {
+    return null;
+  }
+  return DEFAULT_PERF_LOG_PATH;
+}
+
+let dirReadyFor: string | null = null;
 
 /**
- * Appends one structured performance event to the local JSONL perf log.
- * Never throws: performance telemetry must not affect the ACP request path.
+ * Appends one structured performance event to the local JSONL perf log asynchronously.
+ * Never throws or blocks the event loop on the ACP request path.
  */
 export function perfLog(kind: string, data: Record<string, unknown> = {}): void {
+  const path = resolvePerfLogPath();
+  if (!path) return;
   try {
-    if (!dirReady) {
-      mkdirSync(dirname(PERF_LOG_PATH), { recursive: true });
-      dirReady = true;
+    if (dirReadyFor !== path) {
+      mkdirSync(dirname(path), { recursive: true });
+      dirReadyFor = path;
     }
     const event = {
       ts: new Date().toISOString(),
@@ -24,7 +38,9 @@ export function perfLog(kind: string, data: Record<string, unknown> = {}): void 
       kind,
       ...data,
     };
-    appendFileSync(PERF_LOG_PATH, `${JSON.stringify(event)}\n`, "utf8");
+    appendFile(path, `${JSON.stringify(event)}\n`, "utf8", () => {
+      // ignore diagnostics write failures
+    });
   } catch {
     // ignore diagnostics failures
   }

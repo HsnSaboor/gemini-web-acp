@@ -963,7 +963,44 @@ export class GeminiHttpDriver implements PromptExecutor {
         attachmentPaths.push(offloaded.tempFilePath);
       }
     }
+    const modelHash = this.modelHashFor(session);
+    const modelMode = this.modelModeFor(session);
+    const calibrationHeader =
+      this.calibration?.modelHeaderName === "x-goog-ext-525001261-jspb"
+        ? this.calibration.modelHeaderValue
+        : undefined;
     const modelHeaderJson = this.modelHeaderJson(account, session, wiz);
+
+    // Overlap the first round's processSession handshake with attachment upload,
+    // custom-app discovery, task onboarding, and BotGuard token generation.
+    const firstRoundRequestId =
+      globalThis.crypto?.randomUUID?.().toUpperCase() ??
+      `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    let preopenedChannel: {
+      channel: ProcessSessionChannel;
+      openPromise: Promise<void>;
+      requestId: string;
+    } | null = (() => {
+      const channel = new ProcessSessionChannel(this.client, this.bootstrap, wiz, account, {
+        modelHash,
+        modelMode,
+        thinkingLevel: session.thinkingLevel,
+        requestId: firstRoundRequestId,
+        calibrationHeader,
+        ...this.channelOptions,
+      });
+      const openPromise = channel.open(signal);
+      void openPromise.catch(() => {});
+      return { channel, openPromise, requestId: firstRoundRequestId };
+    })();
+    const cleanupPreopenedChannel = () => {
+      if (!preopenedChannel) return;
+      const pc = preopenedChannel;
+      preopenedChannel = null;
+      void pc.openPromise.then(() => pc.channel.terminate(), () => {}).catch(() => {});
+    };
+
+    const taskMode = session.interactionMode === "task";
     let customApp: CustomMcpApp | null = null;
     let uploadedAttachments: { ok: true; list: UploadedAttachment[] } | { ok: false; err: unknown };
     try {
@@ -983,15 +1020,38 @@ export class GeminiHttpDriver implements PromptExecutor {
                 },
               }),
             ),
+          ).then(
+            (list) => {
+              mark("upload", { count: list.length });
+              return { ok: true as const, list };
+            },
+            (err) => {
+              mark("upload", { count: attachmentPaths.length, error: true });
+              return { ok: false as const, err };
+            },
           )
-        : Promise.resolve<UploadedAttachment[]>([]);
-      [customApp, uploadedAttachments] = await Promise.all([
-        this.resolveCustomApp(account),
-        uploadTask.then(
-          (list) => ({ ok: true as const, list }),
-          (err) => ({ ok: false as const, err }),
-        ),
-      ]);
+        : Promise.resolve<{ ok: true; list: UploadedAttachment[] }>({ ok: true, list: [] });
+      const customAppTask = this.resolveCustomApp(account).then((app) => {
+        mark("custom-app", { found: Boolean(app) });
+        return app;
+      });
+      const onboardTask =
+        taskMode && !this.taskOnboarded.get(account.id)
+          ? onboardTaskMode({
+              client: this.client,
+              bootstrap: this.bootstrap,
+              account,
+              preferencesDone: false,
+            })
+              .then(() => {
+                this.taskOnboarded.set(account.id, true);
+                mark("task-onboard");
+              })
+              .catch((err) => {
+                logStderr("gemini-http", `Task mode onboarding failed on ${account.id}: ${String(err)}`);
+              })
+          : Promise.resolve();
+      [customApp, uploadedAttachments] = await Promise.all([customAppTask, uploadTask, onboardTask]);
     } finally {
       if (offloadedPromptFile) {
         try {
@@ -1001,8 +1061,8 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
       }
     }
-    mark("custom-app");
     if (!uploadedAttachments.ok) {
+      cleanupPreopenedChannel();
       if (signal.aborted) {
         return {
           text: "Turn cancelled.",
@@ -1029,28 +1089,6 @@ export class GeminiHttpDriver implements PromptExecutor {
     if (customApp) {
       composedPrompt = customMcpPromptPrefix(customApp.name, composedPrompt);
     }
-
-    const taskMode = session.interactionMode === "task";
-    if (taskMode && !this.taskOnboarded.get(account.id)) {
-      try {
-        await onboardTaskMode({
-          client: this.client,
-          bootstrap: this.bootstrap,
-          account,
-          preferencesDone: false,
-        });
-        this.taskOnboarded.set(account.id, true);
-      } catch (err) {
-        logStderr("gemini-http", `Task mode onboarding failed on ${account.id}: ${String(err)}`);
-      }
-    }
-
-    const modelHash = this.modelHashFor(session);
-    const modelMode = this.modelModeFor(session);
-    const calibrationHeader =
-      this.calibration?.modelHeaderName === "x-goog-ext-525001261-jspb"
-        ? this.calibration.modelHeaderValue
-        : undefined;
 
     // Long-running Task turns must never be cut off by an absolute timer.
     // Requests run until the caller cancels (session/cancel) or the network returns.
@@ -1084,19 +1122,26 @@ export class GeminiHttpDriver implements PromptExecutor {
       acceptTerms: boolean;
       isRelay: boolean;
     }): Promise<RoundOutcome> => {
-      const requestId = globalThis.crypto?.randomUUID?.().toUpperCase() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      // Open the processSession handshake immediately; it only needs WIZ/model headers,
-      // so it overlaps BotGuard token generation and prompt assembly.
-      const channel = new ProcessSessionChannel(this.client, this.bootstrap, wiz, account, {
-        modelHash,
-        modelMode,
-        thinkingLevel: session.thinkingLevel,
-        requestId,
-        calibrationHeader,
-        ...this.channelOptions,
-      });
-      const channelOpenPromise = channel.open(signal);
-      void channelOpenPromise.catch(() => {});
+      const reused = preopenedChannel;
+      preopenedChannel = null;
+      const requestId =
+        reused?.requestId ??
+        globalThis.crypto?.randomUUID?.().toUpperCase() ??
+        `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      // Reuse the handshake started right after WIZ bootstrap on the first round,
+      // or open a fresh channel overlapped with BotGuard for subsequent relay rounds.
+      const channel =
+        reused?.channel ??
+        new ProcessSessionChannel(this.client, this.bootstrap, wiz, account, {
+          modelHash,
+          modelMode,
+          thinkingLevel: session.thinkingLevel,
+          requestId,
+          calibrationHeader,
+          ...this.channelOptions,
+        });
+      const channelOpenPromise = reused?.openPromise ?? channel.open(signal);
+      if (!reused) void channelOpenPromise.catch(() => {});
       let botguardToken: { response: string; salt: string } | null = null;
       try {
         if (consumePrefetchedBotguard) {
