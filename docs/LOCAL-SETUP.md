@@ -66,3 +66,38 @@ Models exposed:
 - `gemini-helium-high-pro-pool` (Chat, Helium)
 - `gemini-task-pro-pool` (Task, Neon fixed High)
 - `gemini-helium-task-pro-pool` (Task, Helium fixed High)
+
+## Client configuration paths (this machine)
+
+### T3 Code nightly
+Edit `~/.t3/userdata/settings.json`:
+
+```json
+{
+  "providerInstances": {
+    "gemini-web-acp": {
+      "driver": "acpRegistry",
+      "displayName": "Gemini Web ACP",
+      "enabled": true,
+      "config": {
+        "source": "registry",
+        "agentId": "gemini",
+        "commandPath": "/home/<user>/.local/bin/gemini-web-acp",
+        "commandArgs": ["acp"]
+      }
+    }
+  }
+}
+```
+
+Restart T3 Code after changing it. T3 also caches probed models in `~/.t3/caches/gemini-web-acp.json`.
+
+### Zeron
+Zeron stores own ACP agents under `~/.zeron/agents/<id>/agent.json`. On this machine it is registered as:
+
+- id: `own.gemini-web-acp`
+- harness: `acp.own.gemini-web-acp`
+- program: `/home/<user>/.local/bin/gemini-web-acp`
+- args: `["acp"]`
+
+If the engine is running, add it through the Zeron IPC RPC method `AddOwnAgent` with `{ name, command, env }` (e.g. `command: "/home/<user>/.local/bin/gemini-web-acp acp"`). The Zeron UI will then show **Gemini Web ACP** under Providers.
