@@ -1132,28 +1132,29 @@ export class GeminiHttpDriver implements PromptExecutor {
         : undefined;
     const modelHeaderJson = this.modelHeaderJson(account, session, wiz);
 
-    // Overlap the first round's processSession handshake with attachment upload,
+    // Overlap processSession handshake with attachment upload (Turn 1 and visual relay rounds),
     // custom-app discovery, task onboarding, and BotGuard token generation.
-    const firstRoundRequestId =
-      globalThis.crypto?.randomUUID?.().toUpperCase() ??
-      `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    let preopenedChannel: {
-      channel: ProcessSessionChannel;
-      openPromise: Promise<void>;
-      requestId: string;
-    } | null = (() => {
+    const startPreopenChannel = () => {
+      const requestId =
+        globalThis.crypto?.randomUUID?.().toUpperCase() ??
+        `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const channel = new ProcessSessionChannel(this.client, this.bootstrap, wiz, account, {
         modelHash,
         modelMode,
         thinkingLevel: session.thinkingLevel,
-        requestId: firstRoundRequestId,
+        requestId,
         calibrationHeader,
         ...this.channelOptions,
       });
       const openPromise = channel.open(signal);
       void openPromise.then(() => mark("channel-open-ready"), () => {});
-      return { channel, openPromise, requestId: firstRoundRequestId };
-    })();
+      return { channel, openPromise, requestId };
+    };
+    let preopenedChannel: {
+      channel: ProcessSessionChannel;
+      openPromise: Promise<void>;
+      requestId: string;
+    } | null = startPreopenChannel();
     const cleanupPreopenedChannel = () => {
       if (!preopenedChannel) return;
       const pc = preopenedChannel;
@@ -2340,6 +2341,11 @@ export class GeminiHttpDriver implements PromptExecutor {
           title: `Relaying ${existing.length} tool image(s) visually...`,
         });
 
+        // Overlap the relay round's processSession handshake with image upload(s) to cut relay latency.
+        cleanupPreopenedChannel();
+        preopenedChannel = startPreopenChannel();
+        const relayUploadStartedAt = performance.now();
+
         const settled = await Promise.allSettled(
           existing.slice(0, 10).map((img) =>
             uploadPath({
@@ -2357,7 +2363,12 @@ export class GeminiHttpDriver implements PromptExecutor {
             }),
           ),
         );
+        const relayUploadElapsedMs = Math.round(performance.now() - relayUploadStartedAt);
+        if (relayUploadElapsedMs > PREOPEN_STALE_MS && preopenedChannel) {
+          cleanupPreopenedChannel();
+        }
         if (signal.aborted) {
+          cleanupPreopenedChannel();
           drainAndUnlinkToolImages();
           return cancelledResult();
         }
@@ -2440,6 +2451,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           return { ...relayFailure, nonRetryable: true };
         }
       } finally {
+        cleanupPreopenedChannel();
         for (const img of drained) {
           try {
             unlinkSync(img.path);

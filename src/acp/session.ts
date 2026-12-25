@@ -794,7 +794,7 @@ export class SessionContext implements McpSessionLike {
   queueToolImage(filePath: string, toolName: string, hash: string): boolean {
     if (this.isTurnCancelledOrEnded()) return false;
     if (this.visualRelaysRemaining <= 0) return false;
-    if (this.seenToolImageHashes.has(hash) || this.pendingToolImages.length >= 4) return false;
+    if (this.seenToolImageHashes.has(hash) || this.pendingToolImages.length >= 10) return false;
     this.seenToolImageHashes.add(hash);
     this.pendingToolImages.push({ path: filePath, toolName, hash });
     return true;

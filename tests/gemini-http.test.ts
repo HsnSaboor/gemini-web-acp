@@ -3465,6 +3465,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       const imgRelay = join(dir, "w3-relay-401.png");
       writeFileSync(imgRelay, Buffer.from("PNG_W3_401"));
       let sessionInitCalls = 0;
+      const sessionInitUsers = new Set<string>();
       let round1Streamed = false;
       const relayNotices: string[] = [];
       const relayClient = new GeminiHttpClient({
@@ -3476,6 +3477,8 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
           }
           if (url.includes("processSession") && url.includes("CVER=22")) {
             sessionInitCalls += 1;
+            const uMatch = url.match(/\/u\/(\d+)\//);
+            sessionInitUsers.add(uMatch?.[1] ?? "default");
             return new Response(`[["c","sid_w3_relay"]]`, {
               status: 200,
               headers: { "x-http-session-id": "gsid_w3_relay" },
@@ -3515,7 +3518,10 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(relayRes.errorMessage).toMatch(/Tool image relay upload auth failed/i);
       expect(relayRes.submittedToGemini).toBe(true);
       expect(relayPool.isCooledDown(relayRes.accountId)).toBe(true);
-      expect(sessionInitCalls).toBe(1);
+      // Relay preopen may open a second handshake on the same account while uploading,
+      // but must never rotate to another account on relay upload 401.
+      expect(sessionInitUsers.size).toBe(1);
+      expect(sessionInitCalls).toBeLessThanOrEqual(2);
       expect(relayNotices.some((title) => /rotating to/i.test(title))).toBe(false);
       expect(existsSync(imgRelay)).toBe(false);
 
