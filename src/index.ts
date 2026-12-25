@@ -165,7 +165,7 @@ async function runAcp(): Promise<void> {
     cookiesDir: config.gemini_http.cookies_dir,
     cookieRotationMode: config.gemini_http.cookie_rotation_mode,
   });
-  const bootstrap = new BootstrapCache(httpClient);
+  const bootstrap = new BootstrapCache(httpClient, undefined, { ardiaProfile: "*" });
   const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
   pool.hydrateCooldowns(telemetry.getRecentExhaustedAccounts());
   pool.startKeepalive();
@@ -301,7 +301,7 @@ async function runUsage(args: string[]): Promise<void> {
         cookiesDir: config.gemini_http.cookies_dir,
         cookieRotationMode: config.gemini_http.cookie_rotation_mode,
       });
-      const bootstrap = new BootstrapCache(httpClient);
+      const bootstrap = new BootstrapCache(httpClient, undefined, { ardiaProfile: "*" });
       const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
       try {
         const captured = await pool.refreshUsage(account, "manual");
