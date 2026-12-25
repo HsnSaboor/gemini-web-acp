@@ -17,6 +17,7 @@ import { loadCalibration, parseCurlCommand, saveCalibration } from "./gemini-htt
 import { GeminiHttpClient } from "./gemini-http/client.ts";
 import { GeminiHttpPool } from "./gemini-http/pool.ts";
 import { GeminiHttpDriver } from "./gemini-http/stream.ts";
+import { getBotGuardSolver } from "./gemini-http/botguard.ts";
 import { startMcpServer } from "./mcp/server.ts";
 import { loadUserMcpConfigs } from "./mcp/user-mcp.ts";
 import {
@@ -170,6 +171,8 @@ async function runAcp(): Promise<void> {
   pool.hydrateCooldowns(telemetry.getRecentExhaustedAccounts());
   pool.startKeepalive();
   const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, config, telemetry);
+  // Start the BotGuard VM in the background so the first user turn skips cold start.
+  void getBotGuardSolver().warm().catch(() => {});
 
   let acpServer: AcpServer | null = null;
   const mcpServer = startMcpServer({

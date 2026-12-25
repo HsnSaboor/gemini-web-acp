@@ -405,7 +405,7 @@ export interface ChannelTimeoutOptions {
   maxConsecutiveIdleTimeouts?: number;
   requestTimeoutMs?: number;
   retry1061DelayMs?: number;
-  botGuardSolver?: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose">>;
+  botGuardSolver?: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm">>;
 }
 
 interface ActiveRoundHandle {
@@ -423,7 +423,7 @@ export class GeminiHttpDriver implements PromptExecutor {
   private readonly activeRounds = new Map<string, ActiveRoundHandle>();
   private readonly fallbackDriver: ArdiaFallbackDriver | null;
   private readonly channelOptions: Omit<ChannelTimeoutOptions, "botGuardSolver">;
-  private readonly botGuardSolver: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose">>;
+  private readonly botGuardSolver: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm">>;
   private calibration: DevmodeCalibration | null;
 
   constructor(
@@ -720,6 +720,13 @@ export class GeminiHttpDriver implements PromptExecutor {
       ? this.pool.captureAccountUsage(account, "session_start")
       : Promise.resolve(null);
 
+    // Warm the BotGuard VM at driver startup (see warmUp) and prefetch the first
+    // round's token in parallel with WIZ bootstrap + custom-app discovery.
+    const prefetchedBotguard = this.botGuardSolver.getToken(undefined, signal);
+    // Prevent an unhandled rejection if this account fails before the round starts.
+    void prefetchedBotguard.catch(() => {});
+    let consumePrefetchedBotguard = true;
+
     let wiz: WizGlobalData;
     try {
       const [wizResult, startSnap] = await Promise.all([this.bootstrap.get(account), usageProbe]);
@@ -942,7 +949,12 @@ export class GeminiHttpDriver implements PromptExecutor {
       const requestId = globalThis.crypto?.randomUUID?.().toUpperCase() ?? `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       let botguardToken: { response: string; salt: string } | null = null;
       try {
-        botguardToken = await this.botGuardSolver.getToken(undefined, signal);
+        if (consumePrefetchedBotguard) {
+          consumePrefetchedBotguard = false;
+          botguardToken = await prefetchedBotguard;
+        } else {
+          botguardToken = await this.botGuardSolver.getToken(undefined, signal);
+        }
       } catch (err) {
         if (signal.aborted) {
           return {

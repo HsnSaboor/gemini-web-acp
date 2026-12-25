@@ -313,6 +313,17 @@ export class BotGuardSolver {
     }
   }
 
+  // Initialize the JSDOM/BotGuard VM ahead of the first turn so prompt submission
+  // does not pay the ~1.5s cold-start cost.
+  async warm(signal?: AbortSignal): Promise<void> {
+    const combined = combineSignal(15000, signal);
+    try {
+      await this.getClient(combined.signal);
+    } finally {
+      combined.cleanup();
+    }
+  }
+
   async getToken(timeoutMs = 15000, signal?: AbortSignal): Promise<BotGuardToken> {
     if (signal?.aborted) throw createAbortError(signal);
     let release!: () => void;
