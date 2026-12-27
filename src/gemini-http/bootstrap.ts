@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { AccountEntry } from "../config.ts";
+import { logStderr, type AccountEntry } from "../config.ts";
 import { applySetCookies, extractSetCookies, type GeminiHttpClient, type StoredCookie } from "./client.ts";
 
 export interface WizGlobalData {
@@ -290,7 +290,20 @@ export class BootstrapCache {
           if (fresh.length > 0) {
             next = await loadPage({ persistCookies: false, cookiesOverride: fresh });
             if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
-              const parsed = parseWizGlobalData(next.html, account.user_index);
+              let parsed = parseWizGlobalData(next.html, account.user_index);
+              if (!parsed) {
+                // Transient empty/shell HTTP 200 after fresh Ardia import: retry once after brief backoff.
+                const firstSetCookies = extractSetCookies(next.res);
+                const mergedFresh =
+                  firstSetCookies.length > 0
+                    ? applySetCookies(fresh, firstSetCookies, new URL(next.res.url || url).hostname).cookies
+                    : fresh;
+                await sleep(350);
+                next = await loadPage({ persistCookies: false, cookiesOverride: mergedFresh });
+                if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
+                  parsed = parseWizGlobalData(next.html, account.user_index);
+                }
+              }
               if (parsed) {
                 let responseHost = new URL(url).hostname;
                 if (next.res.url) {
@@ -336,6 +349,11 @@ export class BootstrapCache {
           `Google session expired for ${account.id} (/u/${account.user_index}). Run "gemini-web-acp import-cookies".`,
         );
       }
+      const title = /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1]?.trim() ?? "";
+      logStderr(
+        "gemini-http",
+        `WizParseError for ${account.id} (/u/${account.user_index}): status=${res.status} url=${res.url || url} len=${html.length} title=${JSON.stringify(title)} hasSNlM0e=${/"SNlM0e"/.test(html)} hasCfb2h=${/"cfb2h"/.test(html)}`,
+      );
       throw new WizParseError(
         account.id,
         `Could not parse WIZ_global_data (SNlM0e/cfb2h) for ${account.id} (HTTP ${res.status}). Refresh cookies via "gemini-web-acp import-cookies".`,

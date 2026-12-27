@@ -536,56 +536,120 @@ export class GeminiHttpClient {
       cookiesOverride?: StoredCookie[];
     },
   ): Promise<Response> {
-    const parsedUrl = new URL(url);
     const hasOverride = init?.cookiesOverride !== undefined;
-    const cookies = hasOverride ? init.cookiesOverride! : this.loadProfileCookies(profile);
-    const cookieHeader = buildCookieHeader(cookies, parsedUrl.hostname, parsedUrl.pathname);
-    const headers = new Headers(BASE_CHROME_HEADERS);
-    if (init?.extraHeaders) {
-      for (const [k, v] of Object.entries(init.extraHeaders)) {
-        headers.set(k, v);
-      }
-    }
-    if (cookieHeader) {
-      headers.set("Cookie", cookieHeader);
-    }
-    if (init?.includeSapisidAuth) {
-      const auth = computeMultiSapisidAuth(cookies, "https://gemini.google.com");
-      if (auth) {
-        headers.set("Authorization", auth);
-      }
-    }
-    if (init?.headers) {
-      const incoming = new Headers(init.headers);
-      incoming.forEach((v, k) => {
-        headers.set(k, v);
-      });
-    }
+    let activeCookies = hasOverride ? [...init.cookiesOverride!] : this.loadProfileCookies(profile);
+    const followManually = init?.redirect === "follow";
+    const maxHops = followManually ? 6 : 1;
     const signal =
       init?.signal ??
       (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
         ? AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS)
         : undefined);
-    const res = await this.fetchImpl(url, {
-      ...init,
-      headers,
-      ...(signal ? { signal } : {}),
-    });
-    if (!hasOverride) {
+
+    let currentUrl = new URL(url);
+    let currentMethod = (init?.method ?? "GET").toUpperCase();
+    let currentBody = init?.body;
+    let lastRes: Response | null = null;
+
+    for (let hop = 0; hop < maxHops; hop += 1) {
+      const cookieHeader = buildCookieHeader(activeCookies, currentUrl.hostname, currentUrl.pathname);
+      const headers = new Headers(BASE_CHROME_HEADERS);
+      if (init?.extraHeaders) {
+        for (const [k, v] of Object.entries(init.extraHeaders)) {
+          headers.set(k, v);
+        }
+      }
+      if (cookieHeader) {
+        headers.set("Cookie", cookieHeader);
+      }
+      if (init?.includeSapisidAuth) {
+        const auth = computeMultiSapisidAuth(activeCookies, "https://gemini.google.com");
+        if (auth) {
+          headers.set("Authorization", auth);
+        }
+      }
+      if (init?.headers) {
+        const incoming = new Headers(init.headers);
+        incoming.forEach((v, k) => {
+          headers.set(k, v);
+        });
+      }
+
+      const fetchInit: RequestInit = {
+        ...init,
+        method: currentMethod,
+        ...(currentBody !== undefined ? { body: currentBody } : {}),
+        ...(followManually ? { redirect: "manual" } : {}),
+        headers,
+        ...(signal ? { signal } : {}),
+      };
+      if (currentBody === undefined) {
+        delete (fetchInit as { body?: BodyInit | null }).body;
+      }
+
+      const res = await this.fetchImpl(currentUrl.toString(), fetchInit);
+      lastRes = res;
+
       const setCookies = extractSetCookies(res);
       if (setCookies.length > 0) {
-        let responseHost = parsedUrl.hostname;
+        let responseHost = currentUrl.hostname;
         if (res.url) {
           try {
-            responseHost = new URL(res.url).hostname || parsedUrl.hostname;
+            responseHost = new URL(res.url).hostname || currentUrl.hostname;
           } catch {
-            responseHost = parsedUrl.hostname;
+            responseHost = currentUrl.hostname;
           }
         }
-        this.mergeSetCookies(profile, setCookies, responseHost, init?.persistCookies ?? true);
+        if (hasOverride) {
+          activeCookies = applySetCookies(activeCookies, setCookies, responseHost).cookies;
+        } else {
+          this.mergeSetCookies(profile, setCookies, responseHost, init?.persistCookies ?? true);
+          activeCookies = this.loadProfileCookies(profile);
+        }
+      }
+
+      if (
+        followManually &&
+        (res.status === 301 || res.status === 302 || res.status === 303 || res.status === 307 || res.status === 308)
+      ) {
+        const loc = res.headers.get("location");
+        if (loc) {
+          try {
+            currentUrl = new URL(loc, currentUrl);
+          } catch {
+            break;
+          }
+          if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
+            currentMethod = "GET";
+            currentBody = undefined;
+          }
+          try {
+            await res.body?.cancel();
+          } catch {
+            // ignore body cancel errors
+          }
+          continue;
+        }
+      }
+
+      if (followManually && !res.url) {
+        try {
+          Object.defineProperty(res, "url", { value: currentUrl.toString(), configurable: true });
+        } catch {
+          // ignore if Response.url is non-configurable
+        }
+      }
+      return res;
+    }
+
+    if (lastRes && followManually && !lastRes.url) {
+      try {
+        Object.defineProperty(lastRes, "url", { value: currentUrl.toString(), configurable: true });
+      } catch {
+        // ignore
       }
     }
-    return res;
+    return lastRes!;
   }
 
   private acquireRotateLock(profile: string): string | null {

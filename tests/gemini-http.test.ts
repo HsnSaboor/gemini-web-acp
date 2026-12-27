@@ -4943,4 +4943,59 @@ describe("Ardia passive cookie sync", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("cookie-aware manual redirect following sends per-host cookies and merges intermediate Set-Cookie headers", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gemini-redirect-cookies-"));
+    try {
+      const seenRequests: Array<{ url: string; cookie: string }> = [];
+      const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const cookie = new Headers(init?.headers).get("cookie") ?? "";
+        seenRequests.push({ url, cookie });
+        if (url === "https://gemini.google.com/u/4/app" && seenRequests.length === 1) {
+          return new Response("", {
+            status: 302,
+            headers: { location: "https://accounts.google.com/CheckCookie?continue=https://gemini.google.com/u/4/app" },
+          });
+        }
+        if (url.startsWith("https://accounts.google.com/CheckCookie")) {
+          return new Response("", {
+            status: 302,
+            headers: {
+              location: "https://gemini.google.com/u/4/app",
+              "set-cookie": "__Secure-1PSIDTS=ts_refreshed_hop; Domain=.google.com; Path=/; Secure",
+            },
+          });
+        }
+        return new Response('<html>"SNlM0e":"tok123","cfb2h":"bl456"</html>', { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl, cookieRotationMode: "passive" });
+      client.setProfileCookies(
+        "pro",
+        [
+          { name: "__Secure-1PSID", value: "psid_1", domain: ".google.com" },
+          { name: "__Secure-1PSIDTS", value: "ts_old", domain: ".google.com" },
+          { name: "LSID", value: "lsid_accounts_only", domain: "accounts.google.com" },
+        ],
+        true,
+      );
+
+      const res = await client.request("pro", "https://gemini.google.com/u/4/app", {
+        method: "GET",
+        redirect: "follow",
+        persistCookies: true,
+      });
+      expect(res.status).toBe(200);
+      expect(seenRequests.length).toBe(3);
+      // Hop 2 (accounts.google.com) receives accounts-scoped LSID cookie
+      expect(seenRequests[1]!.cookie).toContain("LSID=lsid_accounts_only");
+      // Hop 3 (back to gemini.google.com) receives the refreshed PSIDTS from hop 2 Set-Cookie
+      expect(seenRequests[2]!.cookie).toContain("__Secure-1PSIDTS=ts_refreshed_hop");
+      expect(seenRequests[2]!.cookie).not.toContain("LSID=");
+      expect(client.loadProfileCookies("pro").find((c) => c.name === "__Secure-1PSIDTS")?.value).toBe("ts_refreshed_hop");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
