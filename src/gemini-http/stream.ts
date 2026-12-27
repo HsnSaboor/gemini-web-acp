@@ -39,7 +39,7 @@ import {
   type CustomMcpApp,
 } from "./custom-mcp.ts";
 import { newPerfTrace, perfLog } from "../perf.ts";
-import type { GeminiHttpPool } from "./pool.ts";
+import type { CachedAccountQuota, GeminiHttpPool } from "./pool.ts";
 import { buildModelExtensionHeader, CLIENT_ID, isTransientSocketError, patchCalibratedModelHeader } from "./rpc.ts";
 import { getBotGuardSolver, type BotGuardSolver } from "./botguard.ts";
 import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "./markdown.ts";
@@ -368,6 +368,33 @@ export function extractCidFromConversationUrl(url: string | null | undefined): s
 export function conversationUrlFromCid(userIndex: number, cid: string): string {
   const bare = cid.replace(/^c_/, "");
   return `https://gemini.google.com/u/${userIndex}/app/${bare}`;
+}
+
+export const SHORT_RATE_LIMIT_COOLDOWN_MS = 2 * 60 * 1000;
+
+/**
+ * Apply a rate-limit cooldown without falsely locking out a healthy account for the entire
+ * 5-hour/weekly window when jSf9Qc confirms plenty of remaining quota (>5% on both windows).
+ */
+export function applyRateLimitCooldown(
+  pool: GeminiHttpPool,
+  accountId: string,
+  snap: CachedAccountQuota | null,
+): "already_cooled" | "short_transient" | "full_reset" {
+  if (pool.isCooledDown(accountId)) return "already_cooled";
+  const hasAnyWindow =
+    snap !== null && (snap.fiveHourRemainingPct !== null || snap.weeklyRemainingPct !== null);
+  const hasRealQuota =
+    hasAnyWindow &&
+    !snap.isLimited &&
+    (snap.fiveHourRemainingPct === null || snap.fiveHourRemainingPct > 5) &&
+    (snap.weeklyRemainingPct === null || snap.weeklyRemainingPct > 5);
+  if (hasRealQuota) {
+    pool.markRateLimited(accountId, null, SHORT_RATE_LIMIT_COOLDOWN_MS);
+    return "short_transient";
+  }
+  pool.markRateLimited(accountId, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
+  return "full_reset";
 }
 
 export function isRateLimitText(text: string): boolean {
@@ -1684,9 +1711,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         receivedCleanClose = true;
         if (/HTTP 429/.test(errMsg)) {
           const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-          if (!this.pool.isCooledDown(account.id)) {
-            this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
-          }
+          applyRateLimitCooldown(this.pool, account.id, snap);
           const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
           if (preserveProgress && roundCursor?.cid) {
             this.cursors.set(cKey, roundCursor);
@@ -1805,9 +1830,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         const code = bardCode;
         if ([1030, 1036, 1037, 1068, 1095].includes(code)) {
           const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-          if (!this.pool.isCooledDown(account.id)) {
-            this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
-          }
+          applyRateLimitCooldown(this.pool, account.id, snap);
           const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
           if (preserveProgress && roundCursor?.cid) {
             this.cursors.set(cKey, roundCursor);
@@ -1921,9 +1944,7 @@ export class GeminiHttpDriver implements PromptExecutor {
 
       if ((!hasEmittedAnswerText && isRateLimitText(roundText)) || limitNotice) {
         const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-        if (!this.pool.isCooledDown(account.id)) {
-          this.pool.markRateLimited(account.id, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
-        }
+        applyRateLimitCooldown(this.pool, account.id, snap);
         const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
         if (preserveProgress && roundCursor?.cid) {
           this.cursors.set(cKey, roundCursor);
