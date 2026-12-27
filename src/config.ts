@@ -116,6 +116,7 @@ export interface McpConfig {
   load_user_mcp: boolean;
   enable_codemode: boolean;
   max_delegation_depth: number;
+  remote_peers?: string[];
 }
 
 export interface GeminiHttpConfig {
@@ -221,6 +222,7 @@ export function defaultConfig(secret = randomBytes(24).toString("hex")): AppConf
       load_user_mcp: true,
       enable_codemode: true,
       max_delegation_depth: 2,
+      remote_peers: [],
     },
     gemini_http: {
       driver: "http_utls",
@@ -265,6 +267,27 @@ function readJsonFile<T>(path: string): Partial<T> | null {
   }
 }
 
+export function normalizeRemotePeers(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim().replace(/\/+$/, "");
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    } catch {
+      // Ignore malformed peer URLs.
+    }
+  }
+  return out;
+}
+
 export function loadConfig(configPath?: string): AppConfig {
   const effectivePath = configPath ?? (process.env.GEMINI_WEB_ACP_CONFIG ? expandHome(process.env.GEMINI_WEB_ACP_CONFIG) : CONFIG_PATH);
   const base = defaultConfig();
@@ -292,6 +315,7 @@ export function loadConfig(configPath?: string): AppConfig {
     Number.isFinite(mcp.max_delegation_depth) && mcp.max_delegation_depth >= 0
       ? Math.floor(mcp.max_delegation_depth)
       : base.mcp.max_delegation_depth;
+  mcp.remote_peers = normalizeRemotePeers(mcp.remote_peers);
   gemini_http.driver = gemini_http.driver === "ardia_fallback" ? "ardia_fallback" : "http_utls";
   gemini_http.default_mode = gemini_http.default_mode === "task" ? "task" : "chat";
   gemini_http.default_thinking = resolveThinkingLevel(gemini_http.default_thinking, base.gemini_http.default_thinking);

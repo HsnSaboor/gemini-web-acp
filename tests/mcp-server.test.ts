@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { defaultConfig } from "../src/config.ts";
+import { defaultConfig, normalizeRemotePeers } from "../src/config.ts";
 import { SessionContext } from "../src/acp/session.ts";
 import { parseSseJsonRpcResponse } from "../src/mcp/http-client.ts";
 import { startMcpServer, type RunningMcpServer } from "../src/mcp/server.ts";
@@ -1824,3 +1824,203 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
     }
   });
 });
+
+describe("cross-machine remote_peers hub forwarding", () => {
+  test("normalizeRemotePeers deduplicates, trims trailing slashes, and drops invalid URLs", () => {
+    expect(
+      normalizeRemotePeers([
+        " https://gemini-acp-ws.mualim.app/ ",
+        "https://gemini-acp-ws.mualim.app///",
+        "http://127.0.0.1:18421/",
+        "ftp://invalid.example.com",
+        "not-a-url",
+        "",
+        42,
+      ]),
+    ).toEqual(["https://gemini-acp-ws.mualim.app", "http://127.0.0.1:18421"]);
+  });
+
+  test("routes explicit session_id across two hubs without hijacking local session or looping", async () => {
+    const sharedSecret = "shared-tunnel-secret-abcdef0123456789";
+    const mkSession = (sessionId: string, label: string) => ({
+      sessionId,
+      cwd: "/tmp",
+      delegationDepth: 0,
+      activeTurnUuid: "turn-1",
+      getTools: () => [
+        {
+          name: "whoami",
+          description: "Returns which machine handled the call",
+          target: "pi_sdk" as const,
+          destructive: false,
+          inputSchema: { type: "object", properties: {} },
+          execute: async () => ({ content: [{ type: "text" as const, text: `${label}:${sessionId}` }] }),
+        },
+      ],
+    });
+
+    const laptopSess = mkSession("sess-laptop-1", "laptop");
+    const wsSess = mkSession("sess-ws-1", "workstation");
+
+    // Start Hub B (workstation) first so we know its ephemeral port
+    const cfgB = defaultConfig(sharedSecret);
+    cfgB.mcp.port = 0;
+    const hubB = startMcpServer({
+      config: cfgB.mcp,
+      getSession: (id) => (id === wsSess.sessionId ? wsSess : null),
+    });
+
+    // Start Hub A (laptop) pointing remote_peers -> Hub B
+    const cfgA = defaultConfig(sharedSecret);
+    cfgA.mcp.port = 0;
+    cfgA.mcp.remote_peers = [`http://127.0.0.1:${hubB.port}`];
+    const hubA = startMcpServer({
+      config: cfgA.mcp,
+      getSession: (id) => (id === laptopSess.sessionId ? laptopSess : null),
+    });
+
+    // Also start Hub C pointing mutually to Hub A to verify hop-loop termination
+    const cfgC = defaultConfig(sharedSecret);
+    cfgC.mcp.port = 0;
+    cfgC.mcp.remote_peers = [`http://127.0.0.1:${hubA.port}`];
+    const hubC = startMcpServer({
+      config: cfgC.mcp,
+      getSession: () => null,
+    });
+
+    const callOn = async (hubUrl: string, sessionId: string, id: number) =>
+      (await (
+        await fetch(hubUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name: "whoami", arguments: { session_id: sessionId } },
+          }),
+        })
+      ).json()) as { result: { isError?: boolean; content: Array<{ text?: string }> } };
+
+    try {
+      // 1. Local session on Hub A executes locally
+      const rLocal = await callOn(hubA.url, "sess-laptop-1", 1);
+      expect(rLocal.result.isError).toBeUndefined();
+      expect(rLocal.result.content[0]?.text).toBe("laptop:sess-laptop-1");
+
+      // 2. Workstation session landing on Hub A forwards to Hub B (does NOT hijack laptopSess)
+      const rRemote = await callOn(hubA.url, "sess-ws-1", 2);
+      expect(rRemote.result.isError).toBeUndefined();
+      expect(rRemote.result.content[0]?.text).toBe("workstation:sess-ws-1");
+
+      // 3. Direct hopped miss returns HTTP 404 (never falls back to unrelated local session)
+      const hopMiss = await fetch(hubB.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-gemini-acp-hop": "1",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "whoami", arguments: { session_id: "sess-nonexistent" } },
+        }),
+      });
+      expect(hopMiss.status).toBe(404);
+
+      // 4. Unknown session on Hub C -> Hub A terminates cleanly without looping
+      const rUnknown = await callOn(hubC.url, "sess-ghost", 4);
+      expect(rUnknown.result.isError).toBe(true);
+      expect(rUnknown.result.content[0]?.text).toContain("no active ACP session");
+    } finally {
+      hubC.stop();
+      hubA.stop();
+      hubB.stop();
+    }
+  });
+
+  test("negative-caches offline/530 remote peers and forwards tools/list when idle", async () => {
+    const sharedSecret = "shared-tunnel-secret-9876543210fedcba";
+    let mockHits = 0;
+    let mockMode: "530" | "tools" = "530";
+
+    const mockRemote = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        mockHits += 1;
+        if (mockMode === "530") {
+          return new Response("Cloudflare Tunnel Offline", { status: 530 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            tools: [{ name: "remote_only_tool", description: "from remote peer", inputSchema: { type: "object" } }],
+          },
+        });
+      },
+    });
+
+    const fallbackSess = {
+      sessionId: "hub-fallback",
+      cwd: "/tmp",
+      delegationDepth: 0,
+      activeTurnUuid: null,
+      getTools: () => [
+        {
+          name: "local_base_tool",
+          description: "fallback",
+          target: "pi_sdk" as const,
+          destructive: false,
+          inputSchema: { type: "object", properties: {} },
+          execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+        },
+      ],
+    };
+
+    const cfg = defaultConfig(sharedSecret);
+    cfg.mcp.port = 0;
+    cfg.mcp.remote_peers = [`http://127.0.0.1:${mockRemote.port}`];
+
+    const hub = startMcpServer({
+      config: cfg.mcp,
+      getSession: (sid) => (sid ? null : fallbackSess),
+      preferPeers: true,
+      remotePeerCooldownMs: 50,
+    });
+
+    const listTools = async (id: number) =>
+      (await (
+        await fetch(hub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list", params: {} }),
+        })
+      ).json()) as { result: { tools: Array<{ name: string }> } };
+
+    try {
+      // First call hits offline 530 peer, caches it down, falls back to local base tool
+      const r1 = await listTools(1);
+      expect(mockHits).toBe(1);
+      expect(r1.result.tools.map((t) => t.name)).toEqual(["local_base_tool"]);
+
+      // Second call immediately skips remote peer during cooldown (mockHits stays 1)
+      const r2 = await listTools(2);
+      expect(mockHits).toBe(1);
+      expect(r2.result.tools.map((t) => t.name)).toEqual(["local_base_tool"]);
+
+      // After cooldown expires and remote comes back online, tools/list returns remote live tools
+      mockMode = "tools";
+      await Bun.sleep(70);
+      const r3 = await listTools(3);
+      expect(mockHits).toBe(2);
+      expect(r3.result.tools.map((t) => t.name)).toEqual(["remote_only_tool"]);
+    } finally {
+      hub.stop();
+      mockRemote.stop(true);
+    }
+  });
+});
+

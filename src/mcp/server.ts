@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { logStderr, type McpConfig } from "../config.ts";
+import { logStderr, normalizeRemotePeers, type McpConfig } from "../config.ts";
 import { redactSecrets } from "./guard.ts";
 import { countJsonTokens } from "../telemetry/tokenizer.ts";
 import type { McpToolTarget, TelemetryDB } from "../telemetry/db.ts";
@@ -57,6 +57,10 @@ export interface McpServerOptions {
   preferPeers?: boolean;
   /** Optional override for peer forwarding timeout (default 55_000ms). */
   peerForwardTimeoutMs?: number;
+  /** Optional override for remote peer down-cooldown (default 12_000ms). */
+  remotePeerCooldownMs?: number;
+  /** Optional override for remote peer tools/list timeout (default 4_000ms). */
+  remotePeerListTimeoutMs?: number;
   /** Optional override for BotGuard token vending (defaults to lazy getBotGuardSolver().getToken()). */
   getBotGuardToken?: () => Promise<{ response: string; salt: string }>;
   /** Optional callback invoked when a peer process promotes itself to primary hub. */
@@ -77,6 +81,40 @@ const SUPPORTED_MCP_VERSIONS = new Set([
 ]);
 const META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+const REMOTE_PEER_HOP_HEADER = "x-gemini-acp-hop";
+const DEFAULT_REMOTE_PEER_COOLDOWN_MS = 12_000;
+const DEFAULT_REMOTE_PEER_LIST_TIMEOUT_MS = 4_000;
+
+function buildForwardHeaders(
+  reqHeaders?: Headers,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (reqHeaders) {
+    reqHeaders.forEach((val, key) => {
+      const lower = key.toLowerCase();
+      if (lower.startsWith("mcp-") || lower === "accept") {
+        headers[lower] = val;
+      }
+    });
+  }
+  if (extra) {
+    Object.assign(headers, extra);
+  }
+  return headers;
+}
+
+function resolveRemotePeerEndpoint(peerUrl: string, secret: string): string {
+  const parsed = new URL(peerUrl);
+  if (parsed.pathname === "" || parsed.pathname === "/") {
+    return `${parsed.origin}/mcp/${encodeURIComponent(secret)}`;
+  }
+  return peerUrl;
+}
+
+function isRemotePeerUnavailableStatus(status: number): boolean {
+  return status === 502 || status === 503 || (status >= 520 && status <= 530);
+}
 
 function decodeMcpHeaderName(raw: string): string {
   const trimmed = raw.trim();
@@ -375,8 +413,18 @@ export interface RunningMcpServer {
  * primary hub so `tools/call` routes transparently by `session_id`.
  */
 export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
-  const { config, telemetry, getSession, preferPeers, peerForwardTimeoutMs = 55_000 } = opts;
+  const {
+    config,
+    telemetry,
+    getSession,
+    preferPeers,
+    peerForwardTimeoutMs = 55_000,
+    remotePeerCooldownMs = DEFAULT_REMOTE_PEER_COOLDOWN_MS,
+    remotePeerListTimeoutMs = DEFAULT_REMOTE_PEER_LIST_TIMEOUT_MS,
+  } = opts;
   const peers = new Map<string, number>(); // sessionId -> peer localhost port
+  const remotePeers = normalizeRemotePeers(config.remote_peers);
+  const remotePeerDownUntil = new Map<string, number>(); // peerUrl -> epoch ms
   const ownSessions = new Set<string>(); // sessions owned by this process
   const registeredWithHubId = new Map<string, string>(); // sessionId -> last primary hubId that acked
   const drainingServers = new Set<ReturnType<typeof Bun.serve>>();
@@ -403,15 +451,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     rawBodyText: string,
     reqHeaders?: Headers,
   ): Promise<ForwardResult> => {
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    if (reqHeaders) {
-      reqHeaders.forEach((val, key) => {
-        const lower = key.toLowerCase();
-        if (lower.startsWith("mcp-") || lower === "accept") {
-          headers[lower] = val;
-        }
-      });
-    }
+    const headers = buildForwardHeaders(reqHeaders);
     const targetUrl = `http://${config.host}:${peerPort}/mcp/${encodeURIComponent(config.secret)}`;
 
     const attempt = async (): Promise<Response> => {
@@ -469,6 +509,71 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     }
     logStderr("mcp-hub", `Peer :${peerPort} unreachable for ${sessionKey} (healthy=${peerHealthy}): ${String(lastErr)}`);
     return { ok: false, timeout: false, error: String(lastErr) };
+  };
+
+  type RemoteForwardResult =
+    | { ok: true; response: Response }
+    | { ok: false; timedOut: boolean; tried: number };
+
+  const forwardToRemotePeers = async (
+    label: string,
+    rawBodyText: string,
+    reqHeaders: Headers,
+    timeoutMs: number,
+  ): Promise<RemoteForwardResult> => {
+    if (remotePeers.length === 0) {
+      return { ok: false, timedOut: false, tried: 0 };
+    }
+    const headers = buildForwardHeaders(reqHeaders, { [REMOTE_PEER_HOP_HEADER]: "1" });
+    let tried = 0;
+    let timedOut = false;
+    for (const peerUrl of remotePeers) {
+      const now = Date.now();
+      const downUntil = remotePeerDownUntil.get(peerUrl) ?? 0;
+      if (downUntil > now) {
+        continue;
+      }
+      tried += 1;
+      const targetUrl = resolveRemotePeerEndpoint(peerUrl, config.secret);
+      try {
+        const fwd = await fetch(targetUrl, {
+          method: "POST",
+          headers,
+          body: rawBodyText,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (fwd.status === 404) {
+          remotePeerDownUntil.delete(peerUrl);
+          continue;
+        }
+        if (isRemotePeerUnavailableStatus(fwd.status)) {
+          remotePeerDownUntil.set(peerUrl, Date.now() + remotePeerCooldownMs);
+          logStderr("mcp-hub", `Remote peer ${peerUrl} unavailable (HTTP ${fwd.status}) for ${label}`);
+          continue;
+        }
+        remotePeerDownUntil.delete(peerUrl);
+        if (fwd.status === 202 || fwd.status === 204) {
+          return { ok: true, response: new Response(null, { status: fwd.status }) };
+        }
+        return {
+          ok: true,
+          response: new Response(await fwd.text(), {
+            status: fwd.status,
+            headers: { "content-type": fwd.headers.get("content-type") ?? "application/json" },
+          }),
+        };
+      } catch (err) {
+        const errName = (err as { name?: string })?.name ?? "";
+        const isTimeout = errName === "TimeoutError" || errName === "AbortError";
+        if (isTimeout) timedOut = true;
+        remotePeerDownUntil.set(peerUrl, Date.now() + remotePeerCooldownMs);
+        logStderr(
+          "mcp-hub",
+          `Remote peer ${peerUrl} ${isTimeout ? "timed out" : "unreachable"} for ${label}: ${redactSecrets(String(err))}`,
+        );
+      }
+    }
+    return { ok: false, timedOut, tried };
   };
 
   const handleRequest = async (req: Request, url: URL, clientIp?: string | null): Promise<Response> => {
@@ -724,6 +829,8 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       return rpcOk(id, {}, isModern);
     }
 
+    const isRemoteHop = req.headers.get(REMOTE_PEER_HOP_HEADER) === "1";
+
     if (method === "tools/list") {
       const session = getSession();
       if ((preferPeers || !session) && isPrimary && peers.size > 0) {
@@ -734,6 +841,19 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             return rpcErr(id, -32000, `Peer session '${peerSid}' timed out during tools/list`);
           }
         }
+      }
+      const noActiveLocalPeers = Boolean((preferPeers || !session) && peers.size === 0);
+      if (isRemoteHop && noActiveLocalPeers) {
+        return Response.json({ ok: false, miss: true, error: "No active sessions on peer" }, { status: 404 });
+      }
+      if (!isRemoteHop && noActiveLocalPeers && remotePeers.length > 0) {
+        const remoteFwd = await forwardToRemotePeers(
+          "tools/list",
+          rawBodyText,
+          req.headers,
+          Math.min(peerForwardTimeoutMs, remotePeerListTimeoutMs),
+        );
+        if (remoteFwd.ok) return remoteFwd.response;
       }
       const tools = session ? session.getTools() : [];
       if (session && (tools.length < 15 || session.needsToolRefresh?.()) && session.refreshTools) {
@@ -835,6 +955,31 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         }
       }
       if (!session && requestedSessionId) {
+        // On a hopped request from another hub, never fall back to an unrelated local session.
+        if (isRemoteHop) {
+          return Response.json(
+            { ok: false, miss: true, error: `Session '${requestedSessionId}' not found on peer` },
+            { status: 404 },
+          );
+        }
+        // Try cross-machine remote peers BEFORE local fallback so a shared-tunnel hub
+        // routes an explicit session_id to the machine that owns it.
+        if (isPrimary && remotePeers.length > 0) {
+          const remoteFwd = await forwardToRemotePeers(
+            requestedSessionId,
+            rawBodyText,
+            req.headers,
+            peerForwardTimeoutMs,
+          );
+          if (remoteFwd.ok) return remoteFwd.response;
+          if (remoteFwd.timedOut) {
+            return rpcErr(
+              id,
+              -32000,
+              `Remote peer timed out executing '${toolName}' for session '${requestedSessionId}'`,
+            );
+          }
+        }
         if (totalActiveSessions <= 1) {
           session = preferPeerRouting ? null : defaultLocal;
         } else {
@@ -864,6 +1009,23 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
                 -32000,
                 `Peer session '${peerSid}' timed out executing '${toolName}'`,
               );
+            }
+          }
+        }
+        if (!requestedSessionId && totalActiveSessions === 0) {
+          if (isRemoteHop) {
+            return Response.json({ ok: false, miss: true, error: "No active sessions on peer" }, { status: 404 });
+          }
+          if (isPrimary && remotePeers.length > 0) {
+            const remoteFwd = await forwardToRemotePeers(
+              "default",
+              rawBodyText,
+              req.headers,
+              peerForwardTimeoutMs,
+            );
+            if (remoteFwd.ok) return remoteFwd.response;
+            if (remoteFwd.timedOut) {
+              return rpcErr(id, -32000, `Remote peer timed out executing '${toolName}'`);
             }
           }
         }
