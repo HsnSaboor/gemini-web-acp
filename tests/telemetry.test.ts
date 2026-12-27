@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { defaultAccounts, defaultConfig } from "../src/config.ts";
 import { BootstrapCache } from "../src/gemini-http/bootstrap.ts";
 import { GeminiHttpClient } from "../src/gemini-http/client.ts";
@@ -10,13 +14,18 @@ import {
   normalizeObservedModel,
 } from "../src/telemetry/accounting.ts";
 import {
+  computeAccountUsageTotals,
+  fmtTokens,
   formatAccountsList,
   formatAccountUsage,
   formatDailyStats,
   formatExport,
   formatSessionsList,
+  formatTelemetryAudit,
   formatUsageBreakdown,
   formatWindowStats,
+  normalizeLegacyAccountDisplay,
+  parseSinceFlag,
 } from "../src/telemetry/cli-report.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
 import { countJsonTokens, countTokens, getActiveTokenizerId } from "../src/telemetry/tokenizer.ts";
@@ -189,6 +198,7 @@ describe("Wave 1 DB & CLI report regression fixes", () => {
           priority: 1,
           models: ["gemini-neon"],
           turns: 1,
+          llm_steps: 2,
           total_input_tokens: 100,
           total_output_tokens: 50,
           total_tokens: 150,
@@ -199,6 +209,9 @@ describe("Wave 1 DB & CLI report regression fixes", () => {
           total_effective_tokens: 250,
           estimated_api_cost_usd: 0.0025,
           rate_limit_hits: 0,
+          downgraded_turns: 0,
+          cumulative_5h_burned_pct: 10,
+          cumulative_weekly_burned_pct: 5,
           last_turn_at: null,
           five_hour_used_pct: 10,
           five_hour_remaining_pct: 90,
@@ -212,7 +225,8 @@ describe("Wave 1 DB & CLI report regression fixes", () => {
       "md",
     );
     expect(md).toContain("acct\\|pipe newline");
-    expect(md.split("\n").length).toBe(3);
+    expect(md).toContain("| **TOTAL** |");
+    expect(md.split("\n").length).toBe(4);
 
     const sessTable = formatSessionsList(
       [
@@ -586,7 +600,12 @@ describe("end-to-end telemetry DB, reports, timezone & pool cooldown", () => {
       expect(formatAccountUsage(summaries, "table", "Asia/Karachi")).toContain("57.5%");
       expect(formatAccountUsage(summaries, "md")).toContain("| account | tier |");
       expect(formatAccountsList(summaries, "table")).toContain("gemini-neon");
-      expect(JSON.parse(formatAccountUsage(summaries, "json")).length).toBe(2);
+      const parsedUsageJson = JSON.parse(formatAccountUsage(summaries, "json")) as {
+        accounts: unknown[];
+        totals: { turns: number; total_effective_tokens: number };
+      };
+      expect(parsedUsageJson.accounts.length).toBe(2);
+      expect(parsedUsageJson.totals.turns).toBe(2);
 
       // Session list formatter
       db.upsertSession({
@@ -1408,3 +1427,441 @@ describe("Wave 6C Telemetry P0 fix, Cross-Process Pool Coordination & Jan-12/Cal
     }
   });
 });
+
+describe("S-Tier Usage CLI, Reset-Safe Quota Burn, Backfill Hygiene & T3 Audit", () => {
+  test("includes legacy accounts by default, reconciles 100% with DB totals, and renders TOTAL footer", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      db.recordTurn({
+        turn_uuid: "t-active-1",
+        session_id: "s-1",
+        account_id: "mualim-pro",
+        account_tier: "pro",
+        account_billing_kind: "subscription_pro",
+        interaction_mode: "task",
+        thinking_level: "high",
+        requested_model: "gemini-neon-high-pool",
+        observed_model: "gemini-neon",
+        prompt_tokens: 1000,
+        mcp_result_tokens: 500,
+        total_input_tokens: 1500,
+        text_output_tokens: 400,
+        mcp_call_tokens: 200,
+        total_output_tokens: 600,
+        mcp_call_count: 2,
+        llm_step_count: 3,
+        fresh_input_tokens: 1500,
+        cached_input_tokens: 4500,
+        estimated_thinking_tokens: 2000,
+        total_effective_tokens: 8600,
+        estimated_api_cost_usd: 0.05,
+        status: "ok",
+        latency_ms: 4200,
+      });
+      db.recordTurn({
+        turn_uuid: "t-legacy-pro2",
+        session_id: "s-2",
+        account_id: "pro-2",
+        account_tier: "pro",
+        account_billing_kind: "paid_pro",
+        interaction_mode: "chat",
+        thinking_level: "high",
+        requested_model: "gemini-neon-high-pool",
+        observed_model: "gemini-helium",
+        was_downgraded: true,
+        prompt_tokens: 500,
+        mcp_result_tokens: 0,
+        total_input_tokens: 500,
+        text_output_tokens: 300,
+        mcp_call_tokens: 0,
+        total_output_tokens: 300,
+        mcp_call_count: 0,
+        llm_step_count: 1,
+        fresh_input_tokens: 500,
+        cached_input_tokens: 0,
+        estimated_thinking_tokens: 600,
+        total_effective_tokens: 1400,
+        estimated_api_cost_usd: 0.01,
+        status: "ok",
+        latency_ms: 1200,
+      });
+      db.recordTurn({
+        turn_uuid: "t-legacy-none",
+        session_id: "s-3",
+        account_id: "none",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        requested_model: "gemini-neon-high-pool",
+        prompt_tokens: 0,
+        mcp_result_tokens: 0,
+        total_input_tokens: 0,
+        text_output_tokens: 0,
+        mcp_call_tokens: 0,
+        total_output_tokens: 0,
+        mcp_call_count: 0,
+        llm_step_count: 1,
+        fresh_input_tokens: 0,
+        cached_input_tokens: 0,
+        total_effective_tokens: 0,
+        estimated_api_cost_usd: 0,
+        status: "rate_limited",
+        latency_ms: 50,
+      });
+
+      const configured = [
+        { id: "mualim-pro", profile: "pro", user_index: 4, tier: "pro" as const, models: ["gemini-neon"], priority: 1 },
+      ];
+
+      // Default includeLegacy = true includes pro-2 and none
+      const allSummaries = db.getAccountUsageSummaries(configured);
+      expect(allSummaries.map((r) => r.account_id)).toEqual(["mualim-pro", "none", "pro-2"]);
+      const totals = computeAccountUsageTotals(allSummaries);
+      expect(totals.turns).toBe(3);
+      expect(totals.llm_steps).toBe(5);
+      expect(totals.total_effective_tokens).toBe(10000);
+      expect(totals.estimated_api_cost_usd).toBeCloseTo(0.06, 6);
+      expect(totals.rate_limit_hits).toBe(1);
+      expect(totals.downgraded_turns).toBe(1);
+      // Weighted cache hit rate: 4500 / (1500 + 500 + 4500) = 4500 / 6500
+      expect(totals.cache_hit_rate).toBeCloseTo(4500 / 6500, 6);
+
+      // includeLegacy = false excludes legacy accounts
+      const activeOnly = db.getAccountUsageSummaries(configured, { includeLegacy: false });
+      expect(activeOnly.map((r) => r.account_id)).toEqual(["mualim-pro"]);
+
+      // Legacy display names & TOTAL footer in table, md, json
+      expect(normalizeLegacyAccountDisplay("pro-2", true)).toBe("pro-2 (legacy)");
+      expect(normalizeLegacyAccountDisplay("none", true)).toBe("none (pre-route)");
+      expect(fmtTokens(326_800_000, true)).toBe("326.8M");
+      expect(fmtTokens(326_800_000, false)).toBe("326800000");
+
+      const tableOut = formatAccountUsage(allSummaries, "table", "Asia/Karachi", { compact: true });
+      expect(tableOut).toContain("pro-2 (legacy)");
+      expect(tableOut).toContain("none (pre-route)");
+      expect(tableOut).toContain("TOTAL");
+      expect(tableOut).toContain("10.0K");
+
+      const rawTableOut = formatAccountUsage(allSummaries, "table", "Asia/Karachi", { compact: false });
+      expect(rawTableOut).toContain("10000");
+
+      const mdOut = formatAccountUsage(allSummaries, "md");
+      expect(mdOut).toContain("| **TOTAL** |");
+
+      const jsonOut = JSON.parse(formatAccountUsage(allSummaries, "json")) as {
+        accounts: Array<{ account_id: string; total_effective_tokens: number }>;
+        totals: { turns: number; total_effective_tokens: number; downgraded_turns: number };
+      };
+      expect(jsonOut.accounts.length).toBe(3);
+      expect(jsonOut.totals.turns).toBe(3);
+      expect(jsonOut.totals.total_effective_tokens).toBe(10000);
+      expect(jsonOut.totals.downgraded_turns).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("parseSinceFlag supports relative durations, today, ISO timestamps, and rejects invalid inputs", () => {
+    const fixedNow = Date.parse("2026-12-27T12:00:00.000Z");
+    expect(parseSinceFlag("24h", fixedNow, "UTC")).toBe("2026-12-26T12:00:00.000Z");
+    expect(parseSinceFlag("7d", fixedNow, "UTC")).toBe("2026-12-20T12:00:00.000Z");
+    expect(parseSinceFlag("today", fixedNow, "UTC")).toBe("2026-12-27T00:00:00.000Z");
+    expect(parseSinceFlag("2026-12-01", fixedNow, "UTC")).toBe("2026-12-01T00:00:00.000Z");
+    expect(() => parseSinceFlag("not-a-date", fixedNow, "UTC")).toThrow();
+  });
+
+  test("getCumulativeQuotaBurn accumulates reset-safe quota deltas across window resets", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      const snaps = [10, 45, 60, 5, 30]; // +35, +15, reset->5 (+5), +25 => 80% burned
+      for (const pct of snaps) {
+        db.recordQuotaSnapshot({
+          account_id: "mualim-pro",
+          window_type: "5h",
+          used_percent: pct,
+          remaining_percent: 100 - pct,
+          resets_at: null,
+          trigger_reason: "manual",
+        });
+      }
+      const burn = db.getCumulativeQuotaBurn(undefined, "mualim-pro");
+      expect(burn.length).toBe(1);
+      expect(burn[0]!.window_type).toBe("5h");
+      expect(burn[0]!.burned_pct).toBeCloseTo(80, 2);
+      expect(burn[0]!.resets_detected).toBe(1);
+      expect(burn[0]!.snapshots).toBe(5);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("getUsageBreakdownDetail & formatUsageBreakdown render all 4 S-tier sections", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      db.recordTurn({
+        turn_uuid: "bd-1",
+        session_id: "s-bd",
+        account_id: "mualim-pro",
+        account_tier: "pro",
+        interaction_mode: "task",
+        thinking_level: "high",
+        requested_model: "gemini-neon-high-pool",
+        observed_model: "gemini-neon",
+        prompt_tokens: 2000,
+        mcp_result_tokens: 1000,
+        total_input_tokens: 3000,
+        text_output_tokens: 800,
+        mcp_call_tokens: 400,
+        total_output_tokens: 1200,
+        mcp_call_count: 2,
+        llm_step_count: 3,
+        fresh_input_tokens: 3000,
+        cached_input_tokens: 9000,
+        estimated_thinking_tokens: 2500,
+        thinking_low_tokens: 1500,
+        thinking_high_tokens: 4000,
+        total_effective_tokens: 15700,
+        estimated_api_cost_usd: 0.12,
+        status: "ok",
+        latency_ms: 5000,
+      });
+      db.recordMcpCall({
+        turn_uuid: "bd-1",
+        tool_name: "bash",
+        target: "pi_sdk",
+        arg_tokens: 200,
+        result_tokens: 500,
+        duration_ms: 100,
+        is_error: false,
+        round_step: 1,
+      });
+      db.recordMcpCall({
+        turn_uuid: "bd-1",
+        tool_name: "read",
+        target: "pi_sdk",
+        arg_tokens: 200,
+        result_tokens: 500,
+        duration_ms: 50,
+        is_error: true,
+        round_step: 2,
+      });
+      db.recordQuotaSnapshot({
+        account_id: "mualim-pro",
+        window_type: "5h",
+        used_percent: 10,
+        remaining_percent: 90,
+        resets_at: null,
+        trigger_reason: "session_start",
+      });
+      db.recordQuotaSnapshot({
+        account_id: "mualim-pro",
+        window_type: "5h",
+        used_percent: 20,
+        remaining_percent: 80,
+        resets_at: null,
+        trigger_reason: "session_end",
+      });
+
+      const breakdown = db.getSensitivityBreakdown();
+      const calibration = db.getQuotaCalibration();
+      const detail = db.getUsageBreakdownDetail();
+      expect(detail.tokens.text_output).toBe(800);
+      expect(detail.tokens.mcp_call_output).toBe(400);
+      expect(detail.mcp.total_calls).toBe(2);
+      expect(detail.mcp.error_calls).toBe(1);
+      expect(detail.mcp.error_rate).toBeCloseTo(0.5, 4);
+
+      const rendered = formatUsageBreakdown(breakdown, calibration, "table", detail);
+      expect(rendered).toContain("1. Token & Cost Split:");
+      expect(rendered).toContain("2. Model & Downgrade Split:");
+      expect(rendered).toContain("3. Cumulative Quota Burn & Realized Yield:");
+      expect(rendered).toContain("4. Turn Status, Latency & MCP Tool Health:");
+      expect(rendered).toContain("errors=1 (50.0%)");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("backfillTelemetry normalizes paid_pro -> subscription_pro when accountsMap is provided and preserves free", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      db.recordTurn({
+        turn_uuid: "bf-pro",
+        session_id: "s-bf",
+        account_id: "mualim-pro",
+        account_tier: "pro",
+        account_billing_kind: "paid_pro",
+        interaction_mode: "chat",
+        requested_model: "gemini-neon-high-pool",
+        prompt_tokens: 100,
+        mcp_result_tokens: 0,
+        total_input_tokens: 100,
+        text_output_tokens: 50,
+        mcp_call_tokens: 0,
+        total_output_tokens: 50,
+        mcp_call_count: 0,
+        status: "ok",
+        latency_ms: 500,
+      });
+      db.recordTurn({
+        turn_uuid: "bf-free",
+        session_id: "s-bf",
+        account_id: "saboor-free",
+        account_tier: "free",
+        account_billing_kind: "free",
+        interaction_mode: "chat",
+        requested_model: "gemini-helium-low-pool",
+        prompt_tokens: 100,
+        mcp_result_tokens: 0,
+        total_input_tokens: 100,
+        text_output_tokens: 50,
+        mcp_call_tokens: 0,
+        total_output_tokens: 50,
+        mcp_call_count: 0,
+        status: "ok",
+        latency_ms: 500,
+      });
+
+      const accountsMap = new Map<string, { billing_kind?: string }>([
+        ["mualim-pro", { billing_kind: "subscription_pro" }],
+        ["saboor-free", { billing_kind: "free" }],
+      ]);
+      const res = db.backfillTelemetry(accountsMap);
+      expect(res.updated).toBe(2);
+
+      const rows = db.getExportRows();
+      const proRow = rows.find((r) => r.turn_uuid === "bf-pro");
+      const freeRow = rows.find((r) => r.turn_uuid === "bf-free");
+      expect(proRow?.account_billing_kind).toBe("subscription_pro");
+      expect(freeRow?.account_billing_kind).toBe("free");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("updateTurnQuotaDeltas patches non-negative quota deltas onto a recorded turn", () => {
+    const db = new TelemetryDB(":memory:");
+    try {
+      db.recordTurn({
+        turn_uuid: "qd-1",
+        session_id: "s-qd",
+        account_id: "mualim-pro",
+        account_tier: "pro",
+        interaction_mode: "chat",
+        requested_model: "gemini-neon-high-pool",
+        prompt_tokens: 100,
+        mcp_result_tokens: 0,
+        total_input_tokens: 100,
+        text_output_tokens: 50,
+        mcp_call_tokens: 0,
+        total_output_tokens: 50,
+        mcp_call_count: 0,
+        status: "ok",
+        latency_ms: 500,
+      });
+      db.updateTurnQuotaDeltas("qd-1", 2.5, 0.5);
+      const row = db.getExportRows()[0];
+      expect(row?.usage_5h_delta_pct).toBe(2.5);
+      expect(row?.usage_weekly_delta_pct).toBe(0.5);
+
+      // Negative values are ignored and never overwrite positive deltas
+      db.updateTurnQuotaDeltas("qd-1", -4, -1);
+      const preserved = db.getExportRows()[0];
+      expect(preserved?.usage_5h_delta_pct).toBe(2.5);
+      expect(preserved?.usage_weekly_delta_pct).toBe(0.5);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("auditAgainstT3 cross-checks T3 projection runs and flags telemetry integrity issues", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "gemini-acp-audit-"));
+    const t3Path = join(tmpDir, "statev2.sqlite");
+    const db = new TelemetryDB(":memory:");
+    try {
+      const t3 = new Database(t3Path);
+      t3.exec(`
+        CREATE TABLE orchestration_v2_projection_runs (
+          run_id TEXT PRIMARY KEY,
+          thread_id TEXT,
+          provider TEXT,
+          status TEXT
+        );
+        INSERT INTO orchestration_v2_projection_runs VALUES
+          ('r1', 'th1', 'gemini-web-acp', 'completed'),
+          ('r2', 'th1', 'gemini-web-acp', 'failed'),
+          ('r3', 'th2', 'other-provider', 'completed');
+      `);
+      t3.close();
+
+      db.recordTurn({
+        turn_uuid: "aud-1",
+        session_id: "s-aud",
+        thread_id: "th1",
+        account_id: "mualim-pro",
+        account_tier: "pro",
+        account_billing_kind: "paid_pro",
+        interaction_mode: "chat",
+        requested_model: "gemini-neon-high-pool",
+        prompt_tokens: 0,
+        mcp_result_tokens: 0,
+        total_input_tokens: 0,
+        text_output_tokens: 0,
+        mcp_call_tokens: 0,
+        total_output_tokens: 0,
+        mcp_call_count: 0,
+        total_effective_tokens: 0,
+        usage_5h_delta_pct: -2,
+        status: "ok",
+        latency_ms: 100,
+      });
+      db.recordMcpCall({
+        turn_uuid: "aud-1",
+        tool_name: "bash",
+        target: "pi_sdk",
+        arg_tokens: 10,
+        result_tokens: 20,
+        duration_ms: 50,
+        is_error: false,
+      });
+
+      const report = db.auditAgainstT3(t3Path);
+      expect(report.t3_db_found).toBe(true);
+      expect(report.t3_total_runs).toBe(2);
+      expect(report.t3_total_threads).toBe(1);
+      expect(report.matched_threads).toBe(1);
+      expect(report.matched_turns).toBe(1);
+      expect(report.integrity.ok_zero_effective_tokens).toBe(1);
+      expect(report.integrity.mcp_calls_missing_round_step).toBe(1);
+      expect(report.integrity.negative_5h_deltas).toBe(1);
+      expect(report.integrity.split_billing_accounts.length).toBe(0);
+
+      const formatted = formatTelemetryAudit(report, "table");
+      expect(formatted).toContain("T3 Code Parity Audit:");
+      expect(formatted).toContain("ok_turns_zero_effective_tokens");
+      const jsonFormatted = JSON.parse(formatTelemetryAudit(report, "json")) as { t3_total_runs: number };
+      expect(jsonFormatted.t3_total_runs).toBe(2);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("gemini-web-acp usage --help and -h print subcommand flags and exit 0", () => {
+    for (const flag of ["--help", "-h"]) {
+      const proc = Bun.spawnSync(["bun", "run", "src/index.ts", "usage", flag], {
+        cwd: join(import.meta.dir, ".."),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(proc.exitCode).toBe(0);
+      const out = proc.stdout.toString();
+      expect(out).toContain("--account");
+      expect(out).toContain("--live");
+      expect(out).toContain("--breakdown");
+      expect(out).toContain("--since");
+      expect(out).toContain("--format");
+      expect(out).toContain("--tz");
+    }
+  });
+});
+

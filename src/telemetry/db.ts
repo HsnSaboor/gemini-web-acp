@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SessionHistoryMessage } from "../acp/handoff.ts";
 import { parseResetTimestampMs } from "../gemini-http/rpc.ts";
@@ -32,7 +32,13 @@ export type TurnStatus =
   | "cancelled";
 
 export type McpToolTarget = "pi_sdk" | "t3_mcp" | "custom_ext" | "user_mcp" | "codemode";
-export type QuotaTriggerReason = "session_start" | "session_end" | "rate_limit" | "manual";
+export type QuotaTriggerReason =
+  | "session_start"
+  | "session_end"
+  | "rate_limit"
+  | "manual"
+  | "account_failover"
+  | "heavy_turn";
 
 export interface TurnRecord {
   turn_uuid: string;
@@ -151,6 +157,7 @@ export interface AccountUsageSummary {
   priority: number;
   models: string[];
   turns: number;
+  llm_steps: number;
   total_input_tokens: number;
   total_output_tokens: number;
   total_tokens: number;
@@ -161,6 +168,9 @@ export interface AccountUsageSummary {
   total_effective_tokens: number;
   estimated_api_cost_usd: number;
   rate_limit_hits: number;
+  downgraded_turns: number;
+  cumulative_5h_burned_pct: number;
+  cumulative_weekly_burned_pct: number;
   last_turn_at: string | null;
   five_hour_used_pct: number | null;
   five_hour_remaining_pct: number | null;
@@ -169,6 +179,106 @@ export interface AccountUsageSummary {
   weekly_remaining_pct: number | null;
   weekly_resets_at: string | null;
   quota_captured_at: string | null;
+  is_legacy?: boolean;
+}
+
+export interface AccountUsageSummaryOptions {
+  accountId?: string;
+  includeLegacy?: boolean;
+  sinceIso?: string;
+}
+
+export interface CumulativeQuotaBurnRow {
+  account_id: string;
+  window_type: "5h" | "weekly";
+  snapshots: number;
+  resets_detected: number;
+  burned_pct: number;
+  latest_used_pct: number | null;
+  latest_remaining_pct: number | null;
+  latest_resets_at: string | null;
+}
+
+export interface UsageBreakdownDetail {
+  turns: number;
+  llm_steps: number;
+  downgraded_turns: number;
+  context_overflow_turns: number;
+  tokens: {
+    fresh_input: number;
+    cached_input: number;
+    cache_write_eligible: number;
+    text_output: number;
+    mcp_call_output: number;
+    visible_output: number;
+    estimated_thinking: number;
+    thinking_low: number;
+    thinking_high: number;
+    total_effective: number;
+  };
+  costs: {
+    fresh_input_usd: number;
+    cached_input_usd: number;
+    cache_write_usd: number;
+    output_usd: number;
+    thinking_usd: number;
+    total_usd: number;
+  };
+  by_model: Array<{
+    requested_model: string;
+    observed_model: string;
+    interaction_mode: string;
+    turns: number;
+    llm_steps: number;
+    total_effective_tokens: number;
+    estimated_api_cost_usd: number;
+    downgraded_turns: number;
+  }>;
+  by_status: Array<{
+    status: string;
+    turns: number;
+  }>;
+  latency_ms: {
+    count: number;
+    p50: number;
+    p95: number;
+  };
+  mcp: {
+    total_calls: number;
+    error_calls: number;
+    error_rate: number;
+  };
+  quota_burn: Array<{
+    account_id: string;
+    burned_5h_pct: number;
+    burned_weekly_pct: number;
+    resets_5h: number;
+    resets_weekly: number;
+    turns: number;
+    total_effective_tokens: number;
+    estimated_api_cost_usd: number;
+    usd_per_100pct_5h: number | null;
+    eff_tokens_per_100pct_5h: number | null;
+  }>;
+}
+
+export interface TelemetryAuditReport {
+  t3_db_path: string;
+  t3_db_found: boolean;
+  t3_total_threads: number;
+  t3_total_runs: number;
+  t3_completed_threads: number;
+  matched_threads: number;
+  matched_turns: number;
+  unlogged_completed_threads: string[];
+  direct_cli_turns: number;
+  integrity: {
+    ok_zero_effective_tokens: number;
+    mcp_calls_missing_round_step: number;
+    negative_5h_deltas: number;
+    negative_weekly_deltas: number;
+    split_billing_accounts: Array<{ account_id: string; kinds: string[] }>;
+  };
 }
 
 export interface ExportRow {
@@ -701,6 +811,7 @@ export class TelemetryDB {
     this.accountAggStmt = this.db.prepare(`
       SELECT
         COUNT(*) AS turns,
+        COALESCE(SUM(llm_step_count), 0) AS llm_steps,
         COALESCE(SUM(total_input_tokens), 0) AS total_input_tokens,
         COALESCE(SUM(total_output_tokens), 0) AS total_output_tokens,
         COALESCE(SUM(total_input_tokens + total_output_tokens), 0) AS total_tokens,
@@ -710,6 +821,7 @@ export class TelemetryDB {
         COALESCE(SUM(total_effective_tokens), 0) AS total_effective_tokens,
         COALESCE(SUM(estimated_api_cost_usd), 0) AS estimated_api_cost_usd,
         COALESCE(SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END), 0) AS rate_limit_hits,
+        COALESCE(SUM(CASE WHEN was_downgraded != 0 THEN 1 ELSE 0 END), 0) AS downgraded_turns,
         MAX(created_at) AS last_turn_at
       FROM turns
       WHERE account_id = $account_id
@@ -1331,7 +1443,11 @@ export class TelemetryDB {
         for (const t of allTurns) {
           const kvKey = `${t.account_id}\0${t.session_id}\0${t.interaction_mode}`;
           const prevState = kvBySession.get(kvKey) ?? { contextTokens: 0, lastTurnEndMs: null };
-          const billingKindOverride = accountsMap?.get(t.account_id)?.billing_kind;
+          const billingKindOverride =
+            accountsMap?.get(t.account_id)?.billing_kind ??
+            (accountsMap && t.account_billing_kind === "paid_pro"
+              ? "subscription_pro"
+              : undefined);
 
           const rawAcct = computeTurnAccounting(
             {
@@ -1640,24 +1756,122 @@ export class TelemetryDB {
     }
   }
 
-  getAccountUsageSummaries(accounts: AccountEntry[], filterAccountId?: string): AccountUsageSummary[] {
-    const selected = filterAccountId
-      ? accounts.filter((a) => a.id === filterAccountId)
-      : accounts;
-    return selected.map((a) => {
-      const agg = this.accountAggStmt.get({ $account_id: a.id }) as {
-        turns: number;
-        total_input_tokens: number;
-        total_output_tokens: number;
-        total_tokens: number;
-        fresh_input_tokens: number;
-        cached_input_tokens: number;
-        estimated_thinking_tokens: number;
-        total_effective_tokens: number;
-        estimated_api_cost_usd: number;
-        rate_limit_hits: number;
-        last_turn_at: string | null;
-      };
+  updateTurnQuotaDeltas(
+    turnUuid: string,
+    delta5h: number | null,
+    deltaWeekly: number | null,
+  ): boolean {
+    const clean5h =
+      typeof delta5h === "number" && Number.isFinite(delta5h) && delta5h >= 0
+        ? Math.round(delta5h * 100) / 100
+        : null;
+    const cleanWeekly =
+      typeof deltaWeekly === "number" && Number.isFinite(deltaWeekly) && deltaWeekly >= 0
+        ? Math.round(deltaWeekly * 100) / 100
+        : null;
+    if (clean5h === null && cleanWeekly === null) return false;
+    const stmt = this.db.prepare(`
+      UPDATE turns
+      SET
+        usage_5h_delta_pct = COALESCE($d5h, usage_5h_delta_pct),
+        usage_weekly_delta_pct = COALESCE($dwk, usage_weekly_delta_pct)
+      WHERE turn_uuid = $turn_uuid
+    `);
+    try {
+      const info = stmt.run({
+        $turn_uuid: turnUuid,
+        $d5h: clean5h,
+        $dwk: cleanWeekly,
+      });
+      return info.changes > 0;
+    } finally {
+      stmt.finalize();
+    }
+  }
+
+  getAccountUsageSummaries(
+    accounts: AccountEntry[],
+    opts?: string | AccountUsageSummaryOptions,
+  ): AccountUsageSummary[] {
+    const options: AccountUsageSummaryOptions =
+      typeof opts === "string" ? { accountId: opts } : (opts ?? {});
+    const filterAccountId = options.accountId;
+    const includeLegacy = options.includeLegacy ?? true;
+    const sinceIso = options.sinceIso;
+
+    const configuredIds = new Set(accounts.map((a) => a.id));
+    const burnRows = this.getCumulativeQuotaBurn(sinceIso, filterAccountId);
+    const burnByKey = new Map<string, CumulativeQuotaBurnRow>();
+    for (const row of burnRows) {
+      burnByKey.set(`${row.account_id}::${row.window_type}`, row);
+    }
+
+    const queryAgg = (accountId: string) => {
+      if (!sinceIso) {
+        return this.accountAggStmt.get({ $account_id: accountId }) as {
+          turns: number;
+          llm_steps: number;
+          total_input_tokens: number;
+          total_output_tokens: number;
+          total_tokens: number;
+          fresh_input_tokens: number;
+          cached_input_tokens: number;
+          estimated_thinking_tokens: number;
+          total_effective_tokens: number;
+          estimated_api_cost_usd: number;
+          rate_limit_hits: number;
+          downgraded_turns: number;
+          last_turn_at: string | null;
+        };
+      }
+      const stmt = this.db.prepare(`
+        SELECT
+          COUNT(*) AS turns,
+          COALESCE(SUM(llm_step_count), 0) AS llm_steps,
+          COALESCE(SUM(total_input_tokens), 0) AS total_input_tokens,
+          COALESCE(SUM(total_output_tokens), 0) AS total_output_tokens,
+          COALESCE(SUM(total_input_tokens + total_output_tokens), 0) AS total_tokens,
+          COALESCE(SUM(fresh_input_tokens), 0) AS fresh_input_tokens,
+          COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+          COALESCE(SUM(estimated_thinking_tokens), 0) AS estimated_thinking_tokens,
+          COALESCE(SUM(total_effective_tokens), 0) AS total_effective_tokens,
+          COALESCE(SUM(estimated_api_cost_usd), 0) AS estimated_api_cost_usd,
+          COALESCE(SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END), 0) AS rate_limit_hits,
+          COALESCE(SUM(CASE WHEN was_downgraded != 0 THEN 1 ELSE 0 END), 0) AS downgraded_turns,
+          MAX(created_at) AS last_turn_at
+        FROM turns
+        WHERE account_id = $account_id AND created_at >= $since
+      `);
+      try {
+        return stmt.get({ $account_id: accountId, $since: sinceIso }) as {
+          turns: number;
+          llm_steps: number;
+          total_input_tokens: number;
+          total_output_tokens: number;
+          total_tokens: number;
+          fresh_input_tokens: number;
+          cached_input_tokens: number;
+          estimated_thinking_tokens: number;
+          total_effective_tokens: number;
+          estimated_api_cost_usd: number;
+          rate_limit_hits: number;
+          downgraded_turns: number;
+          last_turn_at: string | null;
+        };
+      } finally {
+        stmt.finalize();
+      }
+    };
+
+    const buildSummary = (a: {
+      id: string;
+      tier: AccountTier;
+      user_index: number;
+      priority: number;
+      models: string[];
+      is_legacy?: boolean;
+    }): AccountUsageSummary => {
+      const agg = queryAgg(a.id);
       const w5 = this.accountSnapStmt.get({ $account_id: a.id, $window_type: "5h" }) as {
         used_percent: number | null;
         remaining_percent: number | null;
@@ -1674,6 +1888,8 @@ export class TelemetryDB {
       const freshIn = agg.fresh_input_tokens ?? 0;
       const cachedIn = agg.cached_input_tokens ?? 0;
       const hitRate = freshIn + cachedIn > 0 ? cachedIn / (freshIn + cachedIn) : 0;
+      const b5 = burnByKey.get(`${a.id}::5h`);
+      const bw = burnByKey.get(`${a.id}::weekly`);
       return {
         account_id: a.id,
         tier: a.tier,
@@ -1681,6 +1897,7 @@ export class TelemetryDB {
         priority: a.priority,
         models: a.models,
         turns: agg.turns ?? 0,
+        llm_steps: agg.llm_steps ?? 0,
         total_input_tokens: agg.total_input_tokens ?? 0,
         total_output_tokens: agg.total_output_tokens ?? 0,
         total_tokens: agg.total_tokens ?? 0,
@@ -1691,6 +1908,9 @@ export class TelemetryDB {
         total_effective_tokens: agg.total_effective_tokens ?? 0,
         estimated_api_cost_usd: agg.estimated_api_cost_usd ?? 0,
         rate_limit_hits: agg.rate_limit_hits ?? 0,
+        downgraded_turns: agg.downgraded_turns ?? 0,
+        cumulative_5h_burned_pct: b5?.burned_pct ?? 0,
+        cumulative_weekly_burned_pct: bw?.burned_pct ?? 0,
         last_turn_at: agg.last_turn_at ?? null,
         five_hour_used_pct: w5?.used_percent ?? null,
         five_hour_remaining_pct: w5?.remaining_percent ?? null,
@@ -1699,8 +1919,60 @@ export class TelemetryDB {
         weekly_remaining_pct: ww?.remaining_percent ?? null,
         weekly_resets_at: ww?.resets_at ?? null,
         quota_captured_at: capturedAt,
+        ...(a.is_legacy ? { is_legacy: true } : {}),
       };
-    });
+    };
+
+    const selectedConfigured = filterAccountId
+      ? accounts.filter((a) => a.id === filterAccountId)
+      : accounts;
+    const results = selectedConfigured.map((a) => buildSummary(a));
+
+    if (includeLegacy || (filterAccountId && !configuredIds.has(filterAccountId))) {
+      const legacyClauses: string[] = [];
+      const legacyParams: Record<string, string> = {};
+      if (filterAccountId) {
+        legacyClauses.push("account_id = $account_id");
+        legacyParams.$account_id = filterAccountId;
+      }
+      if (sinceIso) {
+        legacyClauses.push("created_at >= $since");
+        legacyParams.$since = sinceIso;
+      }
+      const legacyWhere = legacyClauses.length > 0 ? `WHERE ${legacyClauses.join(" AND ")}` : "";
+      const legacyStmt = this.db.prepare(`
+        SELECT account_id, MAX(account_tier) AS tier, COUNT(*) AS turns
+        FROM turns
+        ${legacyWhere}
+        GROUP BY account_id
+        ORDER BY turns DESC, account_id ASC
+      `);
+      try {
+        const dbAccounts = legacyStmt.all(legacyParams) as Array<{
+          account_id: string;
+          tier: string | null;
+          turns: number;
+        }>;
+        for (const row of dbAccounts) {
+          if (configuredIds.has(row.account_id)) continue;
+          const tier: AccountTier = row.tier === "pro" ? "pro" : "free";
+          results.push(
+            buildSummary({
+              id: row.account_id,
+              tier,
+              user_index: -1,
+              priority: 999,
+              models: [],
+              is_legacy: true,
+            }),
+          );
+        }
+      } finally {
+        legacyStmt.finalize();
+      }
+    }
+
+    return results;
   }
 
   getExportRows(accountId?: string): ExportRow[] {
@@ -1773,19 +2045,33 @@ export class TelemetryDB {
   }
 
   /**
-   * Computes reset-safe monotonic positive deltas across `5h` and `weekly` quota snapshots.
-   * A drop exceeding `resetThresholdPct` (default 15%) is treated as a new quota window reset.
+   * Computes reset-safe cumulative 5h and weekly % burned directly from `quota_snapshots`.
+   * Sums positive `used_percent` deltas within the same `resets_at` window, and adds
+   * `used_percent` whenever `resets_at` advances or `used_percent` drops by > `resetThresholdPct`.
    */
-  getQuotaCalibration(accountId?: string, resetThresholdPct = 15): QuotaCalibrationRow[] {
-    const where = accountId ? "WHERE account_id = $account_id" : "";
+  getCumulativeQuotaBurn(
+    sinceIso?: string,
+    accountId?: string,
+    resetThresholdPct = 15,
+  ): CumulativeQuotaBurnRow[] {
+    const clauses: string[] = ["window_type IN ('5h', 'weekly')"];
+    const params: Record<string, string> = {};
+    if (accountId) {
+      clauses.push("account_id = $account_id");
+      params.$account_id = accountId;
+    }
+    if (sinceIso) {
+      clauses.push("captured_at >= $since");
+      params.$since = sinceIso;
+    }
     const stmt = this.db.prepare(`
       SELECT account_id, window_type, used_percent, remaining_percent, resets_at, captured_at, id
       FROM quota_snapshots
-      ${where}
+      WHERE ${clauses.join(" AND ")}
       ORDER BY account_id ASC, window_type ASC, captured_at ASC, id ASC
     `);
     try {
-      const rows = stmt.all(accountId ? { $account_id: accountId } : {}) as Array<{
+      const rows = stmt.all(params) as Array<{
         account_id: string;
         window_type: "5h" | "weekly";
         used_percent: number | null;
@@ -1796,7 +2082,11 @@ export class TelemetryDB {
       }>;
       const groups = new Map<
         string,
-        QuotaCalibrationRow & { prevUsed: number | null; prevResetsAtMs: number | null; prevResetsAtRaw: string | null }
+        CumulativeQuotaBurnRow & {
+          prevUsed: number | null;
+          prevResetsAtMs: number | null;
+          prevResetsAtRaw: string | null;
+        }
       >();
       for (const r of rows) {
         const key = `${r.account_id}\0${r.window_type}`;
@@ -1807,9 +2097,10 @@ export class TelemetryDB {
             window_type: r.window_type,
             snapshots: 0,
             resets_detected: 0,
-            monotonic_delta_pct: 0,
+            burned_pct: 0,
             latest_used_pct: null,
             latest_remaining_pct: null,
+            latest_resets_at: null,
             prevUsed: null,
             prevResetsAtMs: null,
             prevResetsAtRaw: null,
@@ -1819,8 +2110,14 @@ export class TelemetryDB {
         g.snapshots += 1;
         g.latest_used_pct = r.used_percent;
         g.latest_remaining_pct = r.remaining_percent;
+        if (r.resets_at !== null) {
+          g.latest_resets_at = r.resets_at;
+        }
         const capMs = Date.parse(r.captured_at);
-        const currResetMs = parseResetTimestampMs(r.resets_at, Number.isFinite(capMs) ? capMs : Date.now());
+        const currResetMs = parseResetTimestampMs(
+          r.resets_at,
+          Number.isFinite(capMs) ? capMs : Date.now(),
+        );
         const resetAdvanced =
           currResetMs !== null && g.prevResetsAtMs !== null
             ? currResetMs > g.prevResetsAtMs + 60_000
@@ -1837,9 +2134,9 @@ export class TelemetryDB {
               (resetsAtChanged && r.used_percent < g.prevUsed)
             ) {
               g.resets_detected += 1;
-              g.monotonic_delta_pct += Math.max(0, r.used_percent);
+              g.burned_pct += Math.max(0, r.used_percent);
             } else if (r.used_percent > g.prevUsed) {
-              g.monotonic_delta_pct += r.used_percent - g.prevUsed;
+              g.burned_pct += r.used_percent - g.prevUsed;
             }
           }
           g.prevUsed = r.used_percent;
@@ -1849,17 +2146,49 @@ export class TelemetryDB {
           g.prevResetsAtRaw = r.resets_at;
         }
       }
-      return [...groups.values()].map(({ prevUsed: _, prevResetsAtMs: __, prevResetsAtRaw: ___, ...row }) => ({
-        ...row,
-        monotonic_delta_pct: Math.round(row.monotonic_delta_pct * 100) / 100,
-      }));
+      return [...groups.values()].map(
+        ({ prevUsed: _, prevResetsAtMs: __, prevResetsAtRaw: ___, ...row }) => ({
+          ...row,
+          burned_pct: Math.round(row.burned_pct * 100) / 100,
+        }),
+      );
     } finally {
       stmt.finalize();
     }
   }
 
-  getSensitivityBreakdown(accountId?: string): SensitivityBreakdown {
-    const where = accountId ? "WHERE account_id = $account_id" : "";
+  /**
+   * Computes reset-safe monotonic positive deltas across `5h` and `weekly` quota snapshots.
+   * A drop exceeding `resetThresholdPct` (default 15%) is treated as a new quota window reset.
+   */
+  getQuotaCalibration(
+    accountId?: string,
+    resetThresholdPct = 15,
+    sinceIso?: string,
+  ): QuotaCalibrationRow[] {
+    return this.getCumulativeQuotaBurn(sinceIso, accountId, resetThresholdPct).map((r) => ({
+      account_id: r.account_id,
+      window_type: r.window_type,
+      snapshots: r.snapshots,
+      resets_detected: r.resets_detected,
+      monotonic_delta_pct: r.burned_pct,
+      latest_used_pct: r.latest_used_pct,
+      latest_remaining_pct: r.latest_remaining_pct,
+    }));
+  }
+
+  getSensitivityBreakdown(accountId?: string, sinceIso?: string): SensitivityBreakdown {
+    const clauses: string[] = [];
+    const params: Record<string, string> = {};
+    if (accountId) {
+      clauses.push("account_id = $account_id");
+      params.$account_id = accountId;
+    }
+    if (sinceIso) {
+      clauses.push("created_at >= $since");
+      params.$since = sinceIso;
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const stmt = this.db.prepare(`
       SELECT
         observed_model,
@@ -1882,7 +2211,7 @@ export class TelemetryDB {
       ${where}
     `);
     try {
-      const rows = stmt.all(accountId ? { $account_id: accountId } : {}) as Array<{
+      const rows = stmt.all(params) as Array<{
         observed_model: string | null;
         fresh_input_tokens: number;
         cached_input_tokens: number;
@@ -2097,6 +2426,390 @@ export class TelemetryDB {
     } finally {
       stmt.finalize();
     }
+  }
+
+  getUsageBreakdownDetail(accountId?: string, sinceIso?: string): UsageBreakdownDetail {
+    const clauses: string[] = [];
+    const params: Record<string, string> = {};
+    if (accountId) {
+      clauses.push("account_id = $account_id");
+      params.$account_id = accountId;
+    }
+    if (sinceIso) {
+      clauses.push("created_at >= $since");
+      params.$since = sinceIso;
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+
+    const aggStmt = this.db.prepare(`
+      SELECT
+        COUNT(*) AS turns,
+        COALESCE(SUM(llm_step_count), 0) AS llm_steps,
+        COALESCE(SUM(CASE WHEN was_downgraded != 0 THEN 1 ELSE 0 END), 0) AS downgraded_turns,
+        COALESCE(SUM(CASE WHEN context_overflow != 0 THEN 1 ELSE 0 END), 0) AS context_overflow_turns,
+        COALESCE(SUM(fresh_input_tokens), 0) AS fresh_input,
+        COALESCE(SUM(cached_input_tokens), 0) AS cached_input,
+        COALESCE(SUM(CASE WHEN cache_warm = 1 OR fresh_input_tokens >= ${IMPLICIT_CACHE_MIN_TOKENS} THEN fresh_input_tokens ELSE 0 END), 0) AS cache_write_eligible,
+        COALESCE(SUM(text_output_tokens), 0) AS text_output,
+        COALESCE(SUM(mcp_call_tokens), 0) AS mcp_call_output,
+        COALESCE(SUM(total_output_tokens), 0) AS total_output,
+        COALESCE(SUM(estimated_thinking_tokens), 0) AS estimated_thinking,
+        COALESCE(SUM(thinking_low_tokens), 0) AS thinking_low,
+        COALESCE(SUM(thinking_high_tokens), 0) AS thinking_high,
+        COALESCE(SUM(total_effective_tokens), 0) AS total_effective,
+        COALESCE(SUM(cost_fresh_input_usd), 0) AS fresh_input_usd,
+        COALESCE(SUM(cost_cached_input_usd), 0) AS cached_input_usd,
+        COALESCE(SUM(cost_cache_write_usd), 0) AS cache_write_usd,
+        COALESCE(SUM(cost_output_usd), 0) AS output_usd,
+        COALESCE(SUM(cost_thinking_usd), 0) AS thinking_usd,
+        COALESCE(SUM(estimated_api_cost_usd), 0) AS total_usd
+      FROM turns
+      ${where}
+    `);
+
+    const modelStmt = this.db.prepare(`
+      SELECT
+        requested_model,
+        COALESCE(observed_model, 'unknown') AS observed_model,
+        interaction_mode,
+        COUNT(*) AS turns,
+        COALESCE(SUM(llm_step_count), 0) AS llm_steps,
+        COALESCE(SUM(total_effective_tokens), 0) AS total_effective_tokens,
+        COALESCE(SUM(estimated_api_cost_usd), 0) AS estimated_api_cost_usd,
+        COALESCE(SUM(CASE WHEN was_downgraded != 0 THEN 1 ELSE 0 END), 0) AS downgraded_turns
+      FROM turns
+      ${where}
+      GROUP BY requested_model, observed_model, interaction_mode
+      ORDER BY turns DESC, total_effective_tokens DESC
+    `);
+
+    const statusStmt = this.db.prepare(`
+      SELECT status, COUNT(*) AS turns
+      FROM turns
+      ${where}
+      GROUP BY status
+      ORDER BY turns DESC, status ASC
+    `);
+
+    const latencyStmt = this.db.prepare(`
+      SELECT latency_ms
+      FROM turns
+      ${where ? `${where} AND latency_ms > 0` : "WHERE latency_ms > 0"}
+      ORDER BY latency_ms ASC
+    `);
+
+    const mcpClauses: string[] = [];
+    if (accountId) mcpClauses.push("t.account_id = $account_id");
+    if (sinceIso) mcpClauses.push("t.created_at >= $since");
+    const mcpWhere = mcpClauses.length > 0 ? `WHERE ${mcpClauses.join(" AND ")}` : "";
+    const mcpStmt = this.db.prepare(`
+      SELECT
+        COUNT(*) AS total_calls,
+        COALESCE(SUM(CASE WHEN m.is_error != 0 THEN 1 ELSE 0 END), 0) AS error_calls
+      FROM mcp_calls m
+      INNER JOIN turns t ON t.turn_uuid = m.turn_uuid
+      ${mcpWhere}
+    `);
+
+    const acctTurnStmt = this.db.prepare(`
+      SELECT
+        account_id,
+        COUNT(*) AS turns,
+        COALESCE(SUM(total_effective_tokens), 0) AS total_effective_tokens,
+        COALESCE(SUM(estimated_api_cost_usd), 0) AS estimated_api_cost_usd
+      FROM turns
+      ${where}
+      GROUP BY account_id
+      ORDER BY estimated_api_cost_usd DESC, account_id ASC
+    `);
+
+    try {
+      const agg = aggStmt.get(params) as {
+        turns: number;
+        llm_steps: number;
+        downgraded_turns: number;
+        context_overflow_turns: number;
+        fresh_input: number;
+        cached_input: number;
+        cache_write_eligible: number;
+        text_output: number;
+        mcp_call_output: number;
+        total_output: number;
+        estimated_thinking: number;
+        thinking_low: number;
+        thinking_high: number;
+        total_effective: number;
+        fresh_input_usd: number;
+        cached_input_usd: number;
+        cache_write_usd: number;
+        output_usd: number;
+        thinking_usd: number;
+        total_usd: number;
+      };
+      const byModel = modelStmt.all(params) as UsageBreakdownDetail["by_model"];
+      const byStatus = statusStmt.all(params) as UsageBreakdownDetail["by_status"];
+      const latencies = (latencyStmt.all(params) as Array<{ latency_ms: number }>).map(
+        (r) => r.latency_ms,
+      );
+      const percentile = (sorted: number[], p: number): number => {
+        if (sorted.length === 0) return 0;
+        const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
+        return Math.round(sorted[idx]!);
+      };
+      const mcp = mcpStmt.get(params) as { total_calls: number; error_calls: number };
+
+      const burnRows = this.getCumulativeQuotaBurn(sinceIso, accountId);
+      const burnByAccount = new Map<
+        string,
+        { burned5h: number; burnedWk: number; resets5h: number; resetsWk: number }
+      >();
+      for (const b of burnRows) {
+        const entry = burnByAccount.get(b.account_id) ?? {
+          burned5h: 0,
+          burnedWk: 0,
+          resets5h: 0,
+          resetsWk: 0,
+        };
+        if (b.window_type === "5h") {
+          entry.burned5h = b.burned_pct;
+          entry.resets5h = b.resets_detected;
+        } else {
+          entry.burnedWk = b.burned_pct;
+          entry.resetsWk = b.resets_detected;
+        }
+        burnByAccount.set(b.account_id, entry);
+      }
+
+      const acctTurns = acctTurnStmt.all(params) as Array<{
+        account_id: string;
+        turns: number;
+        total_effective_tokens: number;
+        estimated_api_cost_usd: number;
+      }>;
+      const acctTurnMap = new Map(acctTurns.map((r) => [r.account_id, r]));
+      const allAccountIds = new Set([...acctTurnMap.keys(), ...burnByAccount.keys()]);
+      const quotaBurn: UsageBreakdownDetail["quota_burn"] = [];
+      for (const aid of allAccountIds) {
+        const b = burnByAccount.get(aid) ?? { burned5h: 0, burnedWk: 0, resets5h: 0, resetsWk: 0 };
+        const t = acctTurnMap.get(aid) ?? {
+          account_id: aid,
+          turns: 0,
+          total_effective_tokens: 0,
+          estimated_api_cost_usd: 0,
+        };
+        const usdPer100 =
+          b.burned5h > 0
+            ? Math.round((t.estimated_api_cost_usd / (b.burned5h / 100)) * 100) / 100
+            : null;
+        const tokPer100 =
+          b.burned5h > 0
+            ? Math.round(t.total_effective_tokens / (b.burned5h / 100))
+            : null;
+        quotaBurn.push({
+          account_id: aid,
+          burned_5h_pct: b.burned5h,
+          burned_weekly_pct: b.burnedWk,
+          resets_5h: b.resets5h,
+          resets_weekly: b.resetsWk,
+          turns: t.turns,
+          total_effective_tokens: t.total_effective_tokens,
+          estimated_api_cost_usd: Math.round(t.estimated_api_cost_usd * 100) / 100,
+          usd_per_100pct_5h: usdPer100,
+          eff_tokens_per_100pct_5h: tokPer100,
+        });
+      }
+      quotaBurn.sort((a, b) => b.estimated_api_cost_usd - a.estimated_api_cost_usd);
+
+      const round4 = (v: number) => Math.round(v * 10_000) / 10_000;
+      const visibleOutput = (agg.text_output ?? 0) + (agg.mcp_call_output ?? 0);
+      return {
+        turns: agg.turns ?? 0,
+        llm_steps: agg.llm_steps ?? 0,
+        downgraded_turns: agg.downgraded_turns ?? 0,
+        context_overflow_turns: agg.context_overflow_turns ?? 0,
+        tokens: {
+          fresh_input: agg.fresh_input ?? 0,
+          cached_input: agg.cached_input ?? 0,
+          cache_write_eligible: agg.cache_write_eligible ?? 0,
+          text_output: agg.text_output ?? 0,
+          mcp_call_output: agg.mcp_call_output ?? 0,
+          visible_output: visibleOutput > 0 ? visibleOutput : (agg.total_output ?? 0),
+          estimated_thinking: agg.estimated_thinking ?? 0,
+          thinking_low: agg.thinking_low ?? 0,
+          thinking_high: agg.thinking_high ?? 0,
+          total_effective: agg.total_effective ?? 0,
+        },
+        costs: {
+          fresh_input_usd: round4(agg.fresh_input_usd ?? 0),
+          cached_input_usd: round4(agg.cached_input_usd ?? 0),
+          cache_write_usd: round4(agg.cache_write_usd ?? 0),
+          output_usd: round4(agg.output_usd ?? 0),
+          thinking_usd: round4(agg.thinking_usd ?? 0),
+          total_usd: round4(agg.total_usd ?? 0),
+        },
+        by_model: byModel,
+        by_status: byStatus,
+        latency_ms: {
+          count: latencies.length,
+          p50: percentile(latencies, 0.5),
+          p95: percentile(latencies, 0.95),
+        },
+        mcp: {
+          total_calls: mcp.total_calls ?? 0,
+          error_calls: mcp.error_calls ?? 0,
+          error_rate: mcp.total_calls > 0 ? (mcp.error_calls ?? 0) / mcp.total_calls : 0,
+        },
+        quota_burn: quotaBurn,
+      };
+    } finally {
+      aggStmt.finalize();
+      modelStmt.finalize();
+      statusStmt.finalize();
+      latencyStmt.finalize();
+      mcpStmt.finalize();
+      acctTurnStmt.finalize();
+    }
+  }
+
+  /**
+   * Cross-checks T3 Code's `orchestration_v2_projection_runs` (opened strictly read-only)
+   * against `telemetry.db` and runs internal telemetry integrity checks.
+   */
+  auditAgainstT3(t3DbPath: string): TelemetryAuditReport {
+    const resolvedT3 = expandHome(t3DbPath);
+    const t3Found = existsSync(resolvedT3);
+
+    const directCliTurns = (
+      this.db.prepare(`SELECT COUNT(*) AS cnt FROM turns WHERE thread_id IS NULL`).get() as {
+        cnt: number;
+      }
+    ).cnt;
+
+    const okZeroEff = (
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM turns WHERE status = 'ok' AND total_effective_tokens = 0`)
+        .get() as { cnt: number }
+    ).cnt;
+
+    const missingRoundStep = (
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM mcp_calls WHERE round_step IS NULL`)
+        .get() as { cnt: number }
+    ).cnt;
+
+    const neg5h = (
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM turns WHERE usage_5h_delta_pct < 0`)
+        .get() as { cnt: number }
+    ).cnt;
+
+    const negWeekly = (
+      this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM turns WHERE usage_weekly_delta_pct < 0`)
+        .get() as { cnt: number }
+    ).cnt;
+
+    const billingRows = this.db
+      .prepare(
+        `SELECT account_id, account_billing_kind
+         FROM turns
+         WHERE account_billing_kind IS NOT NULL
+         GROUP BY account_id, account_billing_kind
+         ORDER BY account_id ASC, account_billing_kind ASC`,
+      )
+      .all() as Array<{ account_id: string; account_billing_kind: string }>;
+    const kindsByAcct = new Map<string, string[]>();
+    for (const r of billingRows) {
+      const list = kindsByAcct.get(r.account_id) ?? [];
+      list.push(r.account_billing_kind);
+      kindsByAcct.set(r.account_id, list);
+    }
+    const splitBillingAccounts = [...kindsByAcct.entries()]
+      .filter(([, kinds]) => kinds.length > 1)
+      .map(([account_id, kinds]) => ({ account_id, kinds }));
+
+    const telemetryThreadRows = this.db
+      .prepare(
+        `SELECT thread_id, COUNT(*) AS turns
+         FROM turns
+         WHERE thread_id IS NOT NULL
+         GROUP BY thread_id`,
+      )
+      .all() as Array<{ thread_id: string; turns: number }>;
+    const telemetryThreads = new Map(telemetryThreadRows.map((r) => [r.thread_id, r.turns]));
+
+    let t3TotalThreads = 0;
+    let t3TotalRuns = 0;
+    let t3CompletedThreads = 0;
+    let matchedThreads = 0;
+    let matchedTurns = 0;
+    const unloggedCompletedThreads: string[] = [];
+
+    if (t3Found) {
+      const t3Db = new Database(resolvedT3, { readonly: true });
+      try {
+        const hasTable = t3Db
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_projection_runs'`,
+          )
+          .get();
+        if (hasTable) {
+          const runs = t3Db
+            .prepare(
+              `SELECT thread_id, status
+               FROM orchestration_v2_projection_runs
+               WHERE provider = 'gemini-web-acp'`,
+            )
+            .all() as Array<{ thread_id: string; status: string }>;
+          t3TotalRuns = runs.length;
+          const allT3Threads = new Set<string>();
+          const completedT3Threads = new Set<string>();
+          for (const r of runs) {
+            if (!r.thread_id) continue;
+            allT3Threads.add(r.thread_id);
+            if (r.status === "completed") {
+              completedT3Threads.add(r.thread_id);
+            }
+          }
+          t3TotalThreads = allT3Threads.size;
+          t3CompletedThreads = completedT3Threads.size;
+          for (const tid of allT3Threads) {
+            const turnCount = telemetryThreads.get(tid);
+            if (turnCount !== undefined) {
+              matchedThreads += 1;
+              matchedTurns += turnCount;
+            }
+          }
+          for (const tid of completedT3Threads) {
+            if (!telemetryThreads.has(tid)) {
+              unloggedCompletedThreads.push(tid);
+            }
+          }
+          unloggedCompletedThreads.sort();
+        }
+      } finally {
+        t3Db.close();
+      }
+    }
+
+    return {
+      t3_db_path: resolvedT3,
+      t3_db_found: t3Found,
+      t3_total_threads: t3TotalThreads,
+      t3_total_runs: t3TotalRuns,
+      t3_completed_threads: t3CompletedThreads,
+      matched_threads: matchedThreads,
+      matched_turns: matchedTurns,
+      unlogged_completed_threads: unloggedCompletedThreads,
+      direct_cli_turns: directCliTurns,
+      integrity: {
+        ok_zero_effective_tokens: okZeroEff,
+        mcp_calls_missing_round_step: missingRoundStep,
+        negative_5h_deltas: neg5h,
+        negative_weekly_deltas: negWeekly,
+        split_billing_accounts: splitBillingAccounts,
+      },
+    };
   }
 
   close(): void {

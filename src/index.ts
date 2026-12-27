@@ -345,8 +345,32 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
   cleanup();
 }
 
+function printUsageHelp(): void {
+  console.log(`Usage: gemini-web-acp usage [options]
+
+Options:
+  --account ID          Filter to a specific account ID
+  --live, --refresh     Query live jSf9Qc quota windows before reporting
+  --breakdown           Show token/cost, model/downgrade, quota burn, and status/latency breakdowns
+  --since SPEC          Filter turns/snapshots since ISO date, "today", or duration (e.g. 24h, 7d, 30d)
+  --include-legacy      Include unconfigured/legacy accounts in totals (default: true)
+  --no-legacy           Exclude unconfigured/legacy accounts
+  --compact             Human-readable token formatting like 326.8M (default for table/md)
+  --raw                 Print exact raw token integers in table/md output
+  --format FMT          Output format: table | md | json (default: table)
+  --tz TZ               Time zone for reset timestamps (e.g. Asia/Karachi, PKT, UTC)
+  -h, --help            Show this help message`);
+}
+
 async function runUsage(args: string[]): Promise<void> {
-  const [{ TelemetryDB }, { formatAccountUsage, formatUsageBreakdown }] = await Promise.all([
+  if (hasFlag(args, "--help") || hasFlag(args, "-h")) {
+    printUsageHelp();
+    return;
+  }
+  const [
+    { TelemetryDB },
+    { computeAccountUsageTotals, formatAccountUsage, formatUsageBreakdown, parseSinceFlag },
+  ] = await Promise.all([
     import("./telemetry/db.ts"),
     import("./telemetry/cli-report.ts"),
   ]);
@@ -355,8 +379,24 @@ async function runUsage(args: string[]): Promise<void> {
   const account = parseFlag(args, "--account");
   const live = hasFlag(args, "--live") || hasFlag(args, "--refresh");
   const showBreakdown = hasFlag(args, "--breakdown");
+  const includeLegacy = hasFlag(args, "--no-legacy") ? false : true;
+  const compact = hasFlag(args, "--raw") ? false : true;
   const fmt = parseFormatFlag(args, ["table", "md", "json"] as const, "table");
   const tz = parseTimeZoneFlag(args);
+  let sinceIso: string | undefined;
+  if (hasFlagOrAssigned(args, "--since")) {
+    const rawSince = parseFlag(args, "--since");
+    if (!rawSince) {
+      console.error("Missing value for --since (expected ISO date, today, 24h, 7d, etc.)");
+      process.exit(1);
+    }
+    try {
+      sinceIso = parseSinceFlag(rawSince, Date.now(), tz);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  }
   const telemetry = new TelemetryDB(config.telemetry.db_path);
   try {
     if (live) {
@@ -378,28 +418,36 @@ async function runUsage(args: string[]): Promise<void> {
         pool.dispose();
       }
     }
-    const summaries = telemetry.getAccountUsageSummaries(accounts, account);
+    const summaries = telemetry.getAccountUsageSummaries(accounts, {
+      accountId: account,
+      includeLegacy,
+      sinceIso,
+    });
     if (showBreakdown && fmt === "json") {
       console.log(
         JSON.stringify(
           {
             accounts: summaries,
-            breakdown: telemetry.getSensitivityBreakdown(account),
-            calibration: telemetry.getQuotaCalibration(account),
+            totals: computeAccountUsageTotals(summaries),
+            breakdown: telemetry.getSensitivityBreakdown(account, sinceIso),
+            detail: telemetry.getUsageBreakdownDetail(account, sinceIso),
+            calibration: telemetry.getQuotaCalibration(account, 15, sinceIso),
           },
           null,
           2,
         ),
       );
     } else {
-      console.log(formatAccountUsage(summaries, fmt, tz));
+      console.log(formatAccountUsage(summaries, fmt, tz, { compact }));
       if (showBreakdown) {
         console.log("");
         console.log(
           formatUsageBreakdown(
-            telemetry.getSensitivityBreakdown(account),
-            telemetry.getQuotaCalibration(account),
+            telemetry.getSensitivityBreakdown(account, sinceIso),
+            telemetry.getQuotaCalibration(account, 15, sinceIso),
             fmt,
+            telemetry.getUsageBreakdownDetail(account, sinceIso),
+            { compact },
           ),
         );
       }
@@ -539,29 +587,53 @@ async function runPerf(args: string[]): Promise<void> {
 }
 
 async function runTelemetry(args: string[]): Promise<void> {
-  const [sub = ""] = args;
-  if (sub !== "backfill") {
-    console.error(`Unknown telemetry subcommand: ${sub || "(none)"} (expected: backfill)`);
-    process.exit(1);
+  const [sub = "", ...subRest] = args;
+  if (sub === "-h" || sub === "--help" || sub === "help") {
+    console.log(`Usage:
+  gemini-web-acp telemetry backfill                          Recompute KV-cache, thinking, billing_kind, and API cost
+  gemini-web-acp telemetry audit [--t3-db PATH] [--format table|json]  Cross-check T3 Code runs and DB integrity`);
+    return;
   }
-  const { TelemetryDB } = await import("./telemetry/db.ts");
-  const config = loadConfig();
-  const accounts = loadAccounts();
-  const accountsMap = new Map<string, { billing_kind?: string }>();
-  for (const a of accounts) {
-    accountsMap.set(a.id, {
-      billing_kind: a.billing_kind ?? (a.tier === "free" ? "free" : "paid_pro"),
-    });
+  if (sub === "backfill") {
+    const { TelemetryDB } = await import("./telemetry/db.ts");
+    const config = loadConfig();
+    const accounts = loadAccounts();
+    const accountsMap = new Map<string, { billing_kind?: string }>();
+    for (const a of accounts) {
+      accountsMap.set(a.id, {
+        billing_kind: a.billing_kind ?? (a.tier === "free" ? "free" : "subscription_pro"),
+      });
+    }
+    const telemetry = new TelemetryDB(config.telemetry.db_path);
+    try {
+      const res = telemetry.backfillTelemetry(accountsMap);
+      console.log(
+        `Backfilled ${res.updated} turn(s) across ${res.sessions} (account, session) timeline(s).`,
+      );
+    } finally {
+      telemetry.close();
+    }
+    return;
   }
-  const telemetry = new TelemetryDB(config.telemetry.db_path);
-  try {
-    const res = telemetry.backfillTelemetry(accountsMap);
-    console.log(
-      `Backfilled ${res.updated} turn(s) across ${res.sessions} (account, session) timeline(s).`,
-    );
-  } finally {
-    telemetry.close();
+  if (sub === "audit") {
+    const [{ TelemetryDB }, { formatTelemetryAudit }] = await Promise.all([
+      import("./telemetry/db.ts"),
+      import("./telemetry/cli-report.ts"),
+    ]);
+    const config = loadConfig();
+    const t3DbPath = parseFlag(subRest, "--t3-db") ?? "~/.t3/userdata/statev2.sqlite";
+    const fmt = parseFormatFlag(subRest, ["table", "json"] as const, "table");
+    const telemetry = new TelemetryDB(config.telemetry.db_path);
+    try {
+      const report = telemetry.auditAgainstT3(t3DbPath);
+      console.log(formatTelemetryAudit(report, fmt));
+    } finally {
+      telemetry.close();
+    }
+    return;
   }
+  console.error(`Unknown telemetry subcommand: ${sub || "(none)"} (expected: backfill | audit)`);
+  process.exit(1);
 }
 
 async function runDoctor(): Promise<void> {
@@ -647,13 +719,14 @@ function printHelp(): void {
 Usage:
   gemini-web-acp [acp]                       Run ACP v1 stdio server + embedded MCP HTTP server
   gemini-web-acp mcp [--cwd DIR] [--port N]  Run standalone Streamable HTTP MCP server
-  gemini-web-acp usage [--account ID] [--live] [--format table|md|json] [--tz TZ]
+  gemini-web-acp usage [--account ID] [--live] [--breakdown] [--since SPEC] [--format table|md|json] [--tz TZ]
   gemini-web-acp accounts [--format table|json]
   gemini-web-acp sessions [--cwd DIR] [--format table|json]
   gemini-web-acp stats [--account ID] [--daily | --window 5h] [--format table|json] [--tz TZ]
   gemini-web-acp export [--account ID] [--format csv|json]
   gemini-web-acp perf [--last N] [--json]     Summarize latency percentiles from perf.jsonl
   gemini-web-acp telemetry backfill          Recompute KV-cache, hidden-thinking, and API cost telemetry
+  gemini-web-acp telemetry audit [--t3-db P] Cross-check T3 Code runs and telemetry DB integrity
   gemini-web-acp import-cookies [--profile P] Extract live cookies from Ardia CDP into local jar
   gemini-web-acp calibrate-devmode [--file F] Parse DevTools 'Copy as cURL' into calibration JSON
   gemini-web-acp doctor                      Check binaries, cookie jars, tokenizer, and config

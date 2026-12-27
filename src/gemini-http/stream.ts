@@ -477,6 +477,7 @@ export interface ChannelTimeoutOptions {
   maxConsecutiveIdleTimeouts?: number;
   requestTimeoutMs?: number;
   retry1061DelayMs?: number;
+  maxAutoContinuations?: number;
   connectorCachePath?: string;
   taskStateCachePath?: string;
   botGuardSolver?: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm" | "prefetchToken">>;
@@ -886,6 +887,7 @@ export class GeminiHttpDriver implements PromptExecutor {
 
   async runTurn(params: {
     session: SessionContext;
+    turnUuid?: string;
     promptText: string;
     systemContext?: string;
     getSystemContext?: () => string;
@@ -940,6 +942,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       let emittedOutput = false;
       const trackedParams = {
         ...params,
+        switchedAccount: idx > 0,
         onChunk: (delta: string) => {
           if (delta.length > 0) emittedOutput = true;
           params.onChunk(delta);
@@ -1033,6 +1036,8 @@ export class GeminiHttpDriver implements PromptExecutor {
     account: AccountEntry,
     params: {
       session: SessionContext;
+      turnUuid?: string;
+      switchedAccount?: boolean;
       promptText: string;
       systemContext?: string;
       getSystemContext?: () => string;
@@ -1061,9 +1066,20 @@ export class GeminiHttpDriver implements PromptExecutor {
       perfTrace.mark(label, extra);
       if (timingEnabled) logStderr("timing", `${session.sessionId} ${label} +${Math.round(performance.now() - turnStartedAt)}ms`);
     };
+    const cachedStartQuota = this.pool.getCachedQuota(account.id);
+    let startQuota5h: number | null = cachedStartQuota?.fiveHourUsedPct ?? null;
+    let startQuotaWeekly: number | null = cachedStartQuota?.weeklyUsedPct ?? null;
     const usageProbe = this.config.telemetry.capture_usage_on_session_start && !session.hasSentFirstTurn
       ? this.pool.captureAccountUsage(account, "session_start")
       : Promise.resolve(null);
+    void usageProbe
+      .then((snap) => {
+        if (snap) {
+          if (typeof snap.fiveHourUsedPct === "number") startQuota5h = snap.fiveHourUsedPct;
+          if (typeof snap.weeklyUsedPct === "number") startQuotaWeekly = snap.weeklyUsedPct;
+        }
+      })
+      .catch(() => {});
 
     // Warm the BotGuard VM at driver startup (see warmUp) and prefetch the first
     // round's token in parallel with WIZ bootstrap + custom-app discovery.
@@ -1349,6 +1365,7 @@ export class GeminiHttpDriver implements PromptExecutor {
     let latestCursor: ConversationCursor | null = cursor;
     let seenModelHash: string | null = null;
     let seenModelName: string | null = null;
+    let sawMcpActivity = false;
     const collectedMedia = new Set<string>();
 
     type RoundOutcome =
@@ -1585,6 +1602,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         // native ACP tool_call/tool_call_update cards, and emitting mid-stream notices
         // during processSession splits T3 Code's final assistant message inside the
         // collapsed work-log timeline.
+        if (frame.mcpTool) sawMcpActivity = true;
         for (const m of frame.mediaUrls) roundMedia.push(m);
         if (frame.thoughtText && frame.thoughtText !== roundThought) {
           // Ignore shorter prefix flickers so we never shrink roundThought and re-emit duplicates.
@@ -2402,7 +2420,8 @@ export class GeminiHttpDriver implements PromptExecutor {
       (session as { setVisualRelaysRemaining?: (n: number) => void }).setVisualRelaysRemaining?.(remaining);
     };
 
-    for (let relayRound = 0; relayRound < MAX_VISUAL_RELAYS; relayRound += 1) {
+    const runVisualRelays = async (): Promise<(PromptTurnResult & { nonRetryable?: boolean }) | null> => {
+      for (let relayRound = 0; relayRound < MAX_VISUAL_RELAYS; relayRound += 1) {
       if (signal.aborted) {
         drainAndUnlinkToolImages();
         return cancelledResult();
@@ -2535,16 +2554,122 @@ export class GeminiHttpDriver implements PromptExecutor {
           drainAndUnlinkToolImages();
           return { ...relayFailure, nonRetryable: true };
         }
-      } finally {
-        cleanupPreopenedChannel();
-        for (const img of drained) {
-          try {
-            unlinkSync(img.path);
-          } catch {
-            // Ignore temp cleanup errors.
+        } finally {
+          cleanupPreopenedChannel();
+          for (const img of drained) {
+            try {
+              unlinkSync(img.path);
+            } catch {
+              // Ignore temp cleanup errors.
+            }
           }
         }
       }
+      return null;
+    };
+
+    const initialRelayResult = await runVisualRelays();
+    if (initialRelayResult) return initialRelayResult;
+
+    // Google's DevMode processSession backend enforces a ~15-minute (~880-912s) server-side
+    // execution cap per round, closing the WebChannel cleanly with empty answer text mid-task.
+    // Automatically continue seamlessly on the same conversation cursor so multi-hour autonomous
+    // tasks never strand the user with a silent blank completion. Default cap of 24 rounds (~6h)
+    // paired with a 2-round no-progress circuit breaker stops genuinely stuck sessions fast.
+    const maxAutoContinuations = this.channelOptions.maxAutoContinuations ?? 24;
+    const maxConsecutiveIdleContinuations = 2;
+    let autoContinuations = 0;
+    let consecutiveIdleContinuations = 0;
+    const hadActiveWork = () =>
+      sawMcpActivity ||
+      session.getMcpCallCount() > 0 ||
+      (session.getRoundStep() ?? 0) > 0 ||
+      performance.now() - turnStartedAt >= 300_000;
+
+    while (
+      !signal.aborted &&
+      accumulatedText.trim().length === 0 &&
+      latestCursor?.cid &&
+      hadActiveWork() &&
+      autoContinuations < maxAutoContinuations &&
+      consecutiveIdleContinuations < maxConsecutiveIdleContinuations
+    ) {
+      autoContinuations += 1;
+      const mcpCallsBefore = session.getMcpCallCount();
+      const roundStepBefore = session.getRoundStep() ?? 0;
+      const elapsedSec = Math.round((performance.now() - turnStartedAt) / 1000);
+      logStderr(
+        "gemini-http",
+        `Empty-text server cutoff on ${account.id} after ${elapsedSec}s (mcpCalls=${mcpCallsBefore}, roundStep=${roundStepBefore}) — auto-continuing (${autoContinuations}/${maxAutoContinuations})`,
+      );
+      perfLog("turn_auto_continue", {
+        session_id: session.sessionId,
+        account_id: account.id,
+        attempt: autoContinuations,
+        max_attempts: maxAutoContinuations,
+        elapsed_ms: Math.round(performance.now() - turnStartedAt),
+        mcp_calls: mcpCallsBefore,
+      });
+      params.onNotice({
+        severity: "info",
+        title: `Gemini Web hit server round limit after ${elapsedSec}s — auto-continuing (${autoContinuations}/${maxAutoContinuations})...`,
+      });
+      let continuePrompt =
+        `[acp_session_id=${session.sessionId}]\n\n` +
+        `Your previous Gemini Web execution window ended automatically before you finished or sent your final reply. ` +
+        `Continue seamlessly from your last completed step without repeating finished work, complete all remaining tasks, and provide your final response.`;
+      if (customApp) {
+        continuePrompt = customMcpPromptPrefix(customApp.name, continuePrompt);
+      }
+      const contFailure = await runRoundWithAutoConfirm({
+        prompt: continuePrompt,
+        startCursor: latestCursor,
+        roundAttachments: [],
+        isRelay: true,
+      });
+      if (contFailure) {
+        drainAndUnlinkToolImages();
+        return { ...contFailure, nonRetryable: true };
+      }
+      const contRelayResult = await runVisualRelays();
+      if (contRelayResult) return contRelayResult;
+      const madeProgress =
+        accumulatedText.trim().length > 0 ||
+        session.getMcpCallCount() > mcpCallsBefore ||
+        (session.getRoundStep() ?? 0) > roundStepBefore;
+      consecutiveIdleContinuations = madeProgress ? 0 : consecutiveIdleContinuations + 1;
+    }
+
+    if (
+      !signal.aborted &&
+      accumulatedText.trim().length === 0 &&
+      (autoContinuations >= maxAutoContinuations ||
+        consecutiveIdleContinuations >= maxConsecutiveIdleContinuations) &&
+      maxAutoContinuations > 0 &&
+      hadActiveWork()
+    ) {
+      const reason =
+        consecutiveIdleContinuations >= maxConsecutiveIdleContinuations
+          ? `${consecutiveIdleContinuations} consecutive auto-continuations made no progress`
+          : `${autoContinuations} auto-continuations reached limit`;
+      const msg = `Gemini Web ended without a final reply (${reason}, server ~15m round limit). Send "continue" to resume.`;
+      params.onNotice({ severity: "warning", title: msg });
+      drainAndUnlinkToolImages();
+      return {
+        text: msg,
+        accountId: account.id,
+        accountTier: account.tier,
+        status: "error",
+        driver: "http_utls",
+        submittedToGemini: true,
+        nonRetryable: true,
+        conversationUrl: latestCursor?.cid
+          ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+          : session.conversationUrl,
+        cursorRid: latestCursor?.rid || null,
+        cursorRcid: latestCursor?.rcid || null,
+        errorMessage: msg,
+      };
     }
 
     drainAndUnlinkToolImages();
@@ -2552,14 +2677,43 @@ export class GeminiHttpDriver implements PromptExecutor {
       return cancelledResult();
     }
 
-    if (this.config.telemetry.capture_usage_on_session_end) {
+    const activeRoundStep = session.getRoundStep() ?? 0;
+    const isHeavyTurn =
+      activeRoundStep >= 4 ||
+      params.promptText.length + accumulatedText.length >= 200_000;
+    const shouldCapturePostTurnQuota =
+      this.config.telemetry.capture_usage_on_session_end ||
+      Boolean(params.switchedAccount) ||
+      isHeavyTurn;
+
+    if (shouldCapturePostTurnQuota) {
       const endUsageStartedAt = performance.now();
+      const turnUuid = params.turnUuid;
+      const reason = params.switchedAccount
+        ? "account_failover"
+        : isHeavyTurn && !this.config.telemetry.capture_usage_on_session_end
+          ? "heavy_turn"
+          : "session_end";
       void this.pool
-        .captureAccountUsage(account, "session_end")
-        .then(() => {
+        .captureAccountUsage(account, reason)
+        .then((endSnap) => {
+          if (endSnap && turnUuid && this.telemetry) {
+            const d5 =
+              typeof endSnap.fiveHourUsedPct === "number" && typeof startQuota5h === "number"
+                ? Math.max(0, Number((endSnap.fiveHourUsedPct - startQuota5h).toFixed(2)))
+                : null;
+            const dw =
+              typeof endSnap.weeklyUsedPct === "number" && typeof startQuotaWeekly === "number"
+                ? Math.max(0, Number((endSnap.weeklyUsedPct - startQuotaWeekly).toFixed(2)))
+                : null;
+            if (d5 !== null || dw !== null) {
+              this.telemetry.updateTurnQuotaDeltas(turnUuid, d5, dw);
+            }
+          }
           perfLog("session_end_usage", {
             account_id: account.id,
             session_id: session.sessionId,
+            reason,
             elapsed_ms: Math.round(performance.now() - endUsageStartedAt),
             ok: true,
           });

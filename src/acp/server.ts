@@ -67,6 +67,7 @@ export interface NoticePayload {
 export interface PromptExecutor {
   runTurn(params: {
     session: SessionContext;
+    turnUuid?: string;
     promptText: string;
     systemContext?: string;
     getSystemContext?: () => string;
@@ -1395,6 +1396,7 @@ export class AcpServer {
         await Promise.resolve(this.onSessionRegistered?.(session.sessionId)).catch(() => {});
         result = await this.executor.runTurn({
           session,
+          turnUuid: turn.turnUuid,
           promptText,
           systemContext,
           getSystemContext: buildSystemContext,

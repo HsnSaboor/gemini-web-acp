@@ -397,4 +397,115 @@ describe("Wave 4A stream & driver optimizations", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("auto-continues on silent empty-text server cutoff after MCP tool work and errors cleanly if exhausted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-autocont-"));
+    try {
+      const account = makeAccount("acct-cont");
+      let roundNum = 0;
+
+      const fakeFetch = async (url: string): Promise<Response> => {
+        if (url.includes("CVER=22")) {
+          return new Response(`[["c","sid-c-${roundNum}"]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gsid-c-${roundNum}` },
+          });
+        }
+        if (url.includes("TYPE=xmlhttp")) {
+          roundNum += 1;
+          // Round 1 simulates Google's ~15m server cutoff: valid cursor, empty visible text.
+          if (roundNum === 1) {
+            return xmlhttpAnswerResponse("c_cont12345", "r_1", "rc_1", "");
+          }
+          // Round 2 (auto-continuation) completes with the final reply on the same conversation.
+          return xmlhttpAnswerResponse("c_cont12345", "r_2", "rc_2", "Completed remaining work seamlessly.");
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfg = defaultConfig();
+      cfg.telemetry.capture_usage_on_session_start = false;
+      cfg.telemetry.capture_usage_on_session_end = false;
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: fakeFetch });
+      const bootstrap = makeFakeBootstrap();
+      const pool = new GeminiHttpPool([account], client, bootstrap, cfg.gemini_http);
+
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg, undefined, {
+        maxAutoContinuations: 2,
+        connectorCachePath: join(dir, "connector-cache.json"),
+        taskStateCachePath: join(dir, "task-state.json"),
+        botGuardSolver: { getToken: async () => ({ response: "bg-tok", salt: "salt" }) },
+      });
+      const session = await SessionContext.create({
+        cwd: dir,
+        modelId: "gemini-task-pro-pool",
+        config: cfg,
+      });
+      session.beginTurn("do long work");
+      session.onToolStart({ toolCallId: "tc-1", toolName: "bash", args: { command: "echo hi" } });
+      session.onToolEvent({
+        toolCallId: "tc-1",
+        toolName: "bash",
+        target: "pi_sdk",
+        args: { command: "echo hi" },
+        argTokens: 5,
+        resultTokens: 2,
+        resultText: "hi",
+        isError: false,
+        durationMs: 10,
+      });
+
+      const notices: string[] = [];
+      const res = await driver.runTurn({
+        session,
+        promptText: "do long work",
+        onChunk: () => {},
+        onNotice: (n) => notices.push(typeof n === "string" ? n : n.title),
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("ok");
+      expect(res.text).toBe("Completed remaining work seamlessly.");
+      expect(roundNum).toBe(2);
+      expect(notices.some((n) => n.includes("auto-continuing (1/2)"))).toBe(true);
+
+      // Now verify exhausted auto-continuations return explicit error instead of blank ok
+      let exhaustRounds = 0;
+      const exhaustClient = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url: string) => {
+          if (url.includes("CVER=22")) {
+            return new Response(`[["c","sid-ex-${exhaustRounds}"]]`, {
+              status: 200,
+              headers: { "x-http-session-id": `gsid-ex-${exhaustRounds}` },
+            });
+          }
+          if (url.includes("TYPE=xmlhttp")) {
+            exhaustRounds += 1;
+            return xmlhttpAnswerResponse("c_exhaust1", `r_${exhaustRounds}`, `rc_${exhaustRounds}`, "");
+          }
+          return new Response("", { status: 200 });
+        },
+      });
+      const exhaustPool = new GeminiHttpPool([account], exhaustClient, bootstrap, cfg.gemini_http);
+      const exhaustDriver = new GeminiHttpDriver(exhaustClient, bootstrap, exhaustPool, cfg, undefined, {
+        maxAutoContinuations: 1,
+        connectorCachePath: join(dir, "connector-cache.json"),
+        taskStateCachePath: join(dir, "task-state.json"),
+        botGuardSolver: { getToken: async () => ({ response: "bg-tok", salt: "salt" }) },
+      });
+      const res2 = await exhaustDriver.runTurn({
+        session,
+        promptText: "still cut off",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: new AbortController().signal,
+      });
+      expect(res2.status).toBe("error");
+      expect(res2.errorMessage).toContain("auto-continuations");
+      expect(exhaustRounds).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

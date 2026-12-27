@@ -916,6 +916,10 @@ export class SessionContext implements McpSessionLike {
     return this.activeTurn ? this.activeTurn.roundStep : null;
   }
 
+  getMcpCallCount(): number {
+    return this.activeTurn ? this.activeTurn.mcpCallCount : 0;
+  }
+
   /**
    * Returns the active LLM tool-round index for `mcp_calls.round_step`.
    * Parallel dispatches (or back-to-back sequential HTTP calls from Google DevMode
