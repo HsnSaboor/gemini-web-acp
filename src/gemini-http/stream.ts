@@ -387,6 +387,7 @@ export function buildProcessSessionInner(params: {
   rcid?: string;
   customApp?: { id: string; name: string } | null;
   taskMode: boolean;
+  inner49Override?: number;
   mode: InteractionMode;
   thinkingLevel: ThinkingLevel;
   modelMode: number;
@@ -422,7 +423,7 @@ export function buildProcessSessionInner(params: {
   inner[27] = 1;
   inner[30] = [4, 27, 28, 16, 19, 12];
   inner[41] = [2];
-  inner[49] = params.taskMode ? 40 : 0;
+  inner[49] = params.inner49Override ?? (params.taskMode ? 40 : 0);
   if (params.taskMode) inner[83] = 1;
   inner[53] = 0;
   inner[59] = params.requestId;
@@ -1339,6 +1340,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       startCursor: ConversationCursor | null;
       roundAttachments: UploadedAttachment[];
       isRelay: boolean;
+      inner49Override?: number;
     }): Promise<RoundOutcome> => {
       const reused = preopenedChannel;
       preopenedChannel = null;
@@ -1411,6 +1413,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         rcid: roundOpts.startCursor?.rcid,
         customApp,
         taskMode,
+        inner49Override: roundOpts.inner49Override,
         mode: session.interactionMode,
         thinkingLevel: session.thinkingLevel,
         modelMode,
@@ -1446,6 +1449,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       let sawActionCard = false;
       let sawCannedError: string | null = null;
       let bardCode: number | null = null;
+      let bardErrorDetail: string | null = null;
       let statusError: { message: string; httpStatus?: number } | null = null;
       let hasEmittedAnswerText = false;
       let hasEmittedThought = false;
@@ -1617,6 +1621,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           if (finished || abortStreamEarly) return false;
           if (record.kind === "bard_error") {
             bardCode = record.bardCode ?? null;
+            bardErrorDetail = record.error ?? null;
             finished = true;
             return false;
           }
@@ -1864,6 +1869,10 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
         if (code === 1061) {
           // Transient concurrent/rejected generation error — do not corrupt session cursor.
+          logStderr(
+            "gemini-http",
+            `Bard error 1061 on ${account.id} (inner49=${roundOpts.inner49Override ?? (taskMode ? 40 : 0)}): ${bardErrorDetail ?? "no status detail"}`,
+          );
           return {
             ok: false,
             emittedAnswerText: hasEmittedAnswerText,
@@ -2041,6 +2050,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       startCursor: ConversationCursor | null;
       roundAttachments: UploadedAttachment[];
       isRelay: boolean;
+      inner49Override?: number;
     }): Promise<(PromptTurnResult & { nonRetryable?: boolean }) | null> => {
       let currentOpts = roundOpts;
       const withFollowUpFlag = (
@@ -2134,12 +2144,28 @@ export class GeminiHttpDriver implements PromptExecutor {
             continue;
           }
 
-          // On Bard error 1061 (transient concurrent/rejected generation), retry once after a short backoff
-          // on the same account without corrupting the session cursor; if retry fails, allow pool failover.
+          // On Bard error 1061 (transient concurrent/rejected generation, or inner[49]=40 rejection):
+          // retry 1 falls back inner[49] to 0 (no_hang_slot_fallback) on taskMode;
+          // retry 2 refreshes WIZ tokens before trying again. Never corrupt the session cursor.
           if (bard1061Retries < MAX_BARD_1061_RETRIES && !signal.aborted && !outcome.emittedAnswerText && /Bard error 1061/i.test(errStr)) {
             const delayMs = (this.channelOptions.retry1061DelayMs ?? DEFAULT_RETRY_1061_DELAY_MS) * (1 + bard1061Retries);
             bard1061Retries += 1;
-            logStderr("gemini-http", `Bard error 1061 on ${account.id} — retry ${bard1061Retries}/${MAX_BARD_1061_RETRIES} after ${delayMs}ms`);
+            const useSlotFallback = taskMode && bard1061Retries === 1 && currentOpts.inner49Override !== 0;
+            if (useSlotFallback) {
+              currentOpts = { ...currentOpts, inner49Override: 0 };
+            }
+            if (bard1061Retries === 2) {
+              try {
+                this.bootstrap.invalidate(account);
+                wiz = await this.bootstrap.get(account, true);
+              } catch {
+                // Keep existing wiz and let the retry proceed or fail over.
+              }
+            }
+            logStderr(
+              "gemini-http",
+              `Bard error 1061 on ${account.id} — retry ${bard1061Retries}/${MAX_BARD_1061_RETRIES} after ${delayMs}ms${useSlotFallback ? " (inner[49]=0 fallback)" : bard1061Retries === 2 ? " (refreshed WIZ)" : ""}`,
+            );
             const slept = await sleepWithAbort(delayMs, signal);
             if (!slept) {
               return withFollowUpFlag({

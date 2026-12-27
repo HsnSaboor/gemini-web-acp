@@ -74,9 +74,19 @@ export function jspbString(container: unknown, index: number): string | null {
 
 export function parseChannelStatus(status: unknown): ChannelRecord {
   const bardCode = deepGet(status, [0, 0, 2, 0, 1, 0]);
-  if (typeof bardCode === "number") return { kind: "bard_error", bardCode };
   const code = deepGet(status, [0, 0, 0]);
   const message = deepGet(status, [0, 0, 1]);
+  if (typeof bardCode === "number") {
+    const rawDetail = (() => {
+      try {
+        return JSON.stringify(status).slice(0, 300);
+      } catch {
+        return "";
+      }
+    })();
+    const detail = typeof message === "string" && message ? `${message} (${rawDetail})` : rawDetail;
+    return { kind: "bard_error", bardCode, ...(detail ? { error: detail } : {}) };
+  }
   if (code === 3) {
     return {
       kind: "status_error",
