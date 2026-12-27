@@ -497,6 +497,7 @@ interface ActiveRoundHandle {
   getCursor: () => ConversationCursor | null;
   startRid: string | null;
   cancelSentForRid: string | null;
+  cancelPromise: Promise<void> | null;
   channelClosed: boolean;
   isCancelled: boolean;
 }
@@ -695,43 +696,108 @@ export class GeminiHttpDriver implements PromptExecutor {
       : null;
   }
 
+  private async discoverAndCancelRid(params: {
+    account: AccountEntry;
+    cid: string;
+    startRid: string | null;
+    knownRid: string | null;
+    controlToken?: string;
+    alreadySentRid: string | null;
+    onMarkSent?: (rid: string) => void;
+  }): Promise<void> {
+    let targetRid = params.knownRid && params.knownRid !== params.startRid ? params.knownRid : null;
+    if (!targetRid) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (attempt > 0) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 400);
+            t.unref?.();
+          });
+        }
+        try {
+          const latest = await fetchConversationLatestTurn({
+            client: this.client,
+            bootstrap: this.bootstrap,
+            account: params.account,
+            cid: params.cid,
+          });
+          if (latest?.rid && latest.rid !== params.startRid) {
+            targetRid = latest.rid;
+            break;
+          }
+        } catch {
+          break;
+        }
+      }
+    }
+    if (!targetRid || params.alreadySentRid === targetRid) return;
+    params.onMarkSent?.(targetRid);
+    await cancelGeneration({
+      client: this.client,
+      bootstrap: this.bootstrap,
+      account: params.account,
+      cid: params.cid,
+      rid: targetRid,
+      controlToken: params.controlToken,
+    }).catch((err) => {
+      logStderr("gemini-http", `cancelGeneration (NkpXw) failed on ${params.account.id}: ${String(err)}`);
+    });
+  }
+
   private async sendServerCancel(handle: ActiveRoundHandle): Promise<void> {
     handle.isCancelled = true;
     const cursor = handle.getCursor();
-    const tasks: Array<Promise<unknown>> = [];
-    if (!handle.channelClosed) {
-      handle.channelClosed = true;
-      tasks.push(handle.channel.end(), handle.channel.terminate());
-    }
     const freshRid =
       cursor?.cid && cursor.rid && cursor.rid !== handle.startRid ? cursor.rid : null;
-    if (freshRid && handle.cancelSentForRid !== freshRid) {
-      handle.cancelSentForRid = freshRid;
-      tasks.unshift(
-        cancelGeneration({
-          client: this.client,
-          bootstrap: this.bootstrap,
-          account: handle.account,
-          cid: cursor!.cid,
-          rid: freshRid,
-          controlToken: cursor?.controlToken,
-        }).catch((err) => {
-          logStderr("gemini-http", `cancelGeneration (NkpXw) failed on ${handle.account.id}: ${String(err)}`);
-        }),
-      );
+    if (handle.cancelPromise && (!freshRid || handle.cancelSentForRid === freshRid)) {
+      await handle.cancelPromise;
+      return;
     }
-    if (tasks.length === 0) return;
-    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const run = async (): Promise<void> => {
+      const tasks: Array<Promise<unknown>> = [];
+      if (!handle.channelClosed) {
+        handle.channelClosed = true;
+        tasks.push(handle.channel.end(), handle.channel.terminate());
+      }
+      if (cursor?.cid) {
+        tasks.unshift(
+          this.discoverAndCancelRid({
+            account: handle.account,
+            cid: cursor.cid,
+            startRid: handle.startRid,
+            knownRid: freshRid,
+            controlToken: cursor.controlToken,
+            alreadySentRid: handle.cancelSentForRid,
+            onMarkSent: (rid) => {
+              handle.cancelSentForRid = rid;
+            },
+          }),
+        );
+      }
+      if (tasks.length === 0) return;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(tasks),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 3_500);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    };
+
+    const promise = run();
+    handle.cancelPromise = promise;
     try {
-      await Promise.race([
-        Promise.allSettled(tasks),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, 2_500);
-          timer.unref?.();
-        }),
-      ]);
+      await promise;
     } finally {
-      if (timer !== null) clearTimeout(timer);
+      if (handle.cancelPromise === promise) {
+        handle.cancelPromise = null;
+      }
     }
   }
 
@@ -1496,6 +1562,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         getCursor: () => roundCursor,
         startRid: roundOpts.startCursor?.rid || null,
         cancelSentForRid: null,
+        cancelPromise: null,
         channelClosed: false,
         isCancelled: false,
       };
@@ -2696,6 +2763,28 @@ export class GeminiHttpDriver implements PromptExecutor {
 
     if (!signal.aborted && accumulatedText.trim().length === 0 && latestCursor?.cid && hadActiveWork()) {
       await waitForDetachedBackendTask(preTurnRid, preTurnRcid);
+      if (signal.aborted) {
+        await this.discoverAndCancelRid({
+          account,
+          cid: latestCursor.cid,
+          startRid: preTurnRid,
+          knownRid: latestCursor.rid || null,
+          controlToken: latestCursor.controlToken,
+          alreadySentRid: null,
+        });
+        drainAndUnlinkToolImages();
+        return {
+          text: accumulatedText,
+          accountId: account.id,
+          accountTier: account.tier,
+          status: "cancelled",
+          driver: "http_utls",
+          submittedToGemini: true,
+          conversationUrl: conversationUrlFromCid(account.user_index, latestCursor.cid),
+          cursorRid: latestCursor.rid || null,
+          cursorRcid: latestCursor.rcid || null,
+        };
+      }
       const detachedRelayResult = await runVisualRelays();
       if (detachedRelayResult) return detachedRelayResult;
     }
@@ -2757,6 +2846,28 @@ export class GeminiHttpDriver implements PromptExecutor {
       if (contRelayResult) return contRelayResult;
       if (!signal.aborted && accumulatedText.trim().length === 0 && latestCursor?.cid) {
         await waitForDetachedBackendTask(roundBaselineRid, roundBaselineRcid);
+        if (signal.aborted) {
+          await this.discoverAndCancelRid({
+            account,
+            cid: latestCursor.cid,
+            startRid: roundBaselineRid,
+            knownRid: latestCursor.rid || null,
+            controlToken: latestCursor.controlToken,
+            alreadySentRid: null,
+          });
+          drainAndUnlinkToolImages();
+          return {
+            text: accumulatedText,
+            accountId: account.id,
+            accountTier: account.tier,
+            status: "cancelled",
+            driver: "http_utls",
+            submittedToGemini: true,
+            conversationUrl: conversationUrlFromCid(account.user_index, latestCursor.cid),
+            cursorRid: latestCursor.rid || null,
+            cursorRcid: latestCursor.rcid || null,
+          };
+        }
         const postDetachedRelay = await runVisualRelays();
         if (postDetachedRelay) return postDetachedRelay;
       }

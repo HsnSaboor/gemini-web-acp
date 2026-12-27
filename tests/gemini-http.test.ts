@@ -1483,6 +1483,121 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     }
   });
 
+  test("GeminiHttpDriver.cancelTurn discovers in-flight rid via hNvQHb and awaits NkpXw before returning cancelled on pre-first-frame steer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-steer-cancel-"));
+    try {
+      const seenRpcs: Array<{ url: string; body: string }> = [];
+      let nkpXwCompleted = false;
+      let streamStarted!: () => void;
+      const streamStartedPromise = new Promise<void>((r) => {
+        streamStarted = r;
+      });
+
+      const steerFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("rpcids=hNvQHb")) {
+          const innerPayload = JSON.stringify([
+            [
+              [
+                ["c_existing_111", "r_inflight_new_999"],
+                null,
+                null,
+                [[["rc_inflight_999", [""]]]],
+              ],
+            ],
+          ]);
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "hNvQHb", innerPayload]])}\n`, { status: 200 });
+        }
+        if (url.includes("rpcids=NkpXw")) {
+          seenRpcs.push({ url, body });
+          // Simulate slow network on NkpXw to verify runTurn awaits it instead of racing ahead.
+          await new Promise((r) => setTimeout(r, 80));
+          nkpXwCompleted = true;
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "NkpXw", "[]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=terminate")) {
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-s"]]`, { status: 200, headers: { "x-http-session-id": "gsid-s" } });
+        }
+        if (url.includes("processSession") && url.includes("TYPE=xmlhttp")) {
+          // Hold stream open with ZERO frames emitted (simulating 30s pre-first-frame Task thinking).
+          const stream = new ReadableStream<Uint8Array>({
+            start() {
+              streamStarted();
+            },
+          });
+          return new Response(stream, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfg = defaultConfig("sec");
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      const accounts = [
+        { id: "mualim-pro", label: "Mualim", tier: "pro" as const, profile: "pro", user_index: 4, priority: 1, models: ["gemini-neon"] },
+      ];
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: steerFetch });
+      client.setProfileCookies("pro", [
+        { name: "__Secure-1PSID", value: "v", domain: ".google.com" },
+        { name: "SAPISID", value: "s", domain: ".google.com" },
+      ]);
+      const bootstrap = new BootstrapCache(client);
+      const pool = new GeminiHttpPool(accounts, client, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg, undefined, { idleTimeoutMs: 5_000, botGuardSolver: MOCK_BOTGUARD_SOLVER });
+      const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      // Seed existing conversation slot (prior turn r_prev_100 on c_existing_111)
+      session.assignedAccountId = "mualim-pro";
+      session.conversationUrl = "https://gemini.google.com/u/4/app/existing_111";
+      session.setSlot({
+        accountId: "mualim-pro",
+        interactionMode: session.interactionMode,
+        conversationUrl: "https://gemini.google.com/u/4/app/existing_111",
+        lastSyncedMessageId: 1,
+        cursorRid: "r_prev_100",
+        cursorRcid: "rc_prev_100",
+      });
+      session.beginTurn("more themes bro at least 100 themes");
+
+      const turnPromise = driver.runTurn({
+        session,
+        promptText: "more themes bro at least 100 themes",
+        onChunk: () => {},
+        onNotice: () => {},
+        signal: session.abortController!.signal,
+      });
+
+      await streamStartedPromise;
+      await new Promise((r) => setTimeout(r, 20));
+      // Simulate T3 Code steer: session/cancel triggers both session.cancel() and driver.cancelTurn(session)
+      session.cancel();
+      const cancelP = driver.cancelTurn(session);
+      const res = await turnPromise;
+      await cancelP;
+
+      expect(res.status).toBe("cancelled");
+      expect(nkpXwCompleted).toBe(true);
+      expect(seenRpcs.length).toBe(1);
+      expect(decodeURIComponent(seenRpcs[0]!.body)).toContain("c_existing_111");
+      expect(decodeURIComponent(seenRpcs[0]!.body)).toContain("r_inflight_new_999");
+      session.dispose();
+      pool.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("runTurn preserves sticky session pinning on transient errors and only fails over on rate-limit/auth/downgrade", async () => {
     expect(shouldFailoverFromPinnedAccount({ text: "", accountId: "a", accountTier: "pro", status: "rate_limited", driver: "http_utls" })).toBe(true);
     expect(shouldFailoverFromPinnedAccount({ text: "Authentication rejected", accountId: "a", accountTier: "pro", status: "error", driver: "http_utls", errorMessage: "HTTP 401" })).toBe(true);
