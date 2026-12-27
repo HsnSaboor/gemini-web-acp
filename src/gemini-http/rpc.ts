@@ -469,3 +469,77 @@ export async function fetchAccountUsage(
   });
   return parseUsageRpcPayload(frame.payloadJson!);
 }
+
+export interface ConversationLatestTurn {
+  cid: string;
+  rid: string;
+  rcid: string;
+  text: string;
+}
+
+/**
+ * Parse the latest turn from a `hNvQHb` (conversation read) batchexecute payload.
+ * Live wire shape:
+ *   parsed[0] = turns[] (newest first)
+ *   turns[0][0] = [cid, rid]
+ *   turns[0][3][0][0] = [rcid, [text, ...], ...]
+ */
+export function parseConversationLatestTurn(rawPayloadJson: string): ConversationLatestTurn | null {
+  try {
+    const parsed = JSON.parse(rawPayloadJson) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const turns = parsed[0];
+    if (!Array.isArray(turns) || turns.length === 0) return null;
+    const latest = turns[0];
+    if (!Array.isArray(latest)) return null;
+    const header = latest[0];
+    const cid = Array.isArray(header) && typeof header[0] === "string" ? header[0] : "";
+    const rid = Array.isArray(header) && typeof header[1] === "string" ? header[1] : "";
+    const candidatesWrapper = latest[3];
+    const candidates = Array.isArray(candidatesWrapper) ? candidatesWrapper[0] : null;
+    const firstCandidate = Array.isArray(candidates) ? candidates[0] : null;
+    const rcid = Array.isArray(firstCandidate) && typeof firstCandidate[0] === "string" ? firstCandidate[0] : "";
+    const textParts = Array.isArray(firstCandidate) ? firstCandidate[1] : null;
+    const text =
+      Array.isArray(textParts)
+        ? textParts.filter((p): p is string => typeof p === "string").join("\n").trim()
+        : typeof textParts === "string"
+          ? textParts.trim()
+          : "";
+    if (!cid && !rid && !rcid && !text) return null;
+    return { cid, rid, rcid, text };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetch the latest turn of a Gemini Web conversation via `hNvQHb` batchexecute.
+ * Used to recover the final assistant reply when Google's WebChannel transport closes
+ * (~14.7m SID lifetime) while the backend Task continues running asynchronously.
+ */
+export async function fetchConversationLatestTurn(params: {
+  client: GeminiHttpClient;
+  bootstrap: BootstrapCache;
+  account: Pick<AccountEntry, "id" | "profile" | "user_index">;
+  cid: string;
+  wiz?: WizGlobalData;
+}): Promise<ConversationLatestTurn | null> {
+  const normalizedCid = params.cid.startsWith("c_") ? params.cid : `c_${params.cid}`;
+  const bareCid = normalizedCid.replace(/^c_/, "");
+  try {
+    const frame = await callBatchExecute({
+      client: params.client,
+      bootstrap: params.bootstrap,
+      account: params.account,
+      wiz: params.wiz,
+      rpcId: "hNvQHb",
+      sourcePath: `/u/${params.account.user_index}/app/${bareCid}`,
+      reqPayloadJson: JSON.stringify([normalizedCid, 3, null, 1, [1], [4, 52, 12], null, 1]),
+    });
+    if (!frame.payloadJson) return null;
+    return parseConversationLatestTurn(frame.payloadJson);
+  } catch {
+    return null;
+  }
+}

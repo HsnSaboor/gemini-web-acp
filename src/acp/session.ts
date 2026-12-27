@@ -266,6 +266,7 @@ export class SessionContext implements McpSessionLike {
   abortController?: AbortController;
   cumulativeContextTokens = 0;
   inFlightToolCalls = 0;
+  lastToolStartedAt = 0;
   lastToolFinishedAt = 0;
   pendingCompactionSummary: string | null = null;
   pendingModeHandoff: { fromMode: InteractionMode; toMode: InteractionMode } | null = null;
@@ -732,6 +733,7 @@ export class SessionContext implements McpSessionLike {
     this.hasEverBegunTurn = true;
     this.turnCancelled = false;
     this.abortController = new AbortController();
+    this.lastToolStartedAt = 0;
     this.lastToolFinishedAt = 0;
     this.lastLiveUsageEmitAt = 0;
     const counters: TurnCounters = {
@@ -920,6 +922,14 @@ export class SessionContext implements McpSessionLike {
     return this.activeTurn ? this.activeTurn.mcpCallCount : 0;
   }
 
+  getInFlightToolCalls(): number {
+    return this.inFlightToolCalls;
+  }
+
+  getLastToolActivityAt(): number {
+    return Math.max(this.lastToolStartedAt, this.lastToolFinishedAt);
+  }
+
   /**
    * Returns the active LLM tool-round index for `mcp_calls.round_step`.
    * Parallel dispatches (or back-to-back sequential HTTP calls from Google DevMode
@@ -946,6 +956,7 @@ export class SessionContext implements McpSessionLike {
     status?: "pending" | "in_progress";
   }): void {
     this.inFlightToolCalls += 1;
+    this.lastToolStartedAt = Date.now();
     let preEditText: string | undefined;
     if ((event.toolName === "write" || event.toolName === "edit") && typeof event.args.path === "string") {
       preEditText = readPreEditText(event.args.path, this.cwd);

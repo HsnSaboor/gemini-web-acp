@@ -8,7 +8,7 @@ import { BootstrapCache, type WizGlobalData } from "../src/gemini-http/bootstrap
 import { GeminiHttpClient } from "../src/gemini-http/client.ts";
 import { ProcessSessionChannel } from "../src/gemini-http/channel.ts";
 import { GeminiHttpPool } from "../src/gemini-http/pool.ts";
-import { callBatchExecute, isTransientSocketError } from "../src/gemini-http/rpc.ts";
+import { callBatchExecute, isTransientSocketError, parseConversationLatestTurn } from "../src/gemini-http/rpc.ts";
 import {
   buildOffloadedPromptBuffer,
   GeminiHttpDriver,
@@ -432,6 +432,8 @@ describe("Wave 4A stream & driver optimizations", () => {
 
       const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg, undefined, {
         maxAutoContinuations: 2,
+        detachedPollIntervalMs: 5,
+        detachedMcpQuiesceMs: 15,
         connectorCachePath: join(dir, "connector-cache.json"),
         taskStateCachePath: join(dir, "task-state.json"),
         botGuardSolver: { getToken: async () => ({ response: "bg-tok", salt: "salt" }) },
@@ -490,6 +492,8 @@ describe("Wave 4A stream & driver optimizations", () => {
       const exhaustPool = new GeminiHttpPool([account], exhaustClient, bootstrap, cfg.gemini_http);
       const exhaustDriver = new GeminiHttpDriver(exhaustClient, bootstrap, exhaustPool, cfg, undefined, {
         maxAutoContinuations: 1,
+        detachedPollIntervalMs: 5,
+        detachedMcpQuiesceMs: 15,
         connectorCachePath: join(dir, "connector-cache.json"),
         taskStateCachePath: join(dir, "task-state.json"),
         botGuardSolver: { getToken: async () => ({ response: "bg-tok", salt: "salt" }) },
@@ -504,6 +508,121 @@ describe("Wave 4A stream & driver optimizations", () => {
       expect(res2.status).toBe("error");
       expect(res2.errorMessage).toContain("auto-continuations");
       expect(exhaustRounds).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("recovers detached backend Task reply via hNvQHb while MCP is active without sending extra prompt", async () => {
+    const parsed = parseConversationLatestTurn(
+      JSON.stringify([
+        [
+          [
+            ["c_abc123", "r_turn2"],
+            null,
+            null,
+            [[["rc_cand2", ["Final answer written after WebChannel closed."]]]],
+          ],
+        ],
+      ]),
+    );
+    expect(parsed).toEqual({
+      cid: "c_abc123",
+      rid: "r_turn2",
+      rcid: "rc_cand2",
+      text: "Final answer written after WebChannel closed.",
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), "gwa-detached-test-"));
+    try {
+      const account: AccountEntry = makeAccount("acct-detached");
+      let xmlhttpRounds = 0;
+      let hNvQHbCalls = 0;
+      const fakeFetch = async (url: string) => {
+        if (url.includes("CVER=22")) {
+          return new Response(`[["c","sid-det-${xmlhttpRounds}"]]`, {
+            status: 200,
+            headers: { "x-http-session-id": `gsid-det-${xmlhttpRounds}` },
+          });
+        }
+        if (url.includes("TYPE=xmlhttp")) {
+          xmlhttpRounds += 1;
+          // WebChannel closes with empty text at ~14.7m transport limit while backend task keeps running.
+          return xmlhttpAnswerResponse("c_det12345", "r_det1", "rc_det1", "");
+        }
+        if (url.includes("rpcids=hNvQHb")) {
+          hNvQHbCalls += 1;
+          // First poll: backend still running (no text yet). Second poll: final answer committed!
+          const replyText = hNvQHbCalls >= 2 ? "Backend finished all edits after WebChannel close." : "";
+          const inner = JSON.stringify([
+            [
+              [
+                ["c_det12345", "r_det1"],
+                null,
+                null,
+                [[["rc_det1", replyText ? [replyText] : []]]],
+              ],
+            ],
+          ]);
+          const envelope = `)]}'\n\n${JSON.stringify([["wrb.fr", "hNvQHb", inner, null, null, null, "generic"]])}\n`;
+          return new Response(envelope, { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const cfg = defaultConfig();
+      cfg.telemetry.capture_usage_on_session_start = false;
+      cfg.telemetry.capture_usage_on_session_end = false;
+      const client = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: fakeFetch });
+      const bootstrap = makeFakeBootstrap();
+      const pool = new GeminiHttpPool([account], client, bootstrap, cfg.gemini_http);
+      const driver = new GeminiHttpDriver(client, bootstrap, pool, cfg, undefined, {
+        detachedPollIntervalMs: 10,
+        detachedMcpQuiesceMs: 200,
+        connectorCachePath: join(dir, "connector-cache.json"),
+        taskStateCachePath: join(dir, "task-state.json"),
+        botGuardSolver: { getToken: async () => ({ response: "bg-tok", salt: "salt" }) },
+      });
+
+      const session = await SessionContext.create({
+        cwd: dir,
+        modelId: "gemini-task-pro-pool",
+        config: cfg,
+      });
+      session.beginTurn("long detached task");
+      // Simulate an active MCP tool call running right as WebChannel closes
+      session.onToolStart({ toolCallId: "tc-det", toolName: "edit", args: { path: "a.ts" } });
+      setTimeout(() => {
+        session.onToolEvent({
+          toolCallId: "tc-det",
+          toolName: "edit",
+          target: "pi_sdk",
+          args: { path: "a.ts" },
+          argTokens: 10,
+          resultTokens: 5,
+          resultText: "ok",
+          isError: false,
+          durationMs: 15,
+        });
+      }, 15);
+
+      const streamed: string[] = [];
+      const notices: string[] = [];
+      const res = await driver.runTurn({
+        session,
+        promptText: "long detached task",
+        onChunk: (c) => streamed.push(c),
+        onNotice: (n) => notices.push(typeof n === "string" ? n : n.title),
+        signal: new AbortController().signal,
+      });
+
+      expect(res.status).toBe("ok");
+      expect(res.text).toBe("Backend finished all edits after WebChannel close.");
+      expect(streamed.join("")).toBe("Backend finished all edits after WebChannel close.");
+      // Crucial: ZERO extra processSession rounds sent!
+      expect(xmlhttpRounds).toBe(1);
+      expect(hNvQHbCalls).toBeGreaterThanOrEqual(2);
+      expect(notices.some((n) => n.includes("keeping MCP active and watching for completion"))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

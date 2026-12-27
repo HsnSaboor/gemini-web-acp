@@ -26,6 +26,7 @@ export interface ChannelFrameResult {
   records: ChannelRecord[];
   rest: string;
   done: boolean;
+  transportClose?: boolean;
 }
 
 function randomInt(max: number): number {
@@ -104,7 +105,13 @@ export function parseChannelStatus(status: unknown): ChannelRecord {
   return { kind: "status_error", error: `processSession upstream status: ${JSON.stringify(status)}` };
 }
 
-export function parseChannelContent(content: unknown): { records: ChannelRecord[]; done: boolean } {
+export type ChannelCloseReason = "none" | "committed" | "end_frame" | "transport_close" | "aborted";
+
+export function parseChannelContent(content: unknown): {
+  records: ChannelRecord[];
+  done: boolean;
+  transportClose?: boolean;
+} {
   if (content && typeof content === "object" && !Array.isArray(content)) {
     const envelope = content as Record<string, unknown>;
     if (envelope.__sm__ && typeof envelope.__sm__ === "object") {
@@ -116,7 +123,7 @@ export function parseChannelContent(content: unknown): { records: ChannelRecord[
   if (!Array.isArray(content)) return { records: [], done: false };
   const tag = content[0];
   if (tag === "noop") return { records: [], done: false };
-  if (tag === "close") return { records: [], done: true };
+  if (tag === "close") return { records: [], done: true, transportClose: true };
   const message = tag;
   if (
     Array.isArray(message) &&
@@ -151,6 +158,7 @@ export function drainChannelFrames(buffer: string): ChannelFrameResult {
   const items: Array<{ id: number; content: unknown }> = [];
   const records: ChannelRecord[] = [];
   let done = false;
+  let transportClose = false;
   while (pos < len) {
     while (pos < len) {
       const code = buffer.charCodeAt(pos);
@@ -251,9 +259,10 @@ export function drainChannelFrames(buffer: string): ChannelFrameResult {
       if (Number.isFinite(id)) items.push({ id, content: rawItem[1] });
       if (parsed.records.length > 0) records.push(...parsed.records);
       if (parsed.done) done = true;
+      if (parsed.transportClose) transportClose = true;
     }
   }
-  return { items, records, rest: pos > 0 ? buffer.slice(pos) : buffer, done };
+  return { items, records, rest: pos > 0 ? buffer.slice(pos) : buffer, done, transportClose };
 }
 
 export function parseChannelFrameItems(buffer: string): {
@@ -261,6 +270,7 @@ export function parseChannelFrameItems(buffer: string): {
   items: Array<{ id: number; content: unknown }>;
   rest: string;
   done: boolean;
+  transportClose?: boolean;
 } {
   return drainChannelFrames(buffer);
 }
@@ -272,6 +282,11 @@ export class ProcessSessionChannel {
   private ofs = 0;
   private aid = 0;
   private ended = false;
+  private closeReason: ChannelCloseReason = "none";
+
+  getCloseReason(): ChannelCloseReason {
+    return this.closeReason;
+  }
 
   constructor(
     private readonly client: GeminiHttpClient,
@@ -557,13 +572,24 @@ export class ProcessSessionChannel {
           for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
           for (const record of parsed.records) {
             const keepReading = await onRecord(record);
-            if (keepReading === false) return;
+            if (keepReading === false) {
+              this.closeReason = "aborted";
+              return;
+            }
             if (record.kind === "payload") {
               const token = jspbString(record.payload, 25);
-              if (token === CHANNEL_COMMITTED) await this.end(signal);
+              if (token === CHANNEL_COMMITTED) {
+                this.closeReason = "committed";
+                await this.end(signal);
+              }
             }
           }
-          if (parsed.done) return;
+          if (parsed.done) {
+            if (this.closeReason === "none") {
+              this.closeReason = parsed.transportClose ? "transport_close" : "end_frame";
+            }
+            return;
+          }
         }
         buffer += decoder.decode();
         if (buffer.trim()) {
@@ -575,13 +601,24 @@ export class ProcessSessionChannel {
           for (const item of parsed.items) this.aid = Math.max(this.aid, item.id);
           for (const record of parsed.records) {
             const keepReading = await onRecord(record);
-            if (keepReading === false) return;
+            if (keepReading === false) {
+              this.closeReason = "aborted";
+              return;
+            }
             if (record.kind === "payload") {
               const token = jspbString(record.payload, 25);
-              if (token === CHANNEL_COMMITTED) await this.end(signal);
+              if (token === CHANNEL_COMMITTED) {
+                this.closeReason = "committed";
+                await this.end(signal);
+              }
             }
           }
-          if (parsed.done) return;
+          if (parsed.done) {
+            if (this.closeReason === "none") {
+              this.closeReason = parsed.transportClose ? "transport_close" : "end_frame";
+            }
+            return;
+          }
         }
       } catch (err) {
         if (signal?.aborted) {

@@ -40,7 +40,13 @@ import {
 } from "./custom-mcp.ts";
 import { newPerfTrace, perfLog } from "../perf.ts";
 import type { CachedAccountQuota, GeminiHttpPool } from "./pool.ts";
-import { buildModelExtensionHeader, CLIENT_ID, isTransientSocketError, patchCalibratedModelHeader } from "./rpc.ts";
+import {
+  buildModelExtensionHeader,
+  CLIENT_ID,
+  fetchConversationLatestTurn,
+  isTransientSocketError,
+  patchCalibratedModelHeader,
+} from "./rpc.ts";
 import { getBotGuardSolver, type BotGuardSolver } from "./botguard.ts";
 import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "./markdown.ts";
 import { attachmentPayload, isUploadAuthError, uploadBuffer, uploadPath, type UploadedAttachment } from "./upload.ts";
@@ -478,6 +484,8 @@ export interface ChannelTimeoutOptions {
   requestTimeoutMs?: number;
   retry1061DelayMs?: number;
   maxAutoContinuations?: number;
+  detachedPollIntervalMs?: number;
+  detachedMcpQuiesceMs?: number;
   connectorCachePath?: string;
   taskStateCachePath?: string;
   botGuardSolver?: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm" | "prefetchToken">>;
@@ -2571,20 +2579,126 @@ export class GeminiHttpDriver implements PromptExecutor {
     const initialRelayResult = await runVisualRelays();
     if (initialRelayResult) return initialRelayResult;
 
-    // Google's DevMode processSession backend enforces a ~15-minute (~880-912s) server-side
-    // execution cap per round, closing the WebChannel cleanly with empty answer text mid-task.
-    // Automatically continue seamlessly on the same conversation cursor so multi-hour autonomous
-    // tasks never strand the user with a silent blank completion. Default cap of 24 rounds (~6h)
-    // paired with a 2-round no-progress circuit breaker stops genuinely stuck sessions fast.
-    const maxAutoContinuations = this.channelOptions.maxAutoContinuations ?? 24;
+    // Google's WebChannel transport (`processSession` SID) closes after ~14.7m (~880s)
+    // with `["close"]` even while the Gemini Task backend keeps executing MCP tools
+    // asynchronously on Google's servers.
+    //
+    // Root-cause fix:
+    // 1. NEVER end the turn (and reject live MCP calls) while Gemini is still invoking tools.
+    //    Keep the MCP session active, wait for tool activity to quiesce, and poll `hNvQHb`
+    //    to recover the completed final answer directly from Google's backend.
+    // 2. Only if the backend task truly stops without writing a final reply do we send an
+    //    automatic continuation prompt on the same cursor — with no arbitrary round cap
+    //    (Infinity by default) and a 2-round no-progress circuit breaker.
+    const preTurnRid = cursor?.rid || null;
+    const preTurnRcid = cursor?.rcid || null;
+    const detachedPollIntervalMs = this.channelOptions.detachedPollIntervalMs ?? 5_000;
+    const detachedMcpQuiesceMs = this.channelOptions.detachedMcpQuiesceMs ?? 60_000;
+
+    const tryRecoverFromConversationRead = async (
+      roundBaselineRid: string | null,
+      roundBaselineRcid: string | null,
+    ): Promise<boolean> => {
+      if (!latestCursor?.cid) return false;
+      const latest = await fetchConversationLatestTurn({
+        client: this.client,
+        bootstrap: this.bootstrap,
+        account,
+        cid: latestCursor.cid,
+        wiz,
+      });
+      if (!latest || !latest.text.trim()) return false;
+      const matchesCurrentRound =
+        (Boolean(latestCursor.rid) && latest.rid === latestCursor.rid && latest.rid !== roundBaselineRid) ||
+        (Boolean(latest.rid) &&
+          latest.rid !== roundBaselineRid &&
+          Boolean(latest.rcid) &&
+          latest.rcid !== roundBaselineRcid);
+      if (!matchesCurrentRound) return false;
+      latestCursor = {
+        cid: latest.cid || latestCursor.cid,
+        rid: latest.rid || latestCursor.rid,
+        rcid: latest.rcid || latestCursor.rcid,
+      };
+      const sanitized = sanitizeGeminiMarkdown(latest.text);
+      if (!sanitized.trim()) return false;
+      accumulatedText = sanitized;
+      params.onChunk(sanitized);
+      perfLog("turn_detached_recovered", {
+        session_id: session.sessionId,
+        account_id: account.id,
+        elapsed_ms: Math.round(performance.now() - turnStartedAt),
+        text_chars: sanitized.length,
+        mcp_calls: session.getMcpCallCount(),
+      });
+      logStderr(
+        "gemini-http",
+        `Recovered detached backend reply via hNvQHb on ${account.id} (${sanitized.length} chars, mcpCalls=${session.getMcpCallCount()})`,
+      );
+      return true;
+    };
+
+    const waitForDetachedBackendTask = async (
+      roundBaselineRid: string | null,
+      roundBaselineRcid: string | null,
+    ): Promise<void> => {
+      if (signal.aborted || accumulatedText.trim().length > 0 || !latestCursor?.cid) return;
+      // Quick immediate check in case the backend already committed the final text right as the WebChannel closed.
+      if (await tryRecoverFromConversationRead(roundBaselineRid, roundBaselineRcid)) return;
+
+      const isBackendStillCallingMcp = () => {
+        if (session.getInFlightToolCalls() > 0) return true;
+        const lastAt = session.getLastToolActivityAt();
+        return lastAt > 0 && Date.now() - lastAt < detachedMcpQuiesceMs;
+      };
+      if (!isBackendStillCallingMcp()) return;
+
+      const elapsedSec = Math.round((performance.now() - turnStartedAt) / 1000);
+      logStderr(
+        "gemini-http",
+        `WebChannel closed on ${account.id} after ${elapsedSec}s while MCP is active (inFlight=${session.getInFlightToolCalls()}, mcpCalls=${session.getMcpCallCount()}) — keeping MCP session alive and polling hNvQHb`,
+      );
+      perfLog("turn_detached_watch_start", {
+        session_id: session.sessionId,
+        account_id: account.id,
+        elapsed_ms: Math.round(performance.now() - turnStartedAt),
+        in_flight_tools: session.getInFlightToolCalls(),
+        mcp_calls: session.getMcpCallCount(),
+      });
+      params.onNotice({
+        severity: "info",
+        title: `Gemini Web stream closed after ${elapsedSec}s while task is still running — keeping MCP active and watching for completion...`,
+      });
+
+      while (!signal.aborted) {
+        const waited = await sleepWithAbort(detachedPollIntervalMs, signal);
+        if (!waited || signal.aborted) return;
+        if (await tryRecoverFromConversationRead(roundBaselineRid, roundBaselineRcid)) return;
+        if (!isBackendStillCallingMcp()) {
+          // One final read after MCP goes quiet before falling through to auto-continue.
+          await tryRecoverFromConversationRead(roundBaselineRid, roundBaselineRcid);
+          return;
+        }
+      }
+    };
+
+    const maxAutoContinuations = this.channelOptions.maxAutoContinuations ?? Number.POSITIVE_INFINITY;
     const maxConsecutiveIdleContinuations = 2;
     let autoContinuations = 0;
     let consecutiveIdleContinuations = 0;
     const hadActiveWork = () =>
       sawMcpActivity ||
       session.getMcpCallCount() > 0 ||
+      session.getInFlightToolCalls() > 0 ||
+      session.getLastToolActivityAt() > 0 ||
       (session.getRoundStep() ?? 0) > 0 ||
       performance.now() - turnStartedAt >= 300_000;
+
+    if (!signal.aborted && accumulatedText.trim().length === 0 && latestCursor?.cid && hadActiveWork()) {
+      await waitForDetachedBackendTask(preTurnRid, preTurnRcid);
+      const detachedRelayResult = await runVisualRelays();
+      if (detachedRelayResult) return detachedRelayResult;
+    }
 
     while (
       !signal.aborted &&
@@ -2597,26 +2711,31 @@ export class GeminiHttpDriver implements PromptExecutor {
       autoContinuations += 1;
       const mcpCallsBefore = session.getMcpCallCount();
       const roundStepBefore = session.getRoundStep() ?? 0;
+      const roundBaselineRid = latestCursor?.rid || null;
+      const roundBaselineRcid = latestCursor?.rcid || null;
       const elapsedSec = Math.round((performance.now() - turnStartedAt) / 1000);
+      const attemptLabel = Number.isFinite(maxAutoContinuations)
+        ? `${autoContinuations}/${maxAutoContinuations}`
+        : `#${autoContinuations}`;
       logStderr(
         "gemini-http",
-        `Empty-text server cutoff on ${account.id} after ${elapsedSec}s (mcpCalls=${mcpCallsBefore}, roundStep=${roundStepBefore}) — auto-continuing (${autoContinuations}/${maxAutoContinuations})`,
+        `Empty-text stream end on ${account.id} after ${elapsedSec}s (mcpCalls=${mcpCallsBefore}, roundStep=${roundStepBefore}) — auto-continuing (${attemptLabel})`,
       );
       perfLog("turn_auto_continue", {
         session_id: session.sessionId,
         account_id: account.id,
         attempt: autoContinuations,
-        max_attempts: maxAutoContinuations,
+        max_attempts: Number.isFinite(maxAutoContinuations) ? maxAutoContinuations : null,
         elapsed_ms: Math.round(performance.now() - turnStartedAt),
         mcp_calls: mcpCallsBefore,
       });
       params.onNotice({
         severity: "info",
-        title: `Gemini Web hit server round limit after ${elapsedSec}s — auto-continuing (${autoContinuations}/${maxAutoContinuations})...`,
+        title: `Gemini Web stream ended after ${elapsedSec}s without a final reply — auto-continuing (${attemptLabel})...`,
       });
       let continuePrompt =
         `[acp_session_id=${session.sessionId}]\n\n` +
-        `Your previous Gemini Web execution window ended automatically before you finished or sent your final reply. ` +
+        `Your previous Gemini Web stream ended before you sent your final reply. ` +
         `Continue seamlessly from your last completed step without repeating finished work, complete all remaining tasks, and provide your final response.`;
       if (customApp) {
         continuePrompt = customMcpPromptPrefix(customApp.name, continuePrompt);
@@ -2629,10 +2748,18 @@ export class GeminiHttpDriver implements PromptExecutor {
       });
       if (contFailure) {
         drainAndUnlinkToolImages();
-        return { ...contFailure, nonRetryable: true };
+        const canFailover =
+          accumulatedText.trim().length === 0 &&
+          (contFailure.status === "rate_limited" || contFailure.status === "downgraded");
+        return { ...contFailure, nonRetryable: !canFailover };
       }
       const contRelayResult = await runVisualRelays();
       if (contRelayResult) return contRelayResult;
+      if (!signal.aborted && accumulatedText.trim().length === 0 && latestCursor?.cid) {
+        await waitForDetachedBackendTask(roundBaselineRid, roundBaselineRcid);
+        const postDetachedRelay = await runVisualRelays();
+        if (postDetachedRelay) return postDetachedRelay;
+      }
       const madeProgress =
         accumulatedText.trim().length > 0 ||
         session.getMcpCallCount() > mcpCallsBefore ||
@@ -2652,7 +2779,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         consecutiveIdleContinuations >= maxConsecutiveIdleContinuations
           ? `${consecutiveIdleContinuations} consecutive auto-continuations made no progress`
           : `${autoContinuations} auto-continuations reached limit`;
-      const msg = `Gemini Web ended without a final reply (${reason}, server ~15m round limit). Send "continue" to resume.`;
+      const msg = `Gemini Web ended without a final reply (${reason}). Send "continue" to resume.`;
       params.onNotice({ severity: "warning", title: msg });
       drainAndUnlinkToolImages();
       return {
