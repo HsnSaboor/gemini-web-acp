@@ -458,7 +458,10 @@ interface ActiveRoundHandle {
   account: AccountEntry;
   channel: ProcessSessionChannel;
   getCursor: () => ConversationCursor | null;
-  cancelSent: boolean;
+  startRid: string | null;
+  cancelSentForRid: string | null;
+  channelClosed: boolean;
+  isCancelled: boolean;
 }
 
 export class GeminiHttpDriver implements PromptExecutor {
@@ -656,24 +659,31 @@ export class GeminiHttpDriver implements PromptExecutor {
   }
 
   private async sendServerCancel(handle: ActiveRoundHandle): Promise<void> {
-    if (handle.cancelSent) return;
-    handle.cancelSent = true;
+    handle.isCancelled = true;
     const cursor = handle.getCursor();
-    const tasks: Array<Promise<unknown>> = [handle.channel.end(), handle.channel.terminate()];
-    if (cursor?.cid && cursor.rid) {
+    const tasks: Array<Promise<unknown>> = [];
+    if (!handle.channelClosed) {
+      handle.channelClosed = true;
+      tasks.push(handle.channel.end(), handle.channel.terminate());
+    }
+    const freshRid =
+      cursor?.cid && cursor.rid && cursor.rid !== handle.startRid ? cursor.rid : null;
+    if (freshRid && handle.cancelSentForRid !== freshRid) {
+      handle.cancelSentForRid = freshRid;
       tasks.unshift(
         cancelGeneration({
           client: this.client,
           bootstrap: this.bootstrap,
           account: handle.account,
-          cid: cursor.cid,
-          rid: cursor.rid,
-          controlToken: cursor.controlToken,
+          cid: cursor!.cid,
+          rid: freshRid,
+          controlToken: cursor?.controlToken,
         }).catch((err) => {
           logStderr("gemini-http", `cancelGeneration (NkpXw) failed on ${handle.account.id}: ${String(err)}`);
         }),
       );
     }
+    if (tasks.length === 0) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       await Promise.race([
@@ -1424,7 +1434,10 @@ export class GeminiHttpDriver implements PromptExecutor {
         account,
         channel,
         getCursor: () => roundCursor,
-        cancelSent: false,
+        startRid: roundOpts.startCursor?.rid || null,
+        cancelSentForRid: null,
+        channelClosed: false,
+        isCancelled: false,
       };
       let roundModelHash: string | null = null;
       let roundModelName: string | null = null;
@@ -1498,6 +1511,15 @@ export class GeminiHttpDriver implements PromptExecutor {
             rcid: frame.rcid ?? roundCursor?.rcid ?? "",
             controlToken: roundCursor?.controlToken,
           };
+        }
+        if (
+          (signal.aborted || activeHandle.isCancelled) &&
+          roundCursor?.cid &&
+          roundCursor.rid &&
+          roundCursor.rid !== activeHandle.startRid &&
+          activeHandle.cancelSentForRid !== roundCursor.rid
+        ) {
+          void this.sendServerCancel(activeHandle);
         }
         if (
           !limitNotice &&
@@ -1734,7 +1756,8 @@ export class GeminiHttpDriver implements PromptExecutor {
         if (this.activeRounds.get(session.sessionId) === activeHandle) {
           this.activeRounds.delete(session.sessionId);
         }
-        if (channelOpened && !receivedCleanClose && !activeHandle.cancelSent) {
+        if (channelOpened && !receivedCleanClose && !activeHandle.channelClosed) {
+          activeHandle.channelClosed = true;
           await channel.terminate().catch(() => {});
         }
       }
