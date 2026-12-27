@@ -1479,7 +1479,7 @@ describe("streamable HTTP MCP server (2026-07-28 + 2025-11-25)", () => {
       expect(secondShot.result.content.some((b) => b.type === "image")).toBe(false);
       expect(secondShot.result.content.length).toBeGreaterThan(0);
       expect(secondShot.result.content[0]?.text).toContain("omitted");
-      expect(secondShot.result.content[0]?.text).toContain("4-image-per-turn");
+      expect(secondShot.result.content[0]?.text).toContain("10-image-per-turn");
     } finally {
       hub.stop();
     }

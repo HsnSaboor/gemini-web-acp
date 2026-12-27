@@ -293,7 +293,7 @@ function stageResultImages(
     } else {
       notices.push({
         type: "text",
-        text: `[gemini-web-acp: ${skipped} image(s) from '${toolName}' were omitted because they were already queued this turn, exceeded the 4-image-per-turn visual relay limit, or failed to stage.]`,
+        text: `[gemini-web-acp: ${skipped} image(s) from '${toolName}' were omitted because they were already queued this turn, exceeded the 10-image-per-turn visual relay limit, or failed to stage.]`,
       });
     }
   }

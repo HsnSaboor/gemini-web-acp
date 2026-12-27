@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionContext } from "../src/acp/session.ts";
 import { defaultAccounts, defaultConfig, resolveModelSpec } from "../src/config.ts";
-import { BootstrapCache, detectAuthRedirect, parseWizGlobalData } from "../src/gemini-http/bootstrap.ts";
+import { BootstrapCache, detectAuthRedirect, parseWizGlobalData, WizParseError } from "../src/gemini-http/bootstrap.ts";
 import { BotGuardSolver } from "../src/gemini-http/botguard.ts";
 import { loadCalibration, parseCurlCommand, saveCalibration } from "../src/gemini-http/calibrate.ts";
 import {
@@ -2075,7 +2075,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     }
   });
 
-  test("Bard error 1061 retries once on same account and fails over cleanly on repeated 1061 without corrupting cursor", async () => {
+  test("Bard error 1061 retries twice on same account and fails over cleanly on repeated 1061 without corrupting cursor", async () => {
     const dir = mkdtempSync(join(tmpdir(), "gwa-1061-"));
     const wizHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"tok1061","cfb2h":"boq_1","FdrFJe":"111","TuX5cc":"en","d2zJAe":"AIzaSyTestKey123456789012345678901234","PI9WOb":"CAMS_test_server_token_1234567890"};</script></html>`;
     const makeFrame = (content: unknown) => {
@@ -2191,7 +2191,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(res2.status).toBe("ok");
       expect(res2.accountId).toBe("alsaboor1-pro");
       expect(res2.text).toBe("Rotated to account 2");
-      expect(a1Polls).toBe(2);
+      expect(a1Polls).toBe(3);
       expect(a2Polls).toBe(1);
       // Account 1 cursor was NOT corrupted by 1061.
       expect(session2.getSlot("mualim-pro", "chat")?.cursorRid).toBe("r_keep");
@@ -4793,6 +4793,49 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       expect(existsSync(img)).toBe(false);
       expect(pool.isCooledDown(res.accountId)).toBe(false);
       driver.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("retries transient HTTP-200 WIZ parse shells and distinguishes them from auth expiry", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-wiz-retry-"));
+    const validHtml = `<html><script>window.WIZ_global_data = {"SNlM0e":"tok_retry","cfb2h":"boq_1","FdrFJe":"111","TuX5cc":"en"};</script></html>`;
+    try {
+      let appCalls = 0;
+      const client = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url) => {
+          if (url.includes("/app")) {
+            appCalls += 1;
+            return new Response(appCalls === 1 ? "<html><body>temporary shell</body></html>" : validHtml, { status: 200 });
+          }
+          return new Response("", { status: 200 });
+        },
+      });
+      client.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      const bootstrap = new BootstrapCache(client);
+      const wiz = await bootstrap.get({ id: "mualim-pro", profile: "pro", user_index: 2 } as any, true);
+      expect(wiz.snlm0e).toBe("tok_retry");
+      expect(appCalls).toBe(2);
+
+      const alwaysBad = new GeminiHttpClient({
+        cookiesDir: dir,
+        fetchImpl: async (url) => {
+          if (url.includes("/app")) return new Response("<html><body>no tokens</body></html>", { status: 200 });
+          return new Response("", { status: 200 });
+        },
+      });
+      alwaysBad.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }]);
+      const badBootstrap = new BootstrapCache(alwaysBad);
+      let err: unknown = null;
+      try {
+        await badBootstrap.get({ id: "mualim-pro", profile: "pro", user_index: 2 } as any, true);
+      } catch (caught) {
+        err = caught;
+      }
+      expect(err).toBeInstanceOf(WizParseError);
+      expect((err as Error).name).toBe("WizParseError");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

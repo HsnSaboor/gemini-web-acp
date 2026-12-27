@@ -29,6 +29,17 @@ export class AuthExpiredError extends Error {
   }
 }
 
+/** Transient HTTP-200 app-shell response that lacked WIZ_global_data (not a proven signed-out state). */
+export class WizParseError extends Error {
+  constructor(
+    readonly accountId: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "WizParseError";
+  }
+}
+
 function extractQuotedKey(html: string, key: string): string | null {
   const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)+)"`);
   const m = re.exec(html);
@@ -224,17 +235,43 @@ export class BootstrapCache {
       return { res, html };
     };
 
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
     const tryRecoverPage = async (): Promise<{ res: Response; html: string; parsed: WizGlobalData | null }> => {
-      // 1. Reload cookies from disk (passive mode never calls RotateCookies so Ardia stays signed in).
-      try {
-        await this.client.rotateCookies(account.profile);
-      } catch {
-        // best effort
+      // 1. Transient HTTP-200 app shells (concurrent Google sessions / stale cookie races) are
+      //    common under multi-process ACP fan-out. Retry with fresh disk cookies before assuming auth expiry.
+      let next = { res, html };
+      let sawAuthRedirect = detectAuthRedirect(next.res.url || url, next.res.status, next.html);
+      let attemptedReload = false;
+      for (const delayMs of [150, 450]) {
+        if (sawAuthRedirect) break;
+        attemptedReload = true;
+        try {
+          // Passive mode only reloads cookies from disk; it never calls RotateCookies.
+          await this.client.rotateCookies(account.profile);
+        } catch {
+          // best effort
+        }
+        await sleep(delayMs);
+        next = await loadPage({ persistCookies: false });
+        sawAuthRedirect = detectAuthRedirect(next.res.url || url, next.res.status, next.html);
+        if (!sawAuthRedirect) {
+          const retryParsed = parseWizGlobalData(next.html, account.user_index);
+          if (retryParsed) return { ...next, parsed: retryParsed };
+        }
       }
-      let next = await loadPage();
-      if (!detectAuthRedirect(next.res.url || url, next.res.status, next.html)) {
-        const parsed = parseWizGlobalData(next.html, account.user_index);
-        if (parsed) return { ...next, parsed };
+      if (!attemptedReload) {
+        // Auth redirects skip the parse retry loop but still get one disk-cookie reload before Ardia.
+        try {
+          await this.client.rotateCookies(account.profile);
+        } catch {
+          // best effort
+        }
+        next = await loadPage({ persistCookies: false });
+        sawAuthRedirect = detectAuthRedirect(next.res.url || url, next.res.status, next.html);
+        if (!sawAuthRedirect) {
+          const retryParsed = parseWizGlobalData(next.html, account.user_index);
+          if (retryParsed) return { ...next, parsed: retryParsed };
+        }
       }
       // 2. Refresh the profile from the live Ardia browser session when cookies are stale/expired.
       //    Only run when ardiaProfile matches account.profile (or "*"), with a per-profile cooldown
@@ -299,7 +336,7 @@ export class BootstrapCache {
           `Google session expired for ${account.id} (/u/${account.user_index}). Run "gemini-web-acp import-cookies".`,
         );
       }
-      throw new AuthExpiredError(
+      throw new WizParseError(
         account.id,
         `Could not parse WIZ_global_data (SNlM0e/cfb2h) for ${account.id} (HTTP ${res.status}). Refresh cookies via "gemini-web-acp import-cookies".`,
       );

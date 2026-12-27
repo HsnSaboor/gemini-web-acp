@@ -16,7 +16,7 @@ import {
 } from "../config.ts";
 import type { TelemetryDB } from "../telemetry/db.ts";
 import { ArdiaFallbackDriver } from "../browser/ardia-fallback.ts";
-import { AuthExpiredError, type BootstrapCache, type WizGlobalData } from "./bootstrap.ts";
+import { AuthExpiredError, WizParseError, type BootstrapCache, type WizGlobalData } from "./bootstrap.ts";
 import { loadCalibration, type DevmodeCalibration } from "./calibrate.ts";
 import {
   CHANNEL_COMMITTED,
@@ -1038,10 +1038,12 @@ export class GeminiHttpDriver implements PromptExecutor {
       wiz = await this.bootstrap.get(account);
       mark("bootstrap");
     } catch (err) {
+      // Only a confirmed auth expiry earns the 10-minute pool cooldown. A transient HTTP-200
+      // app-shell parse failure must stay retryable on the next turn instead of freezing all accounts.
       if (err instanceof AuthExpiredError) {
         this.pool.markAuthFailed(account.id);
       }
-      const msg = err instanceof AuthExpiredError ? err.message : String(err);
+      const msg = err instanceof AuthExpiredError || err instanceof WizParseError ? err.message : String(err);
       return {
         text: msg,
         accountId: account.id,
@@ -2008,7 +2010,8 @@ export class GeminiHttpDriver implements PromptExecutor {
     let autoConfirmCount = 0;
     let authRetried = false;
     let expiredChatRetried = false;
-    let bard1061Retried = false;
+    let bard1061Retries = 0;
+    const MAX_BARD_1061_RETRIES = 2;
     let socketRetried = false;
     const runRoundWithAutoConfirm = async (roundOpts: {
       prompt: string;
@@ -2110,10 +2113,10 @@ export class GeminiHttpDriver implements PromptExecutor {
 
           // On Bard error 1061 (transient concurrent/rejected generation), retry once after a short backoff
           // on the same account without corrupting the session cursor; if retry fails, allow pool failover.
-          if (!bard1061Retried && !signal.aborted && !outcome.emittedAnswerText && /Bard error 1061/i.test(errStr)) {
-            bard1061Retried = true;
-            const delayMs = this.channelOptions.retry1061DelayMs ?? DEFAULT_RETRY_1061_DELAY_MS;
-            logStderr("gemini-http", `Bard error 1061 on ${account.id} — retrying once after ${delayMs}ms`);
+          if (bard1061Retries < MAX_BARD_1061_RETRIES && !signal.aborted && !outcome.emittedAnswerText && /Bard error 1061/i.test(errStr)) {
+            const delayMs = (this.channelOptions.retry1061DelayMs ?? DEFAULT_RETRY_1061_DELAY_MS) * (1 + bard1061Retries);
+            bard1061Retries += 1;
+            logStderr("gemini-http", `Bard error 1061 on ${account.id} — retry ${bard1061Retries}/${MAX_BARD_1061_RETRIES} after ${delayMs}ms`);
             const slept = await sleepWithAbort(delayMs, signal);
             if (!slept) {
               return withFollowUpFlag({
