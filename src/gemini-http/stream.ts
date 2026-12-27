@@ -400,8 +400,8 @@ export function buildProcessSessionInner(params: {
   const attachmentList = params.attachments?.length
     ? params.attachments.map(attachmentPayload)
     : null;
-  const promptInMessage = params.customApp ? params.prompt : "";
-  inner[0] = [promptInMessage, 0, null, attachmentList, null, null, 0];
+  // Live Gemini Web /u/X/devmode sends "" in inner[0][0] and delivers the prompt via req1 inputMessage.
+  inner[0] = ["", 0, null, attachmentList, null, null, 0];
   inner[1] = [params.language];
   // inner[3] -> field 4: BotGuard attestation response (base64 token).
   // inner[4] -> field 5: BotGuard salt/context id (32 hex chars).
@@ -428,10 +428,10 @@ export function buildProcessSessionInner(params: {
   inner[53] = 0;
   inner[59] = params.requestId;
   inner[61] = [];
-  inner[68] = 1;
+  inner[68] = 2;
   inner[79] = params.modelMode;
-  inner[80] = { low: 1, medium: 4, high: 2 }[params.thinkingLevel] ?? 2;
-  inner[91] = 0;
+  inner[80] = params.taskMode ? 1 : ({ low: 1, medium: 4, high: 2 }[params.thinkingLevel] ?? 2);
+  inner[91] = 1;
   inner[96] = 0;
   inner[98] = 1;
   return inner;
@@ -735,11 +735,13 @@ export class GeminiHttpDriver implements PromptExecutor {
   }
 
   private modelHeaderJson(account: AccountEntry, session: SessionContext, wiz: WizGlobalData): string {
+    const taskMode = session.interactionMode === "task";
     if (this.calibration?.modelHeaderName === "x-goog-ext-525001261-jspb" && this.calibration.modelHeaderValue) {
       const patched = patchCalibratedModelHeader(this.calibration.modelHeaderValue, {
         modelHash: this.modelHashFor(session),
         modelMode: this.modelModeFor(session),
         thinkingLevel: session.thinkingLevel,
+        taskMode,
       });
       if (patched) return JSON.stringify(patched);
     }
@@ -751,6 +753,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       buildLabel: wiz.cfb2h,
       modelMode: this.modelModeFor(session),
       clientId: CLIENT_ID,
+      taskMode,
     });
   }
 
@@ -1156,6 +1159,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         modelMode,
         thinkingLevel: session.thinkingLevel,
         requestId,
+        taskMode: session.interactionMode === "task",
         calibrationHeader,
         ...this.channelOptions,
       });
@@ -1357,6 +1361,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           modelMode,
           thinkingLevel: session.thinkingLevel,
           requestId,
+          taskMode,
           calibrationHeader,
           ...this.channelOptions,
         });
@@ -1601,7 +1606,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         this.activeRounds.set(session.sessionId, activeHandle);
         const configMessage = [
           [
-            [1, modelHash, wiz.hl || "en", requestId],
+            [1, modelHash, wiz.hl || "en", requestId, [1]],
             0,
             null,
             null,
@@ -2144,17 +2149,20 @@ export class GeminiHttpDriver implements PromptExecutor {
             continue;
           }
 
-          // On Bard error 1061 (transient concurrent/rejected generation, or inner[49]=40 rejection):
-          // retry 1 falls back inner[49] to 0 (no_hang_slot_fallback) on taskMode;
-          // retry 2 refreshes WIZ tokens before trying again. Never corrupt the session cursor.
+          // On Bard error 1061 (typically stale __Secure-1PSIDTS rotated by Ardia, or inner[49]=40 rejection):
+          // retry 1 syncs fresh cookies from Ardia + refreshes WIZ while staying in Task mode;
+          // retry 2 falls back inner[49] to 0 on taskMode as a last resort. Never corrupt the session cursor.
           if (bard1061Retries < MAX_BARD_1061_RETRIES && !signal.aborted && !outcome.emittedAnswerText && /Bard error 1061/i.test(errStr)) {
             const delayMs = (this.channelOptions.retry1061DelayMs ?? DEFAULT_RETRY_1061_DELAY_MS) * (1 + bard1061Retries);
             bard1061Retries += 1;
-            const useSlotFallback = taskMode && bard1061Retries === 1 && currentOpts.inner49Override !== 0;
-            if (useSlotFallback) {
-              currentOpts = { ...currentOpts, inner49Override: 0 };
-            }
-            if (bard1061Retries === 2) {
+            let syncedCookies = false;
+            if (bard1061Retries === 1) {
+              try {
+                const rot = await this.client.rotateCookies(account.profile, { syncArdia: true });
+                syncedCookies = rot.updated > 0;
+              } catch {
+                // Best effort; WIZ refresh below still runs.
+              }
               try {
                 this.bootstrap.invalidate(account);
                 wiz = await this.bootstrap.get(account, true);
@@ -2162,9 +2170,13 @@ export class GeminiHttpDriver implements PromptExecutor {
                 // Keep existing wiz and let the retry proceed or fail over.
               }
             }
+            const useSlotFallback = taskMode && bard1061Retries === 2 && currentOpts.inner49Override !== 0;
+            if (useSlotFallback) {
+              currentOpts = { ...currentOpts, inner49Override: 0 };
+            }
             logStderr(
               "gemini-http",
-              `Bard error 1061 on ${account.id} — retry ${bard1061Retries}/${MAX_BARD_1061_RETRIES} after ${delayMs}ms${useSlotFallback ? " (inner[49]=0 fallback)" : bard1061Retries === 2 ? " (refreshed WIZ)" : ""}`,
+              `Bard error 1061 on ${account.id} — retry ${bard1061Retries}/${MAX_BARD_1061_RETRIES} after ${delayMs}ms${bard1061Retries === 1 ? (syncedCookies ? " (synced Ardia cookies + refreshed WIZ)" : " (refreshed WIZ)") : useSlotFallback ? " (inner[49]=0 fallback)" : ""}`,
             );
             const slept = await sleepWithAbort(delayMs, signal);
             if (!slept) {

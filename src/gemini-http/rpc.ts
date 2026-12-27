@@ -65,7 +65,7 @@ const CLIENT_FEATURES = [4, 33, 22, 5, 6, 8, 16, 19, 20, 38, 41, 43, 52];
 
 export function patchCalibratedModelHeader(
   rawHeaderJson: string,
-  params: { modelHash: string; modelMode: number; thinkingLevel: ThinkingLevel },
+  params: { modelHash: string; modelMode: number; thinkingLevel: ThinkingLevel; taskMode?: boolean },
 ): unknown[] | null {
   try {
     const parsed = JSON.parse(rawHeaderJson) as unknown;
@@ -74,7 +74,7 @@ export function patchCalibratedModelHeader(
     while (patched.length <= 15) patched.push(null);
     patched[4] = params.modelHash;
     patched[14] = params.modelMode;
-    patched[15] = THINKING_LEVEL_SLOT[params.thinkingLevel] ?? 2;
+    patched[15] = params.taskMode ? 1 : (THINKING_LEVEL_SLOT[params.thinkingLevel] ?? 2);
     return patched;
   } catch {
     return null;
@@ -90,12 +90,13 @@ export function buildModelExtensionHeader(params: {
   modelMode?: number | null;
   timezone?: string;
   clientId?: string | null;
+  taskMode?: boolean;
 }): string {
   const tz = params.timezone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   const nowMs = Date.now();
   const sec = Math.floor(nowMs / 1000);
   const nanos = (nowMs % 1000) * 1_000_000;
-  const timing: unknown[] = [null, [sec, nanos], tz];
+  const timing: unknown[] = [[], [sec, nanos], tz];
   const header: unknown[] = [
     1,
     null,
@@ -112,14 +113,15 @@ export function buildModelExtensionHeader(params: {
     null,
     null,
     params.modelMode ?? null,
-    THINKING_LEVEL_SLOT[params.thinkingLevel] ?? 2,
+    params.taskMode ? 1 : (THINKING_LEVEL_SLOT[params.thinkingLevel] ?? 2),
     params.clientId ?? CLIENT_ID,
-    params.buildLabel ? [params.buildLabel] : null,
+    params.buildLabel ? [params.buildLabel, null, null, null, [3]] : null,
     null,
     timing,
   ];
   while (header.length < 27) header.push(null);
   header.push(tz);
+  header.push([1]);
   return JSON.stringify(header);
 }
 
@@ -340,10 +342,23 @@ export function isTransientSocketError(err: unknown): boolean {
     typeof err === "object" && err !== null && "code" in err && typeof (err as { code?: unknown }).code === "string"
       ? (err as { code: string }).code
       : "";
-  if (code === "ECONNRESET" || code === "EPIPE" || code === "ETIMEDOUT") return true;
+  if (
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ETIMEDOUT" ||
+    code === "EAI_AGAIN" ||
+    code === "ENOTFOUND" ||
+    code === "ECONNREFUSED" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH"
+  ) {
+    return true;
+  }
   const msg = err instanceof Error ? err.message : String(err);
   if (/\babort(?:ed)?\b/i.test(msg)) return false;
-  return /ECONNRESET|EPIPE|ETIMEDOUT|socket hang up|socket connection was closed|fetch failed/i.test(msg);
+  return /ECONNRESET|EPIPE|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|getaddrinfo|socket hang up|socket connection was closed|fetch failed/i.test(
+    msg,
+  );
 }
 
 let reqIdCounter = Math.floor(100_000 + Math.random() * 800_000);

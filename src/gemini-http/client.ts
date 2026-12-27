@@ -26,7 +26,7 @@ export interface RotateCookiesResult {
   updated: number;
   status: number;
   nextIntervalSec?: number;
-  skipped?: "passive_mode" | "passive_mode_reloaded" | "locked_by_peer" | "recently_rotated";
+  skipped?: "passive_mode" | "passive_mode_reloaded" | "passive_mode_ardia_synced" | "locked_by_peer" | "recently_rotated";
 }
 
 // Never evict core or rotating Google session cookies due to a transient error/redirect Set-Cookie header.
@@ -284,9 +284,11 @@ export class GeminiHttpClient {
   private readonly cookieSourcePaths = new Map<string, string>();
   private readonly cookieFileMtimes = new Map<string, number>();
   private readonly lastRotatedAtByProfile = new Map<string, number>();
+  private readonly lastArdiaSyncAtByProfile = new Map<string, number>();
   private readonly cookiesDir: string;
   private readonly fetchImpl: HttpFetchLike;
   private readonly nowImpl: () => number;
+  private readonly exportArdiaCookiesImpl?: () => Promise<StoredCookie[]>;
   readonly cookieRotationMode: CookieRotationMode;
   private keepaliveTimer: ReturnType<typeof setTimeout> | null = null;
   private keepaliveGeneration = 0;
@@ -296,10 +298,12 @@ export class GeminiHttpClient {
     fetchImpl?: HttpFetchLike;
     cookieRotationMode?: CookieRotationMode;
     nowImpl?: () => number;
+    exportArdiaCookies?: () => Promise<StoredCookie[]>;
   }) {
     this.cookiesDir = opts?.cookiesDir ?? COOKIES_DIR;
     this.fetchImpl = opts?.fetchImpl ?? ((url, init) => fetch(url, init));
     this.nowImpl = opts?.nowImpl ?? (() => Date.now());
+    this.exportArdiaCookiesImpl = opts?.exportArdiaCookies;
     this.cookieRotationMode = opts?.cookieRotationMode === "active" ? "active" : "passive";
   }
 
@@ -637,20 +641,98 @@ export class GeminiHttpClient {
     }
   }
 
-  async rotateCookies(
-    profile: string,
-    opts?: { forceActive?: boolean; minIntervalSec?: number },
-  ): Promise<RotateCookiesResult> {
-    const allowUnsafe = process.env.GEMINI_ACP_ALLOW_UNSAFE_ROTATE_COOKIES === "1";
+  private isArdiaPresent(): boolean {
+    if (this.exportArdiaCookiesImpl) return true;
     const ardiaControlPath =
       process.env.ARDIA_CONTROL_JSON ?? join(homedir(), ".config", "ardia", "ArdiaControl.json");
-    const ardiaPresent = existsSync(ardiaControlPath);
+    return existsSync(ardiaControlPath);
+  }
+
+  /**
+   * Pull fresh rotated session cookies (e.g. __Secure-1PSIDTS / __Secure-3PSIDTS / __Secure-1PSIDCC)
+   * from a running Ardia browser without calling accounts.google.com/RotateCookies.
+   * Only persists when the Ardia cookies match the profile's existing SID/__Secure-1PSID session
+   * (or when the profile has no session yet) and at least one key token actually changed.
+   */
+  async syncCookiesFromArdia(
+    profile: string,
+    opts?: { force?: boolean; minCooldownMs?: number },
+  ): Promise<boolean> {
+    if (!this.isArdiaPresent()) return false;
+    // Avoid shelling out to live Ardia in isolated temp-dir unit tests unless explicitly injected.
+    if (!this.exportArdiaCookiesImpl && this.cookiesDir !== COOKIES_DIR) return false;
+    const nowMs = this.nowImpl();
+    const cooldownMs = opts?.minCooldownMs ?? (opts?.force ? 3_000 : 15_000);
+    const lastSync = this.lastArdiaSyncAtByProfile.get(profile) ?? 0;
+    if (cooldownMs > 0 && nowMs - lastSync < cooldownMs) return false;
+    this.lastArdiaSyncAtByProfile.set(profile, nowMs);
+
+    try {
+      const fresh = this.exportArdiaCookiesImpl
+        ? await this.exportArdiaCookiesImpl()
+        : await (await import("../browser/ardia-fallback.ts")).exportArdiaCookies();
+      if (!fresh || fresh.length === 0) return false;
+      const freshPsid =
+        fresh.find((c) => c.name === "__Secure-1PSID" && c.value)?.value ??
+        fresh.find((c) => c.name === "SID" && c.value)?.value ??
+        "";
+      if (!freshPsid) return false;
+
+      const current = this.loadProfileCookies(profile);
+      const currentPsid =
+        current.find((c) => c.name === "__Secure-1PSID" && c.value)?.value ??
+        current.find((c) => c.name === "SID" && c.value)?.value ??
+        "";
+      // Never overwrite a different Google session/profile with Ardia's active browser cookies.
+      if (currentPsid && currentPsid !== freshPsid) return false;
+
+      const trackedNames = [
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+        "SIDCC",
+        "OSID",
+        "__Secure-OSID",
+      ];
+      const changed =
+        current.length === 0 ||
+        trackedNames.some((name) => {
+          const curVal = current.find((c) => c.name === name && c.domain.includes("google.com"))?.value ?? "";
+          const newVal = fresh.find((c) => c.name === name && c.domain.includes("google.com"))?.value ?? "";
+          return Boolean(newVal) && newVal !== curVal;
+        });
+      if (!changed) return false;
+
+      const lockPath = this.acquireCookieMergeLock(profile);
+      try {
+        this.setProfileCookies(profile, fresh, true);
+      } finally {
+        if (lockPath) this.releaseRotateLock(lockPath);
+      }
+      logStderr("gemini-http", `Synced rotated cookies from Ardia for profile "${profile}"`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async rotateCookies(
+    profile: string,
+    opts?: { forceActive?: boolean; minIntervalSec?: number; syncArdia?: boolean },
+  ): Promise<RotateCookiesResult> {
+    const allowUnsafe = process.env.GEMINI_ACP_ALLOW_UNSAFE_ROTATE_COOKIES === "1";
+    const ardiaPresent = this.isArdiaPresent();
     const wantsActive = this.cookieRotationMode === "active" || Boolean(opts?.forceActive);
     if (!wantsActive || (ardiaPresent && !allowUnsafe)) {
       // Passive mode (default & Ardia safety guard): never call accounts.google.com/RotateCookies
       // when Ardia is present because rotating __Secure-1PSIDTS behind an open browser triggers
       // Google's session-replay protection and signs out all Google accounts in that browser.
       const reloaded = this.reloadProfileCookiesFromDisk(profile);
+      let syncedFromArdia = false;
+      if (opts?.syncArdia && ardiaPresent) {
+        syncedFromArdia = await this.syncCookiesFromArdia(profile, { force: true });
+      }
       if (wantsActive && ardiaPresent && !allowUnsafe) {
         logStderr(
           "gemini-http",
@@ -659,9 +741,13 @@ export class GeminiHttpClient {
       }
       return {
         ok: true,
-        updated: reloaded ? 1 : 0,
+        updated: syncedFromArdia || reloaded ? 1 : 0,
         status: 200,
-        skipped: reloaded ? "passive_mode_reloaded" : "passive_mode",
+        skipped: syncedFromArdia
+          ? "passive_mode_ardia_synced"
+          : reloaded
+            ? "passive_mode_reloaded"
+            : "passive_mode",
       };
     }
 
@@ -750,14 +836,18 @@ export class GeminiHttpClient {
 
   startKeepalive(profiles: string[], intervalSec = 600): void {
     this.stopKeepalive();
-    if (this.cookieRotationMode !== "active") {
+    const passiveArdiaSync =
+      this.cookieRotationMode !== "active" &&
+      this.isArdiaPresent() &&
+      (Boolean(this.exportArdiaCookiesImpl) || this.cookiesDir === COOKIES_DIR);
+    if (this.cookieRotationMode !== "active" && !passiveArdiaSync) {
       return;
     }
     const unique = [...new Set(profiles)].filter(Boolean);
     if (unique.length === 0) return;
     const maxIntervalSec = Math.max(60, intervalSec, 1800);
     const clampSec = (sec: number) => Math.min(maxIntervalSec, Math.max(60, Math.trunc(sec)));
-    const defaultSec = clampSec(intervalSec);
+    const defaultSec = clampSec(passiveArdiaSync ? Math.min(intervalSec, 300) : intervalSec);
     const gen = this.keepaliveGeneration;
 
     const scheduleNext = (delaySec: number) => {
@@ -781,9 +871,13 @@ export class GeminiHttpClient {
         if (fp && rotatedFingerprints.has(fp)) continue;
         if (fp) rotatedFingerprints.add(fp);
         try {
-          const res = await this.rotateCookies(profile, { minIntervalSec: defaultSec });
-          if (typeof res.nextIntervalSec === "number" && Number.isFinite(res.nextIntervalSec)) {
-            minNextSec = minNextSec === null ? res.nextIntervalSec : Math.min(minNextSec, res.nextIntervalSec);
+          if (passiveArdiaSync) {
+            await this.syncCookiesFromArdia(profile);
+          } else {
+            const res = await this.rotateCookies(profile, { minIntervalSec: defaultSec });
+            if (typeof res.nextIntervalSec === "number" && Number.isFinite(res.nextIntervalSec)) {
+              minNextSec = minNextSec === null ? res.nextIntervalSec : Math.min(minNextSec, res.nextIntervalSec);
+            }
           }
         } catch (err) {
           logStderr("gemini-http", `RotateCookies failed for ${profile}: ${String(err)}`);

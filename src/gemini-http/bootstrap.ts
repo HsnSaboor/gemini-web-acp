@@ -281,7 +281,7 @@ export class BootstrapCache {
         Boolean(this.ardiaProfile) &&
         (this.ardiaProfile === "*" || this.ardiaProfile === account.profile);
       const lastImport = this.ardiaImportAt.get(account.profile) ?? 0;
-      if (ardiaAllowed && Date.now() - lastImport >= 60_000) {
+      if (ardiaAllowed && Date.now() - lastImport >= 10_000) {
         this.ardiaImportAt.set(account.profile, Date.now());
         try {
           const fresh = this.exportArdiaCookies

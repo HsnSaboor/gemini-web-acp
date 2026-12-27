@@ -377,9 +377,23 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
     ) as unknown[];
     expect(highHdr[4]).toBe("e6fa609c3fa255c0");
     expect(highHdr[11]).toBe(2);
-    expect(highHdr[15]).toBe(2); // High = 2
-    expect(highHdr[17]).toEqual(["boq_test"]);
+    expect(highHdr[15]).toBe(2); // High = 2 in chat mode
+    expect(highHdr[17]).toEqual(["boq_test", null, null, null, [3]]);
     expect(highHdr[27]).toBe("UTC");
+    expect(highHdr[28]).toEqual([1]);
+
+    const taskHdr = JSON.parse(
+      buildModelExtensionHeader({
+        modelHash: "e6fa609c3fa255c0",
+        thinkingLevel: "high",
+        tierCode: 2,
+        language: "en",
+        buildLabel: "boq_test",
+        timezone: "UTC",
+        taskMode: true,
+      }),
+    ) as unknown[];
+    expect(taskHdr[15]).toBe(1); // Task mode always sends Standard Task (1)
 
     const medHdr = JSON.parse(
       buildModelExtensionHeader({ modelHash: "e6fa609c3fa255c0", thinkingLevel: "medium", timezone: "UTC" }),
@@ -404,13 +418,15 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       requestId: "req-1",
     }) as unknown[];
     expect(inner).toHaveLength(99);
-    expect(inner[0]).toEqual(["@GeminiACP do work", 0, null, null, null, null, 0]);
+    expect(inner[0]).toEqual(["", 0, null, null, null, null, 0]);
     expect(inner[9]).toEqual([["custom_mcp__app123", "@GeminiACP"]]);
     expect(inner[49]).toBe(40);
+    expect(inner[68]).toBe(2);
     expect(inner[83]).toBe(1);
     expect(inner[59]).toBe("req-1");
     expect(inner[79]).toBe(4);
-    expect(inner[80]).toBe(2);
+    expect(inner[80]).toBe(1); // Task mode always uses Standard Task (1)
+    expect(inner[91]).toBe(1);
     // Field 5 (context id) must be a 32-hex value; field 4 carries the BotGuard response when supplied.
     expect(String(inner[4])).toMatch(/^[0-9a-f]{32}$/);
     expect(inner[17]).toEqual([[0]]);
@@ -4872,5 +4888,59 @@ describe("model downgrade detection", () => {
         servedName: "Helium",
       }),
     ).toBe(true);
+  });
+});
+
+describe("Ardia passive cookie sync", () => {
+  test("syncs rotated __Secure-1PSIDTS when session fingerprint matches and refuses cross-profile overwrite", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gwa-ardia-sync-"));
+    try {
+      let exported = [
+        { name: "__Secure-1PSID", value: "psid_same_session", domain: ".google.com" },
+        { name: "__Secure-1PSIDTS", value: "ts_fresh_v2", domain: ".google.com" },
+      ];
+      let nowMs = 1_000_000;
+      const client = new GeminiHttpClient({
+        cookiesDir: dir,
+        cookieRotationMode: "passive",
+        nowImpl: () => nowMs,
+        exportArdiaCookies: async () => exported,
+      });
+
+      client.setProfileCookies(
+        "pro",
+        [
+          { name: "__Secure-1PSID", value: "psid_same_session", domain: ".google.com" },
+          { name: "__Secure-1PSIDTS", value: "ts_stale_v1", domain: ".google.com" },
+        ],
+        true,
+      );
+
+      // rotateCookies with syncArdia: true pulls fresh rotated PSIDTS without calling RotateCookies
+      const res1 = await client.rotateCookies("pro", { syncArdia: true });
+      expect(res1.ok).toBe(true);
+      expect(res1.updated).toBe(1);
+      expect(res1.skipped).toBe("passive_mode_ardia_synced");
+      const updated = client.loadProfileCookies("pro");
+      expect(updated.find((c) => c.name === "__Secure-1PSIDTS")?.value).toBe("ts_fresh_v2");
+
+      // Second sync with unchanged PSIDTS is a no-op
+      nowMs += 30_000;
+      const changed = await client.syncCookiesFromArdia("pro", { force: true });
+      expect(changed).toBe(false);
+
+      // Different session fingerprint (another Google profile) must NOT overwrite "pro"
+      nowMs += 30_000;
+      exported = [
+        { name: "__Secure-1PSID", value: "psid_different_account", domain: ".google.com" },
+        { name: "__Secure-1PSIDTS", value: "ts_other_account", domain: ".google.com" },
+      ];
+      const crossProfile = await client.syncCookiesFromArdia("pro", { force: true });
+      expect(crossProfile).toBe(false);
+      expect(client.loadProfileCookies("pro").find((c) => c.name === "__Secure-1PSID")?.value).toBe("psid_same_session");
+      expect(client.loadProfileCookies("pro").find((c) => c.name === "__Secure-1PSIDTS")?.value).toBe("ts_fresh_v2");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

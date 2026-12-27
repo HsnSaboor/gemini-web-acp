@@ -283,6 +283,7 @@ export class ProcessSessionChannel {
       modelMode: number;
       thinkingLevel: "low" | "medium" | "high";
       requestId: string;
+      taskMode?: boolean;
       calibrationHeader?: string;
       idleTimeoutMs?: number;
       maxConsecutiveIdleTimeouts?: number;
@@ -299,6 +300,7 @@ export class ProcessSessionChannel {
         modelHash: this.params.modelHash,
         modelMode: this.params.modelMode,
         thinkingLevel: this.params.thinkingLevel,
+        taskMode: this.params.taskMode,
       });
     }
     if (!modelHeader) {
@@ -310,6 +312,7 @@ export class ProcessSessionChannel {
         buildLabel: this.wiz.cfb2h,
         modelMode: this.params.modelMode,
         clientId: CLIENT_ID,
+        taskMode: this.params.taskMode,
       });
       const parsed = JSON.parse(modelHeaderJson) as unknown;
       modelHeader = Array.isArray(parsed) ? parsed : [];

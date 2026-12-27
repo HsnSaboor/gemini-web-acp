@@ -89,7 +89,7 @@ export function isUploadTransientError(err: unknown): boolean {
   if (isUploadAuthError(err)) return false;
   const msg = err instanceof Error ? err.message : String(err);
   if (/timed out after \d+ms|aborted|abort/i.test(msg)) return false;
-  return /HTTP (?:429|5\d\d)|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|fetch failed|network error|other side closed/i.test(
+  return /HTTP (?:429|5\d\d)|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|getaddrinfo|socket hang up|fetch failed|network error|other side closed/i.test(
     msg,
   );
 }
@@ -557,7 +557,7 @@ export async function uploadBuffer(params: {
         // Re-sync the cookie jar, then drop the stale WIZ snapshot that was
         // minted with the old session tokens before retrying the upload.
         try {
-          await params.client.rotateCookies(params.account.profile);
+          await params.client.rotateCookies(params.account.profile, { syncArdia: true });
         } catch {
           // Best effort: a stale jar still gets the WIZ refresh below.
         }

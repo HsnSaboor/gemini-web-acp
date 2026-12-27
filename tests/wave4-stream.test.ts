@@ -327,6 +327,9 @@ describe("Wave 4A stream & driver optimizations", () => {
     expect(isTransientSocketError(Object.assign(new Error("reset"), { code: "ECONNRESET" }))).toBe(true);
     expect(isTransientSocketError(Object.assign(new Error("broken"), { code: "EPIPE" }))).toBe(true);
     expect(isTransientSocketError(Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }))).toBe(true);
+    expect(isTransientSocketError(Object.assign(new Error("getaddrinfo EAI_AGAIN geminiweb-pa.clients6.google.com"), { code: "EAI_AGAIN" }))).toBe(true);
+    expect(isTransientSocketError(Object.assign(new Error("refused"), { code: "ECONNREFUSED" }))).toBe(true);
+    expect(isTransientSocketError(new Error("getaddrinfo ENOTFOUND geminiweb-pa.clients6.google.com"))).toBe(true);
     expect(isTransientSocketError(new Error("socket hang up"))).toBe(true);
     expect(isTransientSocketError(new Error("The socket connection was closed unexpectedly"))).toBe(true);
     expect(isTransientSocketError(new Error("fetch failed"))).toBe(true);
