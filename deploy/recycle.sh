@@ -49,7 +49,7 @@ if has_systemd_unit; then
 fi
 
 # Fallback: unsupervised detached process (no systemd available).
-pkill -x gemini-web-acp 2>/dev/null || true
+pkill -f "gemini-web-acp(-bun)?[[:space:]]+mcp" 2>/dev/null || pkill -x gemini-web-acp 2>/dev/null || true
 sleep 1
 mkdir -p "$LOG_DIR"
 nohup "$BIN" mcp >>"$LOG_DIR/mcp.log" 2>&1 </dev/null &

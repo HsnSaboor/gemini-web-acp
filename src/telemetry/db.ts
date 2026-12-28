@@ -592,7 +592,9 @@ export class TelemetryDB {
       mkdirSync(dirname(resolved), { recursive: true });
     }
     this.db = new Database(resolved);
-    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    this.db.exec(
+      "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0; PRAGMA wal_autocheckpoint = 1000;",
+    );
     this.db.exec(SCHEMA_SQL);
     this.migrateSchema();
 

@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import vm from "node:vm";
 import { resolveFsPath } from "../config.ts";
 import { mimeForFile, stripBase64DataUri } from "../mime-utils.ts";
 import { assertPathAllowed } from "./guard.ts";
 import {
+  normalizeNamespaceName,
   redactSecrets,
   textResult,
   type McpContentBlock,
@@ -11,12 +11,27 @@ import {
   type McpToolResult,
   type ToolExecContext,
 } from "./result-utils.ts";
-import { normalizeNamespaceName, type UserMcpManager, type UserMcpToolSpec } from "./user-mcp.ts";
+import type { UserMcpManager, UserMcpToolSpec } from "./user-mcp.ts";
+
+type VmModule = typeof import("node:vm");
+let vmPromise: Promise<VmModule> | null = null;
+function loadVm(): Promise<VmModule> {
+  if (!vmPromise) {
+    vmPromise = import("node:vm").catch((err) => {
+      vmPromise = null;
+      throw err;
+    });
+  }
+  return vmPromise;
+}
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_TIMEOUT_MS = 45_000;
 const MAX_OUTPUT_CHARS = 32_000;
+const MAX_LOG_CHARS = MAX_OUTPUT_CHARS + 4096;
 const MAX_IMAGE_FILE_BYTES = 15 * 1024 * 1024;
+const MAX_COLLECTED_IMAGES = 4;
+const MAX_SESSION_STORE_ENTRIES = 256;
 
 class ExitSignal {
   constructor(readonly value: unknown) {}
@@ -39,9 +54,31 @@ function formatAny(val: unknown): string {
   }
 }
 
+interface ImageCollector {
+  items: Array<{ data: string; mimeType: string }>;
+  omitted: number;
+  push(img: { data: string; mimeType: string }): void;
+}
+
+function createImageCollector(): ImageCollector {
+  const items: Array<{ data: string; mimeType: string }> = [];
+  const collector: ImageCollector = {
+    items,
+    omitted: 0,
+    push(img) {
+      if (items.length < MAX_COLLECTED_IMAGES) {
+        items.push(img);
+      } else {
+        collector.omitted += 1;
+      }
+    },
+  };
+  return collector;
+}
+
 function unwrapToolResult(
   result: McpToolResult,
-  collectedImages: Array<{ data: string; mimeType: string }>,
+  collectedImages: ImageCollector,
   opts?: { preserveRawText?: boolean },
 ): unknown {
   const texts: string[] = [];
@@ -74,7 +111,9 @@ function unwrapToolResult(
   if (result.isError) {
     throw new Error(combined || "Tool call failed");
   }
-  collectedImages.push(...pendingImages);
+  for (const img of pendingImages) {
+    collectedImages.push(img);
+  }
   if (result.structuredContent !== undefined) {
     return result.structuredContent;
   }
@@ -149,7 +188,15 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
       const baseTools = deps.getBaseTools().filter((t) => t.name !== "codemode");
       const baseByName = new Map<string, McpToolEntry>(baseTools.map((t) => [t.name, t]));
       const logs: string[] = [];
-      const collectedImages: Array<{ data: string; mimeType: string }> = [];
+      let logChars = 0;
+      const appendLog = (line: string) => {
+        if (logChars >= MAX_LOG_CHARS) return;
+        const remaining = MAX_LOG_CHARS - logChars;
+        const clipped = line.length > remaining ? line.slice(0, remaining) : line;
+        logs.push(clipped);
+        logChars += clipped.length + 1;
+      };
+      const collectedImages = createImageCollector();
       const scriptAbort = new AbortController();
       const scriptCtx: ToolExecContext = { ...ctx, signal: scriptAbort.signal };
 
@@ -543,10 +590,10 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
       };
 
       const sandboxConsole = Object.assign(Object.create(null) as Record<string, (...a: unknown[]) => void>, {
-        log: (...a: unknown[]) => logs.push(a.map(formatAny).join(" ")),
-        info: (...a: unknown[]) => logs.push(a.map(formatAny).join(" ")),
-        warn: (...a: unknown[]) => logs.push("[warn] " + a.map(formatAny).join(" ")),
-        error: (...a: unknown[]) => logs.push("[error] " + a.map(formatAny).join(" ")),
+        log: (...a: unknown[]) => appendLog(a.map(formatAny).join(" ")),
+        info: (...a: unknown[]) => appendLog(a.map(formatAny).join(" ")),
+        warn: (...a: unknown[]) => appendLog("[warn] " + a.map(formatAny).join(" ")),
+        error: (...a: unknown[]) => appendLog("[error] " + a.map(formatAny).join(" ")),
       });
 
       let finished = false;
@@ -582,10 +629,24 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         listResourceTemplates: (ns: string) => deps.userMcp.listResourceTemplates(ns, 10_000, scriptAbort.signal),
         readResource: (ns: string, uri: string) => deps.userMcp.readResource(ns, uri, 15_000, scriptAbort.signal),
         store: (key: string, value: unknown) => {
-          deps.sessionStore.set(String(key), value);
+          const k = String(key);
+          if (deps.sessionStore.has(k)) {
+            deps.sessionStore.delete(k);
+          } else if (deps.sessionStore.size >= MAX_SESSION_STORE_ENTRIES) {
+            const oldestKey = deps.sessionStore.keys().next().value;
+            if (oldestKey !== undefined) deps.sessionStore.delete(oldestKey);
+          }
+          deps.sessionStore.set(k, value);
           return value;
         },
-        load: (key: string) => deps.sessionStore.get(String(key)),
+        load: (key: string) => {
+          const k = String(key);
+          if (!deps.sessionStore.has(k)) return undefined;
+          const value = deps.sessionStore.get(k);
+          deps.sessionStore.delete(k);
+          deps.sessionStore.set(k, value);
+          return value;
+        },
         text: textHelper,
         image: imageHelper,
         exit: (value?: unknown) => {
@@ -600,6 +661,7 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         TextDecoder,
         Buffer,
       });
+      const vm = await loadVm();
       const sandbox = vm.createContext(sandboxGlobals);
 
       const wrapped = `(async () => {\n${code}\n})()`;
@@ -642,15 +704,15 @@ export function createCodemodeTool(deps: CodemodeDeps): McpToolEntry {
         if (resultValue !== undefined) {
           parts.push(typeof resultValue === "string" ? resultValue : formatAny(resultValue));
         }
-        if (collectedImages.length > 4) {
-          parts.push(`[note: ${collectedImages.length - 4} additional image(s) omitted; max 4 per codemode call]`);
+        if (collectedImages.omitted > 0) {
+          parts.push(`[note: ${collectedImages.omitted} additional image(s) omitted; max ${MAX_COLLECTED_IMAGES} per codemode call]`);
         }
         let body = redactSecrets(parts.join("\n\n").trim() || "(ok — no return value)");
         if (body.length > MAX_OUTPUT_CHARS) {
           body = `${body.slice(0, MAX_OUTPUT_CHARS)}\n...[codemode output truncated at ${MAX_OUTPUT_CHARS} chars]`;
         }
         const content: McpContentBlock[] = [{ type: "text", text: body }];
-        for (const img of collectedImages.slice(0, 4)) {
+        for (const img of collectedImages.items) {
           content.push({ type: "image", data: img.data, mimeType: img.mimeType });
         }
         return { content, isError: false };

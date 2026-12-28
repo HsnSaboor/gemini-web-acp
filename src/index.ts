@@ -3,7 +3,6 @@ import { basename } from "node:path";
 import pkg from "../package.json";
 import type { AcpServer as AcpServerType } from "./acp/server.ts";
 import type { RunningAcpDaemonMux } from "./acp/daemon-mux.ts";
-import { resolveAcpSocketPath, shouldUseAcpShim, tryRunAcpShim } from "./acp/shim.ts";
 import {
   ACCOUNTS_PATH,
   CONFIG_PATH,
@@ -15,7 +14,6 @@ import {
   type AccountEntry,
   type AppConfig,
 } from "./config.ts";
-import { DEFAULT_PERF_LOG_PATH, newPerfTrace, perfLog, resolvePerfLogPath } from "./perf.ts";
 
 function parseFlag(args: string[], name: string): string | undefined {
   const prefix = `${name}=`;
@@ -106,24 +104,34 @@ function startBinaryUpgradeWatcher(
   const execPath = process.execPath;
   if (!basename(execPath).startsWith("gemini-web-acp")) return () => {};
   let initialMtimeMs = 0;
+  let initialIno = 0;
   try {
-    initialMtimeMs = statSync(execPath).mtimeMs;
+    const initialStat = statSync(execPath);
+    initialMtimeMs = initialStat.mtimeMs;
+    initialIno = initialStat.ino;
   } catch {
     return () => {};
   }
   if (initialMtimeMs <= 0) return () => {};
 
   let consecutiveIdleUpgradeTicks = 0;
+  let triggered = false;
   const timer = setInterval(() => {
+    if (triggered) return;
     if (!isIdle()) {
       consecutiveIdleUpgradeTicks = 0;
       return;
     }
     try {
-      const currentMtimeMs = statSync(execPath).mtimeMs;
-      if (currentMtimeMs > initialMtimeMs + 500) {
+      const currentStat = statSync(execPath);
+      const changed =
+        currentStat.mtimeMs > initialMtimeMs + 500 ||
+        (initialIno > 0 && currentStat.ino !== initialIno);
+      if (changed) {
         consecutiveIdleUpgradeTicks += 1;
         if (consecutiveIdleUpgradeTicks < 2) return;
+        triggered = true;
+        clearInterval(timer);
         logStderr(scope, `Detected updated binary at ${execPath}; exiting cleanly while idle`);
         onUpgrade();
       } else {
@@ -186,6 +194,7 @@ function prewarmProAccounts(
 }
 
 async function runAcp(args: string[]): Promise<void> {
+  const { shouldUseAcpShim, tryRunAcpShim } = await import("./acp/shim.ts");
   if (shouldUseAcpShim(args)) {
     const shim = await tryRunAcpShim();
     if (shim.handled) {
@@ -203,6 +212,7 @@ async function runStandaloneAcp(): Promise<void> {
     logStderr("acp", `Uncaught exception: ${String(err)}`);
   });
 
+  const { newPerfTrace, perfLog } = await import("./perf.ts");
   const acpStartTrace = newPerfTrace("acp_startup");
   perfLog("acp_process_start", { pid: process.pid });
   const config = loadConfig();
@@ -369,7 +379,10 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
 
     fallbackSession = await SessionContext.create({ cwd, config });
     if (!hasFlag(args, "--no-acp-mux")) {
-      const { startAcpDaemonMux } = await import("./acp/daemon-mux.ts");
+      const [{ startAcpDaemonMux }, { resolveAcpSocketPath }] = await Promise.all([
+        import("./acp/daemon-mux.ts"),
+        import("./acp/shim.ts"),
+      ]);
       acpMux = await startAcpDaemonMux({
         socketPath: resolveAcpSocketPath(),
         config,
@@ -649,7 +662,10 @@ async function runExport(args: string[]): Promise<void> {
 }
 
 async function runPerf(args: string[]): Promise<void> {
-  const { formatPerfSummary } = await import("./telemetry/cli-report.ts");
+  const [{ formatPerfSummary }, { DEFAULT_PERF_LOG_PATH, resolvePerfLogPath }] = await Promise.all([
+    import("./telemetry/cli-report.ts"),
+    import("./perf.ts"),
+  ]);
   const lastRaw = parseFlag(args, "--last");
   let last: number | undefined;
   if (lastRaw !== undefined) {

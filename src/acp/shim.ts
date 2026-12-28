@@ -25,7 +25,22 @@ const STANDALONE_OVERRIDE_ENV_KEYS = [
   "GEMINI_WEB_ACP_PORT",
   "GEMINI_WEB_ACP_DB_PATH",
   "GEMINI_WEB_ACP_ACCOUNTS",
+  "GEMINI_ACP_MOCK_MODE",
+  "GEMINI_ACP_MOCK_SERVER_URL",
+  "GEMINI_ACP_CDP_PORT",
+  "GEMINI_ACP_MOCK_DELAY_MS",
+  "GEMINI_ACP_AUTH_PROFILE",
+  "GEMINI_ACP_HUB_URL",
+  "GEMINI_ACP_HUB_SECRET",
 ] as const;
+
+function isEnvTruthy(value: string | undefined): boolean {
+  const trimmed = value?.trim();
+  if (!trimmed) return false;
+  if (trimmed === "0") return false;
+  if (trimmed.toLowerCase() === "false") return false;
+  return true;
+}
 
 export function resolveAcpSocketPath(
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -42,7 +57,7 @@ export function shouldUseAcpShim(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   if (args.includes("--standalone")) return false;
-  if (env.GEMINI_ACP_STANDALONE === "1") return false;
+  if (env.GEMINI_ACP_STANDALONE === "1" || isEnvTruthy(env.GEMINI_ACP_NO_MUX)) return false;
   for (const key of STANDALONE_OVERRIDE_ENV_KEYS) {
     if (env[key]?.trim()) return false;
   }

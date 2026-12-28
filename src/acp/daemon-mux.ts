@@ -18,6 +18,7 @@ export type { MuxEnvKey };
 
 const PROBE_TIMEOUT_MS = 300;
 const MAX_HELLO_LINE_BYTES = 64 * 1024;
+const DEFAULT_GC_DEBOUNCE_MS = 5000;
 
 export interface AcpDaemonMuxOptions {
   socketPath?: string;
@@ -28,6 +29,7 @@ export interface AcpDaemonMuxOptions {
   onSessionUnregistered?: (sessionId: string) => Promise<void> | void;
   permissionTimeoutMs?: number;
   eofShutdownTimeoutMs?: number;
+  gcDebounceMs?: number;
 }
 
 export interface RunningAcpDaemonMux {
@@ -153,6 +155,36 @@ export async function startAcpDaemonMux(
   const connections = new Set<ActiveConnection>();
   let lastSessionId: string | null = null;
   let stopPromise: Promise<void> | null = null;
+  let gcTimer: ReturnType<typeof setTimeout> | null = null;
+  const gcDebounceMs =
+    opts.gcDebounceMs !== undefined && Number.isFinite(opts.gcDebounceMs)
+      ? opts.gcDebounceMs
+      : DEFAULT_GC_DEBOUNCE_MS;
+
+  const clearGcTimer = () => {
+    if (gcTimer !== null) {
+      clearTimeout(gcTimer);
+      gcTimer = null;
+    }
+  };
+
+  const scheduleGcCompaction = () => {
+    if (stopPromise || gcDebounceMs <= 0) return;
+    clearGcTimer();
+    gcTimer = setTimeout(() => {
+      gcTimer = null;
+      if (stopPromise) return;
+      const bunRuntime = (globalThis as { Bun?: { gc?: (force?: boolean) => void } }).Bun;
+      if (typeof bunRuntime?.gc === "function") {
+        try {
+          bunRuntime.gc(connections.size === 0);
+        } catch {
+          // ignore runtime GC errors
+        }
+      }
+    }, gcDebounceMs);
+    gcTimer.unref?.();
+  };
 
   const removeServerSessions = (owner: AcpServer) => {
     for (const [sid, sOwner] of sessionOwners) {
@@ -172,6 +204,8 @@ export async function startAcpDaemonMux(
       socket.destroy();
       return;
     }
+
+    clearGcTimer();
 
     const conn: ActiveConnection = {
       socket,
@@ -255,6 +289,7 @@ export async function startAcpDaemonMux(
           removeServerSessions(acpServer);
           connections.delete(conn);
           if (!socket.destroyed) socket.end();
+          scheduleGcCompaction();
         });
 
       if (initialPayload && initialPayload.length > 0) {
@@ -299,6 +334,7 @@ export async function startAcpDaemonMux(
       if (totalBytes === 0) {
         detachHandshake();
         connections.delete(conn);
+        scheduleGcCompaction();
         return;
       }
       const combined = Buffer.concat(chunks);
@@ -307,6 +343,7 @@ export async function startAcpDaemonMux(
       if (helloEnv !== null) {
         detachHandshake();
         connections.delete(conn);
+        scheduleGcCompaction();
         return;
       }
       startAcp(undefined, combined);
@@ -316,6 +353,7 @@ export async function startAcpDaemonMux(
       if (started) return;
       detachHandshake();
       connections.delete(conn);
+      scheduleGcCompaction();
     };
 
     const onHandshakeError = (err: Error) => {
@@ -323,6 +361,7 @@ export async function startAcpDaemonMux(
       logStderr("acp-mux", `Client handshake socket error: ${String(err)}`);
       detachHandshake();
       connections.delete(conn);
+      scheduleGcCompaction();
     };
 
     socket.on("data", onHandshakeData);
@@ -376,6 +415,7 @@ export async function startAcpDaemonMux(
     },
     async stop(timeoutMs = 2000): Promise<void> {
       if (stopPromise) return stopPromise;
+      clearGcTimer();
       stopPromise = (async () => {
         const serverClosed = new Promise<void>((resolve) => {
           server.close(() => resolve());

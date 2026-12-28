@@ -1,13 +1,4 @@
 import { randomBytes } from "node:crypto";
-import {
-  createEditTool,
-  createFindTool,
-  createGrepTool,
-  createLsTool,
-  createReadTool,
-  createWriteTool,
-  truncateTail,
-} from "@earendil-works/pi-coding-agent";
 import { assertPathAllowed, assertSafeBashCommand, isProtectedGlob, snapshotBeforeMutation } from "./guard.ts";
 import {
   normalizeContentBlocks,
@@ -31,12 +22,219 @@ export {
   type ToolExecContext,
 };
 
+type PiCodingAgentModule = typeof import("@earendil-works/pi-coding-agent");
+
+type PiToolName = "read" | "edit" | "write" | "grep" | "find" | "ls";
+
 type PiTool = {
   name: string;
   description?: string;
   parameters?: unknown;
   execute(toolCallId: string, params: never, signal?: AbortSignal): Promise<unknown>;
 };
+
+let piSdkPromise: Promise<PiCodingAgentModule> | null = null;
+let piSdkLoaded = false;
+
+/** Lazily loads `@earendil-works/pi-coding-agent` on first Pi SDK tool invocation. */
+export function loadPiSdk(): Promise<PiCodingAgentModule> {
+  if (!piSdkPromise) {
+    piSdkPromise = import("@earendil-works/pi-coding-agent").then(
+      (mod) => {
+        piSdkLoaded = true;
+        return mod;
+      },
+      (err) => {
+        piSdkPromise = null;
+        throw err;
+      },
+    );
+  }
+  return piSdkPromise;
+}
+
+export function isPiSdkLoaded(): boolean {
+  return piSdkLoaded;
+}
+
+const DEFAULT_TRUNCATE_MAX_LINES = 2000;
+const DEFAULT_TRUNCATE_MAX_BYTES = 51200;
+
+function truncateStringToBytesFromEnd(str: string, maxBytes: number): string {
+  const buf = Buffer.from(str, "utf-8");
+  if (buf.length <= maxBytes) return str;
+  if (maxBytes <= 0) return "";
+  let start = buf.length - maxBytes;
+  // Advance past UTF-8 continuation bytes (0b10xxxxxx) to avoid splitting a multi-byte char.
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString("utf-8");
+}
+
+function truncateTail(
+  content: string,
+  options: { maxLines?: number; maxBytes?: number } = {},
+): { content: string; truncated: boolean; outputLines: number; totalLines: number } {
+  const maxLines = options.maxLines ?? DEFAULT_TRUNCATE_MAX_LINES;
+  const maxBytes = options.maxBytes ?? DEFAULT_TRUNCATE_MAX_BYTES;
+  const totalBytes = Buffer.byteLength(content, "utf-8");
+  const lines = content.length === 0 ? [] : content.split("\n");
+  const totalLines = lines.length;
+  if (totalLines <= maxLines && totalBytes <= maxBytes) {
+    return { content, truncated: false, outputLines: totalLines, totalLines };
+  }
+  const outputLinesArr: string[] = [];
+  let outputBytesCount = 0;
+  for (let i = lines.length - 1; i >= 0 && outputLinesArr.length < maxLines; i -= 1) {
+    const line = lines[i]!;
+    const sepBytes = outputLinesArr.length > 0 ? 1 : 0;
+    const lineBytes = Buffer.byteLength(line, "utf-8") + sepBytes;
+    if (outputBytesCount + lineBytes > maxBytes) {
+      const remainingBytes = maxBytes - outputBytesCount - sepBytes;
+      if (
+        outputLinesArr.length === 0 ||
+        (line.trim().length > 0 && outputLinesArr.every((l) => l.trim().length === 0) && remainingBytes > 0)
+      ) {
+        const truncatedLine = truncateStringToBytesFromEnd(line, remainingBytes);
+        outputLinesArr.unshift(truncatedLine);
+      }
+      break;
+    }
+    outputLinesArr.unshift(line);
+    outputBytesCount += lineBytes;
+  }
+  return {
+    content: outputLinesArr.join("\n"),
+    truncated: true,
+    outputLines: outputLinesArr.length,
+    totalLines,
+  };
+}
+
+interface PiToolSpec {
+  name: PiToolName;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  create(sdk: PiCodingAgentModule, cwd: string): PiTool;
+}
+
+const PI_TOOL_SPECS: readonly PiToolSpec[] = [
+  {
+    name: "read",
+    description:
+      "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      properties: {
+        path: { type: "string", description: "Path to the file to read (relative or absolute)" },
+        offset: { type: "number", description: "Line number to start reading from (1-indexed)" },
+        limit: { type: "number", description: "Maximum number of lines to read" },
+      },
+    },
+    create: (sdk, cwd) => sdk.createReadTool(cwd) as unknown as PiTool,
+  },
+  {
+    name: "edit",
+    description:
+      "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+    inputSchema: {
+      type: "object",
+      required: ["path", "edits"],
+      properties: {
+        path: { type: "string", description: "Path to the file to edit (relative or absolute)" },
+        edits: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["oldText", "newText"],
+            properties: {
+              oldText: {
+                type: "string",
+                description:
+                  "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.",
+              },
+              newText: { type: "string", description: "Replacement text for this targeted edit." },
+            },
+          },
+          description:
+            "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+        },
+      },
+    },
+    create: (sdk, cwd) => sdk.createEditTool(cwd) as unknown as PiTool,
+  },
+  {
+    name: "write",
+    description:
+      "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
+    inputSchema: {
+      type: "object",
+      required: ["path", "content"],
+      properties: {
+        path: { type: "string", description: "Path to the file to write (relative or absolute)" },
+        content: { type: "string", description: "Content to write to the file" },
+      },
+    },
+    create: (sdk, cwd) => sdk.createWriteTool(cwd) as unknown as PiTool,
+  },
+  {
+    name: "grep",
+    description:
+      "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars.",
+    inputSchema: {
+      type: "object",
+      required: ["pattern"],
+      properties: {
+        pattern: { type: "string", description: "Search pattern (regex or literal string)" },
+        path: { type: "string", description: "Directory or file to search (default: current directory)" },
+        glob: {
+          type: "string",
+          description:
+            "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth",
+        },
+        ignoreCase: { type: "boolean", description: "Case-insensitive search (default: false)" },
+        literal: { type: "boolean", description: "Treat pattern as literal string instead of regex (default: false)" },
+        context: { type: "number", description: "Number of lines to show before and after each match (default: 0)" },
+        limit: { type: "number", description: "Maximum number of matches to return (default: 100)" },
+      },
+    },
+    create: (sdk, cwd) => sdk.createGrepTool(cwd) as unknown as PiTool,
+  },
+  {
+    name: "find",
+    description:
+      "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Output is truncated to 1000 results or 50KB (whichever is hit first).",
+    inputSchema: {
+      type: "object",
+      required: ["pattern"],
+      properties: {
+        pattern: {
+          type: "string",
+          description:
+            "Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth",
+        },
+        path: { type: "string", description: "Directory to search in (default: current directory)" },
+        limit: { type: "number", description: "Maximum number of results (default: 1000)" },
+      },
+    },
+    create: (sdk, cwd) => sdk.createFindTool(cwd) as unknown as PiTool,
+  },
+  {
+    name: "ls",
+    description:
+      "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Directory to list (default: current directory)" },
+        limit: { type: "number", description: "Maximum number of entries to return (default: 500)" },
+      },
+    },
+    create: (sdk, cwd) => sdk.createLsTool(cwd) as unknown as PiTool,
+  },
+];
 
 const DESTRUCTIVE_TOOLS = new Set(["edit", "write", "bash", "bash_kill"]);
 const MAX_JOB_BUFFER_CHARS = 256 * 1024;
@@ -211,6 +409,10 @@ export class JobRegistry {
     for (const id of this.jobs.keys()) this.kill(id);
   }
 
+  clear(): void {
+    this.jobs.clear();
+  }
+
   format(job: BashJob): string {
     const truncated = truncateTail(job.output);
     const body = redactSecrets(truncated.content || "");
@@ -250,33 +452,42 @@ export class JobRegistry {
   }
 }
 
-function wrapPiTool(tool: PiTool, cwd: string, allowlist: string[] = []): McpToolEntry {
-  const isMutating = tool.name === "edit" || tool.name === "write";
-  const isPathTool = isMutating || tool.name === "read" || tool.name === "grep" || tool.name === "find" || tool.name === "ls";
-  const rawSchema = (tool.parameters ?? { type: "object", properties: {} }) as Record<string, unknown>;
+function wrapLazyPiTool(
+  spec: PiToolSpec,
+  getPiTool: (spec: PiToolSpec) => Promise<PiTool>,
+  cwd: string,
+  allowlist: string[] = [],
+): McpToolEntry {
+  const isMutating = spec.name === "edit" || spec.name === "write";
+  const isPathTool =
+    isMutating || spec.name === "read" || spec.name === "grep" || spec.name === "find" || spec.name === "ls";
 
   return {
-    name: tool.name,
-    description: tool.description ?? `pi SDK ${tool.name} tool`,
-    inputSchema: rawSchema,
+    name: spec.name,
+    description: spec.description,
+    inputSchema: spec.inputSchema,
     target: "pi_sdk",
-    destructive: DESTRUCTIVE_TOOLS.has(tool.name),
+    destructive: DESTRUCTIVE_TOOLS.has(spec.name),
     async execute(args, ctx) {
       if (ctx.signal?.aborted) {
-        return textResult(`Error: ${tool.name} aborted`, true);
+        return textResult(`Error: ${spec.name} aborted`, true);
       }
       const targetPath = typeof args.path === "string" ? args.path : undefined;
       if (isPathTool && targetPath) {
         assertPathAllowed(targetPath, ctx.cwd || cwd, allowlist);
       }
-      if (tool.name === "grep" && typeof args.glob === "string" && isProtectedGlob(args.glob)) {
+      if (spec.name === "grep" && typeof args.glob === "string" && isProtectedGlob(args.glob)) {
         throw new Error(`Access blocked for protected path: ${args.glob}`);
       }
-      if (tool.name === "find" && typeof args.pattern === "string" && isProtectedGlob(args.pattern)) {
+      if (spec.name === "find" && typeof args.pattern === "string" && isProtectedGlob(args.pattern)) {
         throw new Error(`Access blocked for protected path: ${args.pattern}`);
       }
       if (isMutating && targetPath) {
         snapshotBeforeMutation(ctx.cwd || cwd, targetPath);
+      }
+      const tool = await getPiTool(spec);
+      if (ctx.signal?.aborted) {
+        return textResult(`Error: ${spec.name} aborted`, true);
       }
       const res = await tool.execute(
         `call-${randomBytes(4).toString("hex")}`,
@@ -300,32 +511,28 @@ export interface PiBridge {
   dispose(): void;
 }
 
-/** Instantiates worktree-scoped pi SDK tools using factory form (never singletons). */
+/** Instantiates worktree-scoped pi SDK tools lazily on first invocation (factory form, never singletons). */
 export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridge {
   const softTimeoutSec = opts.softTimeoutSec ?? 20;
   const jobs = new JobRegistry();
-  const byName = new Map<string, PiTool>();
+  const piToolCache = new Map<PiToolName, PiTool>();
+  let disposed = false;
 
-  // Factory form strictly required by @earendil-works/pi-coding-agent.
-  // Instantiate only the exact tools we expose (avoids duplicate `read` and unused `bash`).
-  const readTool = createReadTool(cwd);
-  const piTools: PiTool[] = [
-    readTool as unknown as PiTool,
-    createEditTool(cwd) as unknown as PiTool,
-    createWriteTool(cwd) as unknown as PiTool,
-    createGrepTool(cwd) as unknown as PiTool,
-    createFindTool(cwd) as unknown as PiTool,
-    createLsTool(cwd) as unknown as PiTool,
-  ];
-  for (const tool of piTools) {
-    byName.set(tool.name, tool);
-  }
+  const getPiTool = async (spec: PiToolSpec): Promise<PiTool> => {
+    const cached = piToolCache.get(spec.name);
+    if (cached) return cached;
+    const sdk = await loadPiSdk();
+    const tool = spec.create(sdk, cwd);
+    if (!disposed) {
+      piToolCache.set(spec.name, tool);
+    }
+    return tool;
+  };
 
-  const tools: McpToolEntry[] = [];
-
-  for (const tool of byName.values()) {
-    tools.push(wrapPiTool(tool, cwd, opts.allowlist));
-  }
+  const tools: McpToolEntry[] = PI_TOOL_SPECS.map((spec) =>
+    wrapLazyPiTool(spec, getPiTool, cwd, opts.allowlist),
+  );
+  const readSpec = PI_TOOL_SPECS[0]!;
 
   // Async bash with soft deadline -> detaches into JobRegistry instead of timing out Google MCP.
   tools.push({
@@ -419,101 +626,107 @@ export function createPiBridge(cwd: string, opts: PiBridgeOptions = {}): PiBridg
     },
   });
 
-  if (readTool) {
-    tools.push({
-      name: "read_files",
-      description: "Read multiple files concurrently in a single MCP round-trip using pi's read tool.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          paths: {
-            type: "array",
-            items: { type: "string" },
-            description: "List of file paths to read",
-          },
-          max_lines_per_file: {
-            type: "number",
-            description: "Optional max lines per file (default 400)",
-          },
+  tools.push({
+    name: "read_files",
+    description: "Read multiple files concurrently in a single MCP round-trip using pi's read tool.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "List of file paths to read",
         },
-        required: ["paths"],
+        max_lines_per_file: {
+          type: "number",
+          description: "Optional max lines per file (default 400)",
+        },
       },
-      target: "pi_sdk",
-      destructive: false,
-      async execute(args, ctx) {
-        if (ctx.signal?.aborted) {
-          return textResult("Error: read_files aborted", true);
-        }
-        const rawPaths = Array.isArray(args.paths) ? args.paths.map(String) : [];
-        const paths = [...new Set(rawPaths)];
-        if (paths.length === 0) return textResult("Error: paths must be a non-empty array", true);
-        if (paths.length > MAX_READ_FILES) {
-          return textResult(`Error: read_files supports at most ${MAX_READ_FILES} paths per call (received ${paths.length})`, true);
-        }
-        const limit =
-          typeof args.max_lines_per_file === "number" && args.max_lines_per_file > 0
-            ? Math.floor(args.max_lines_per_file)
-            : 400;
+      required: ["paths"],
+    },
+    target: "pi_sdk",
+    destructive: false,
+    async execute(args, ctx) {
+      if (ctx.signal?.aborted) {
+        return textResult("Error: read_files aborted", true);
+      }
+      const rawPaths = Array.isArray(args.paths) ? args.paths.map(String) : [];
+      const paths = [...new Set(rawPaths)];
+      if (paths.length === 0) return textResult("Error: paths must be a non-empty array", true);
+      if (paths.length > MAX_READ_FILES) {
+        return textResult(`Error: read_files supports at most ${MAX_READ_FILES} paths per call (received ${paths.length})`, true);
+      }
+      const limit =
+        typeof args.max_lines_per_file === "number" && args.max_lines_per_file > 0
+          ? Math.floor(args.max_lines_per_file)
+          : 400;
 
-        const textSections: string[] = [];
-        const mediaBlocks: McpContentBlock[] = [];
-        type ReadEntry = { p: string; text: string; media: McpContentBlock[]; failed: boolean };
-        const results: Array<ReadEntry | undefined> = new Array(paths.length);
-        let nextIdx = 0;
-        const worker = async () => {
-          while (true) {
+      const readTool = await getPiTool(readSpec);
+      if (ctx.signal?.aborted) {
+        return textResult("Error: read_files aborted", true);
+      }
+
+      const textSections: string[] = [];
+      const mediaBlocks: McpContentBlock[] = [];
+      type ReadEntry = { p: string; text: string; media: McpContentBlock[]; failed: boolean };
+      const results: Array<ReadEntry | undefined> = new Array(paths.length);
+      let nextIdx = 0;
+      const worker = async () => {
+        while (true) {
+          if (ctx.signal?.aborted) return;
+          const idx = nextIdx++;
+          if (idx >= paths.length) return;
+          const p = paths[idx]!;
+          try {
+            assertPathAllowed(p, ctx.cwd || cwd, opts.allowlist);
             if (ctx.signal?.aborted) return;
-            const idx = nextIdx++;
-            if (idx >= paths.length) return;
-            const p = paths[idx]!;
-            try {
-              assertPathAllowed(p, ctx.cwd || cwd, opts.allowlist);
-              if (ctx.signal?.aborted) return;
-              const res = await readTool.execute(
-                `batch-${randomBytes(4).toString("hex")}`,
-                { path: p, offset: 1, limit } as never,
-                ctx.signal,
-              );
-              const normalized = normalizeContentBlocks(res);
-              const media = normalized.content.filter((b) => b.type !== "text");
-              const text = extractText(normalized);
-              results[idx] = { p, text, media, failed: Boolean(normalized.isError) };
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              results[idx] = { p, text: `ERROR: ${redactSecrets(msg)}`, media: [], failed: true };
-            }
-          }
-        };
-        await Promise.all(
-          Array.from({ length: Math.min(READ_FILES_CONCURRENCY, paths.length) }, () => worker()),
-        );
-        if (ctx.signal?.aborted) {
-          return textResult("Error: read_files aborted", true);
-        }
-        let failedCount = 0;
-        for (const r of results) {
-          if (!r) continue;
-          if (r.failed) failedCount += 1;
-          textSections.push(`=== ${r.p} ===\n${r.text}`);
-          if (r.media.length > 0) {
-            mediaBlocks.push({ type: "text", text: `[Attached media from ${r.p}]` });
-            mediaBlocks.push(...r.media);
+            const res = await readTool.execute(
+              `batch-${randomBytes(4).toString("hex")}`,
+              { path: p, offset: 1, limit } as never,
+              ctx.signal,
+            );
+            const normalized = normalizeContentBlocks(res);
+            const media = normalized.content.filter((b) => b.type !== "text");
+            const text = extractText(normalized);
+            results[idx] = { p, text, media, failed: Boolean(normalized.isError) };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            results[idx] = { p, text: `ERROR: ${redactSecrets(msg)}`, media: [], failed: true };
           }
         }
-        return {
-          content: [{ type: "text", text: textSections.join("\n\n") }, ...mediaBlocks],
-          isError: failedCount === results.length,
-        };
-      },
-    });
-  }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(READ_FILES_CONCURRENCY, paths.length) }, () => worker()),
+      );
+      if (ctx.signal?.aborted) {
+        return textResult("Error: read_files aborted", true);
+      }
+      let failedCount = 0;
+      for (const r of results) {
+        if (!r) continue;
+        if (r.failed) failedCount += 1;
+        textSections.push(`=== ${r.p} ===\n${r.text}`);
+        if (r.media.length > 0) {
+          mediaBlocks.push({ type: "text", text: `[Attached media from ${r.p}]` });
+          mediaBlocks.push(...r.media);
+        }
+      }
+      return {
+        content: [{ type: "text", text: textSections.join("\n\n") }, ...mediaBlocks],
+        isError: failedCount === results.length,
+      };
+    },
+  });
 
   return {
     cwd,
     tools,
     jobs,
     dispose() {
+      disposed = true;
       jobs.killAll();
+      jobs.clear();
+      piToolCache.clear();
     },
   };
 }

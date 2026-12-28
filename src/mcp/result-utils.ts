@@ -42,6 +42,10 @@ export interface McpToolEntry {
   execute(args: Record<string, unknown>, ctx: ToolExecContext): Promise<McpToolResult>;
 }
 
+export function normalizeNamespaceName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9_]/g, "_");
+}
+
 export function textResult(text: string, isError = false): McpToolResult {
   return { content: [{ type: "text", text }], isError };
 }

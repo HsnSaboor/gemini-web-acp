@@ -12,8 +12,7 @@ import {
   type ModelSpec,
   type ThinkingLevel,
 } from "../config.ts";
-import { createCodemodeTool } from "../mcp/codemode.ts";
-import { loadPiExtensions } from "../mcp/extensions.ts";
+import type { CodemodeDeps } from "../mcp/codemode.ts";
 import { createPiBridge, type McpToolEntry, type PiBridge } from "../mcp/pi-bridge.ts";
 import type { McpSessionLike } from "../mcp/server.ts";
 import { resolveT3Endpoint, T3McpProxy, type AcpMcpServerEntry } from "../mcp/t3-proxy.ts";
@@ -90,6 +89,7 @@ export type AcpToolKind =
   | "other";
 
 const MAX_PRE_EDIT_BYTES = 256 * 1024;
+const MAX_PRE_EDIT_ENTRIES = 16;
 export const DEFAULT_MAX_VISUAL_RELAYS = 8;
 
 function readPreEditText(filePath: string, cwd: string): string | undefined {
@@ -276,6 +276,7 @@ export class SessionContext implements McpSessionLike {
   cancelEpoch = 0;
   private hasEverBegunTurn = false;
   private turnCancelled = false;
+  private disposed = false;
   readonly conversationSlots = new Map<string, ConversationSlot>();
 
   private readonly explicitMcpServers: boolean;
@@ -295,12 +296,12 @@ export class SessionContext implements McpSessionLike {
   private readonly userMcp: UserMcpManager;
   private readonly maxDelegationDepth: number;
   private readonly codemodeStore = new Map<string, unknown>();
-  private readonly codemodeTool: McpToolEntry | null;
+  private codemodeTool: McpToolEntry | null;
   private readonly extensionTools: McpToolEntry[];
   private userDirectTools: McpToolEntry[];
   private t3Tools: McpToolEntry[] = [];
-  private readonly emitUpdate?: SessionCreateOptions["emitUpdate"];
-  private readonly askPermission?: SessionCreateOptions["askPermission"];
+  private emitUpdate?: SessionCreateOptions["emitUpdate"];
+  private askPermission?: SessionCreateOptions["askPermission"];
 
   private constructor(
     sessionId: string,
@@ -312,6 +313,7 @@ export class SessionContext implements McpSessionLike {
     extensionTools: McpToolEntry[],
     userDirectTools: McpToolEntry[],
     t3Tools: McpToolEntry[],
+    createCodemodeToolFn?: (deps: CodemodeDeps) => McpToolEntry,
   ) {
     this.sessionId = sessionId;
     this.cwd = opts.cwd;
@@ -350,8 +352,8 @@ export class SessionContext implements McpSessionLike {
     this.emitUpdate = opts.emitUpdate;
     this.askPermission = opts.askPermission;
     this.codemodeTool =
-      opts.config.mcp.enable_codemode !== false
-        ? createCodemodeTool({
+      createCodemodeToolFn
+        ? createCodemodeToolFn({
             getBaseTools: () => this.getBaseTools(),
             userMcp: this.userMcp,
             sessionStore: this.codemodeStore,
@@ -439,13 +441,19 @@ export class SessionContext implements McpSessionLike {
     let extensionTools: McpToolEntry[];
     let userDirectTools: McpToolEntry[];
     let t3Tools: McpToolEntry[];
+    let createCodemodeToolFn: ((deps: CodemodeDeps) => McpToolEntry) | undefined;
     try {
-      [extensionTools, userDirectTools, t3Tools] = await Promise.all([
-        opts.config.mcp.load_pi_extensions ? loadPiExtensions(opts.cwd, builtinNames) : Promise.resolve([]),
+      [extensionTools, userDirectTools, t3Tools, createCodemodeToolFn] = await Promise.all([
+        opts.config.mcp.load_pi_extensions
+          ? import("../mcp/extensions.ts").then((m) => m.loadPiExtensions(opts.cwd, builtinNames))
+          : Promise.resolve([]),
         opts.config.mcp.load_user_mcp === false && !(opts.mcpServers?.some((s) => s.name && s.name !== "t3-code"))
           ? Promise.resolve([])
           : userMcp.loadDirectTools(),
         t3Proxy ? t3Proxy.listTools() : Promise.resolve([]),
+        opts.config.mcp.enable_codemode !== false
+          ? import("../mcp/codemode.ts").then((m) => m.createCodemodeTool)
+          : Promise.resolve(undefined),
       ]);
     } catch (err) {
       t3Proxy?.dispose();
@@ -463,6 +471,7 @@ export class SessionContext implements McpSessionLike {
       extensionTools,
       userDirectTools,
       t3Tools,
+      createCodemodeToolFn,
     );
   }
 
@@ -496,7 +505,7 @@ export class SessionContext implements McpSessionLike {
       oldProxy?.dispose();
       refreshTasks.push(
         nextProxy.listTools(true).then((tools) => {
-          if (this.t3Proxy === nextProxy) {
+          if (!this.disposed && this.t3Proxy === nextProxy) {
             this.t3Tools = tools;
           }
         }),
@@ -525,7 +534,9 @@ export class SessionContext implements McpSessionLike {
         this.userMcp.addServerConfigs(changed);
         refreshTasks.push(
           this.userMcp.loadDirectTools().then((tools) => {
-            this.userDirectTools = tools;
+            if (!this.disposed) {
+              this.userDirectTools = tools;
+            }
           }),
         );
       }
@@ -541,9 +552,9 @@ export class SessionContext implements McpSessionLike {
   }
 
   async refreshTools(): Promise<void> {
-    if (!this.t3Proxy) return;
+    if (this.disposed || !this.t3Proxy) return;
     const refreshed = await this.t3Proxy.listTools(true);
-    if (refreshed.length > 0) {
+    if (!this.disposed && refreshed.length > 0) {
       this.t3Tools = refreshed;
     }
   }
@@ -880,6 +891,7 @@ export class SessionContext implements McpSessionLike {
     args: Record<string, unknown>,
     toolCallId?: string,
   ): Promise<boolean> {
+    if (this.disposed) return false;
     if (this.permissionMode === "full-access" || !this.askPermission) return true;
     const cached = this.permissionDecisions.get(toolName);
     if (cached === "allow") return true;
@@ -967,6 +979,10 @@ export class SessionContext implements McpSessionLike {
     if ((event.toolName === "write" || event.toolName === "edit") && typeof event.args.path === "string") {
       preEditText = readPreEditText(event.args.path, this.cwd);
       if (preEditText !== undefined) {
+        if (!this.preEditByToolCall.has(event.toolCallId) && this.preEditByToolCall.size >= MAX_PRE_EDIT_ENTRIES) {
+          const oldestKey = this.preEditByToolCall.keys().next().value;
+          if (oldestKey !== undefined) this.preEditByToolCall.delete(oldestKey);
+        }
         this.preEditByToolCall.set(event.toolCallId, preEditText);
       }
     }
@@ -1197,13 +1213,28 @@ export class SessionContext implements McpSessionLike {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.cancel();
+    this.activeTurn = null;
+    this.activeTurnUuid = null;
+    this.abortController = undefined;
+    this.inFlightToolCalls = 0;
+    this.pendingCompactionSummary = null;
+    this.pendingModeHandoff = null;
+    this.pendingHandoffReason = null;
     this.cleanupPendingImages();
     this.preEditByToolCall.clear();
     this.conversationSlots.clear();
     this.codemodeStore.clear();
     this.permissionDecisions.clear();
+    this.t3Tools = [];
+    this.userDirectTools = [];
+    this.extensionTools.length = 0;
+    this.codemodeTool = null;
+    this.emitUpdate = undefined;
+    this.askPermission = undefined;
     this.t3Proxy?.dispose();
+    this.t3Proxy = null;
     this.userMcp.dispose();
     this.piBridge.dispose();
   }

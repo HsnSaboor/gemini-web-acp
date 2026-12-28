@@ -14,6 +14,7 @@ const WAA_CREATE_URL = "https://waa-pa.clients6.google.com/$rpc/google.internal.
 const BROWSER_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 const DEFAULT_RETRY_DELAY_MS = 300;
+const DEFAULT_BOTGUARD_IDLE_MS = 600_000;
 const DEFAULT_INTERPRETER_CACHE_DIR = join(homedir(), ".config", "gemini-web-acp", "bg-interpreter-cache");
 const PEER_HUB_TIMEOUT_MS = 1500;
 export const TOKEN_SOFT_REFRESH_MS = 40_000;
@@ -43,6 +44,7 @@ export interface BotGuardSolverOptions {
   retryDelayMs?: number;
   interpreterCacheDir?: string;
   fetchFromHubUrl?: string;
+  idleTimeoutMs?: number;
 }
 
 interface BotGuardChallenge {
@@ -94,6 +96,27 @@ function isValidTokenResponse(response: unknown): response is string {
   return typeof response === "string" && response.length >= 100 && !response.startsWith("FNL");
 }
 
+function resolveBotGuardIdleMs(explicit?: number): number {
+  if (explicit !== undefined) {
+    return Number.isFinite(explicit) ? explicit : DEFAULT_BOTGUARD_IDLE_MS;
+  }
+  const raw = process.env.GEMINI_ACP_BOTGUARD_IDLE_MS;
+  if (raw === undefined || raw.trim() === "") return DEFAULT_BOTGUARD_IDLE_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : DEFAULT_BOTGUARD_IDLE_MS;
+}
+
+function triggerGc(full: boolean): void {
+  const bunRuntime = (globalThis as { Bun?: { gc?: (force?: boolean) => void } }).Bun;
+  if (typeof bunRuntime?.gc === "function") {
+    try {
+      bunRuntime.gc(full);
+    } catch {
+      // ignore runtime GC errors
+    }
+  }
+}
+
 export class BotGuardSolver {
   private clientPromise: Promise<BotGuardClientLike> | null = null;
   private client: BotGuardClientLike | null = null;
@@ -105,11 +128,16 @@ export class BotGuardSolver {
   private queue: Promise<void> = Promise.resolve();
   private peerTokenUrl: string | null = null;
   private peerTokenSecret: string | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposePromise: Promise<void> | null = null;
+  private clientInitializing = false;
+  private activeGenerations = 0;
   private readonly explicitApiKey?: string;
   private readonly fetchImpl: BotGuardFetchLike;
   private readonly createClientImpl: NonNullable<BotGuardSolverOptions["createClient"]>;
   private readonly retryDelayMs: number;
   private readonly interpreterCacheDir: string;
+  private readonly idleTimeoutMs: number;
 
   constructor(opts?: BotGuardSolverOptions) {
     this.explicitApiKey = opts?.apiKey;
@@ -120,9 +148,34 @@ export class BotGuardSolver {
         BotGuardClient.create(options as Parameters<typeof BotGuardClient.create>[0]) as Promise<BotGuardClientLike>);
     this.retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
     this.interpreterCacheDir = opts?.interpreterCacheDir ?? DEFAULT_INTERPRETER_CACHE_DIR;
+    this.idleTimeoutMs = resolveBotGuardIdleMs(opts?.idleTimeoutMs);
     if (opts?.fetchFromHubUrl?.trim()) {
       this.peerTokenUrl = opts.fetchFromHubUrl.trim();
     }
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private resetIdleTimer(): void {
+    this.clearIdleTimer();
+    if (this.idleTimeoutMs <= 0) return;
+    if (!this.dom && !this.client && !this.clientPromise) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.clientInitializing || this.activeGenerations > 0) {
+        this.resetIdleTimer();
+        return;
+      }
+      void this.releaseIdleResources().finally(() => {
+        triggerGc(false);
+      });
+    }, this.idleTimeoutMs);
+    this.idleTimer.unref?.();
   }
 
   /** Configure or clear a peer hub `/internal/botguard-token` URL for fast token reuse. */
@@ -245,7 +298,10 @@ export class BotGuardSolver {
     }
   }
 
-  async dispose(): Promise<void> {
+  private async performResourceTeardown(): Promise<void> {
+    this.clearIdleTimer();
+    this.prefetchedToken = null;
+    this.prefetchedTokenResult = null;
     await this.shutdownClient();
     const dom = this.dom;
     this.dom = null;
@@ -257,9 +313,54 @@ export class BotGuardSolver {
       }
     }
     this.restoreDomGlobals();
+  }
+
+  private async releaseIdleResources(): Promise<void> {
+    if (this.disposePromise) {
+      await this.disposePromise;
+      return;
+    }
+    let release!: () => void;
+    const previous = this.queue;
+    this.queue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await previous;
+      if (this.clientInitializing || this.activeGenerations > 0) {
+        return;
+      }
+      if (this.disposePromise) {
+        await this.disposePromise;
+        return;
+      }
+      const run = this.performResourceTeardown().finally(() => {
+        if (this.disposePromise === run) {
+          this.disposePromise = null;
+        }
+      });
+      this.disposePromise = run;
+      await run;
+    } finally {
+      release();
+    }
+  }
+
+  async dispose(): Promise<void> {
     if (sharedSolver === this) {
       sharedSolver = null;
     }
+    if (this.disposePromise) {
+      await this.disposePromise;
+      return;
+    }
+    const run = this.performResourceTeardown().finally(() => {
+      if (this.disposePromise === run) {
+        this.disposePromise = null;
+      }
+    });
+    this.disposePromise = run;
+    await run;
   }
 
   private async fetchChallenge(signal: AbortSignal): Promise<BotGuardChallenge> {
@@ -433,7 +534,12 @@ export class BotGuardSolver {
   }
 
   private async getClient(signal: AbortSignal): Promise<BotGuardClientLike> {
-    if (!this.clientPromise) this.clientPromise = this.initClient(signal);
+    if (!this.clientPromise) {
+      this.clientInitializing = true;
+      this.clientPromise = this.initClient(signal).finally(() => {
+        this.clientInitializing = false;
+      });
+    }
     try {
       const client = await raceWithSignal(this.clientPromise, signal);
       this.client = client;
@@ -448,10 +554,16 @@ export class BotGuardSolver {
   // does not pay the ~1.5s cold-start cost.
   async warm(signal?: AbortSignal): Promise<void> {
     const combined = combineTimeoutSignal(signal, 15000, "BotGuard timed out after 15000ms");
+    this.activeGenerations += 1;
     try {
+      while (this.disposePromise) {
+        await raceWithSignal(this.disposePromise, combined.signal);
+      }
       await this.getClient(combined.signal);
     } finally {
+      this.activeGenerations = Math.max(0, this.activeGenerations - 1);
       combined.cleanup();
+      this.resetIdleTimer();
     }
   }
 
@@ -555,31 +667,36 @@ export class BotGuardSolver {
   }
 
   async getToken(timeoutMs = 15000, signal?: AbortSignal): Promise<BotGuardToken> {
-    if (this.peerTokenUrl) {
-      const hubToken = await this.fetchTokenFromPeerHub(signal);
-      if (hubToken) return hubToken;
-    }
-    if (this.prefetchedToken) {
-      const pending = this.prefetchedToken;
-      this.prefetchedToken = null;
-      this.prefetchedTokenResult = null;
-      try {
-        const result = signal ? await raceWithSignal(pending, signal) : await pending;
-        const ageMs = Date.now() - result.generatedAtMs;
-        if (ageMs < TOKEN_HARD_TTL_MS) {
-          void this.prefetchToken();
-          return result.token;
-        }
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        // Prefetch failed; fall through to a fresh token generation.
+    try {
+      if (this.peerTokenUrl) {
+        const hubToken = await this.fetchTokenFromPeerHub(signal);
+        if (hubToken) return hubToken;
       }
+      if (this.prefetchedToken) {
+        const pending = this.prefetchedToken;
+        this.prefetchedToken = null;
+        this.prefetchedTokenResult = null;
+        try {
+          const result = signal ? await raceWithSignal(pending, signal) : await pending;
+          const ageMs = Date.now() - result.generatedAtMs;
+          if (ageMs < TOKEN_HARD_TTL_MS) {
+            void this.prefetchToken();
+            return result.token;
+          }
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          // Prefetch failed; fall through to a fresh token generation.
+        }
+      }
+      return await this.generateToken(timeoutMs, signal);
+    } finally {
+      this.resetIdleTimer();
     }
-    return this.generateToken(timeoutMs, signal);
   }
 
   private async generateToken(timeoutMs = 15000, signal?: AbortSignal): Promise<BotGuardToken> {
     if (signal?.aborted) throw createAbortError(signal);
+    this.activeGenerations += 1;
     let release!: () => void;
     const previous = this.queue;
     this.queue = new Promise<void>((resolve) => {
@@ -603,6 +720,9 @@ export class BotGuardSolver {
         );
         const snapshotStartedAt = performance.now();
         try {
+          while (this.disposePromise) {
+            await raceWithSignal(this.disposePromise, combined.signal);
+          }
           const client = await this.getClient(combined.signal);
           const response = await raceWithSignal(client.snapshot({}, timeoutMs), combined.signal);
           if (!isValidTokenResponse(response)) {
@@ -638,12 +758,14 @@ export class BotGuardSolver {
       }
       throw new Error("BotGuard unavailable");
     } finally {
+      this.activeGenerations = Math.max(0, this.activeGenerations - 1);
       if (acquired) {
         release();
       } else {
         // Preserve mutual exclusion for subsequent waiters until `previous` actually finishes.
         previous.finally(release);
       }
+      this.resetIdleTimer();
     }
   }
 }

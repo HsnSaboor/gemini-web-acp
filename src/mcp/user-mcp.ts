@@ -5,6 +5,7 @@ import { expandHome, logStderr } from "../config.ts";
 import { StreamableHttpMcpClient, raceWithSignal } from "./http-client.ts";
 import {
   normalizeContentBlocks,
+  normalizeNamespaceName,
   redactSecrets,
   redactUriCredentials,
   textResult,
@@ -12,6 +13,8 @@ import {
   type McpToolResult,
   type ToolExecContext,
 } from "./result-utils.ts";
+
+export { normalizeNamespaceName };
 
 export type McpExposureMode = "codemode" | "direct";
 
@@ -702,10 +705,6 @@ class HttpMcpClient implements McpClientTransport {
       this.client = null;
     }
   }
-}
-
-export function normalizeNamespaceName(name: string): string {
-  return name.replace(/[^a-zA-Z0-9_]/g, "_");
 }
 
 /**
