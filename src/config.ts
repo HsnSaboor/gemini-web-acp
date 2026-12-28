@@ -131,6 +131,8 @@ export interface GeminiHttpConfig {
   fallback_enabled: boolean;
   ardia_socket_path?: string;
   artifact_dir: string;
+  artifact_max_bytes: number;
+  artifact_stall_timeout_ms: number;
   cookies_dir: string;
   calibration_path: string;
 }
@@ -235,6 +237,8 @@ export function defaultConfig(secret = randomBytes(24).toString("hex")): AppConf
       fallback_engine: "ardia",
       fallback_enabled: false,
       artifact_dir: ".gemini-artifacts",
+      artifact_max_bytes: 262_144_000,
+      artifact_stall_timeout_ms: 30_000,
       cookies_dir: COOKIES_DIR,
       calibration_path: CALIBRATION_PATH,
     },
@@ -324,6 +328,12 @@ export function loadConfig(configPath?: string): AppConfig {
     : base.gemini_http.cookie_keepalive_sec;
   gemini_http.cookie_rotation_mode =
     gemini_http.cookie_rotation_mode === "active" ? "active" : "passive";
+  gemini_http.artifact_max_bytes = Number.isFinite(gemini_http.artifact_max_bytes)
+    ? Math.max(1_048_576, Math.floor(gemini_http.artifact_max_bytes))
+    : base.gemini_http.artifact_max_bytes;
+  gemini_http.artifact_stall_timeout_ms = Number.isFinite(gemini_http.artifact_stall_timeout_ms)
+    ? Math.max(5_000, Math.floor(gemini_http.artifact_stall_timeout_ms))
+    : base.gemini_http.artifact_stall_timeout_ms;
   gemini_http.cookies_dir = expandHome(gemini_http.cookies_dir);
   gemini_http.calibration_path = expandHome(gemini_http.calibration_path);
   telemetry.db_path = expandHome(telemetry.db_path);

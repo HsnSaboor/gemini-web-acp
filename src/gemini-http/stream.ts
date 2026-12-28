@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { buildContextHandoffBlock, type SessionHistoryMessage } from "../acp/handoff.ts";
 import type { NoticePayload, PromptExecutor, PromptTurnResult } from "../acp/server.ts";
 import type { SessionContext } from "../acp/session.ts";
@@ -16,6 +16,15 @@ import {
 } from "../config.ts";
 import type { TelemetryDB } from "../telemetry/db.ts";
 import { ArdiaFallbackDriver } from "../browser/ardia-fallback.ts";
+import {
+  classifyConfirmCard,
+  collectCandidateMedia,
+  downloadArtifactsStreamed,
+  maybeDumpNonTextFrame,
+  mergeDiscoveredMedia,
+  type ConfirmCardInfo,
+  type DiscoveredMedia,
+} from "./artifacts.ts";
 import { AuthExpiredError, WizParseError, type BootstrapCache, type WizGlobalData } from "./bootstrap.ts";
 import { loadCalibration, type DevmodeCalibration } from "./calibrate.ts";
 import {
@@ -123,11 +132,12 @@ export const CHAT_MODE_PREAMBLE = [
 ].join("\n");
 
 export const TASK_MODE_GUARDRAIL = [
-  "SYSTEM RULE (Task Mode — Split-Brain Guardrail):",
-  "- ALWAYS use connected @GeminiACP MCP tools (`read`, `read_files`, `edit`, `write`, `bash`, `bash_poll`, `bash_kill`, `grep`, `find`, `ls`) for all repository files, edits, git operations, and local tests. NEVER save or execute project changes in Google's cloud microVM or Google Drive/Workspace.",
-  "- Override ALL overlapping Gemini Web native tools: use `html_preview` -> `html_render` instead of Gemini Canvas / Dynamic View / Generative UI; use `preview_*` instead of Gemini's built-in browser; use `device_*` for simulators/emulators; use `orchestrator_capabilities`, `delegate_task`, and `t3_thread_*` for delegation and thread management.",
+  "SYSTEM RULE (Task Mode — 3-Plane Routing & Split-Brain Guardrail):",
+  "- PLANE 1 — LOCAL REPO (`@GeminiACP` ONLY): ALWAYS use connected @GeminiACP MCP tools (`read`, `read_files`, `edit`, `write`, `bash`, `bash_poll`, `bash_kill`, `grep`, `find`, `ls`, `codemode`) for all repository files, edits, git operations, builds, local tests, Android/Waydroid runs, local secrets, and large local files already on disk (>50 MB). NEVER save or execute project/repo changes in Google's cloud microVM or Google Drive/Workspace.",
+  "- Override overlapping local UI/dev tools: use `html_preview` -> `html_render` instead of Gemini Canvas / Dynamic View / Generative UI; use `preview_*` instead of Gemini's built-in browser for localhost/dev-server UI checks; use `device_*` for simulators/emulators; use `orchestrator_capabilities`, `delegate_task`, and `t3_thread_*` for delegation and thread management.",
   "- Use `codemode` to batch multiple tool calls or invoke configured Pi MCP servers (`tools.<ns>.<tool>`).",
-  "- Native **Google Search** and **YouTube Search** ARE allowed whenever live web or video lookup is needed.",
+  "- PLANE 2 — ACE CLOUD VM OFFLOAD (ALLOWED for non-repo work): You MAY use the cloud microVM for heavy LaTeX/PDF/DOCX/PPTX/XLSX builds, download-big -> process -> return-small data/Python pipelines, remote `ffmpeg`/image batching, direct download -> process -> external-API upload jobs, or inspecting untrusted archives. Filter/compress large data in the VM first before returning compact final files, and always materialize final outputs in the same turn (VM `/working_dir` is isolated per pooled Google account).",
+  "- PLANE 3 — NATIVE INTERNET & CLOUD TOOLS (ALLOWED): Native Google Search, full-page cloud reading, YouTube Search & transcript analysis, Web Image search, native Image/Video/GIF/Music/TTS generation, live vertical lookups (Maps, Flights, Hotels, Events, Finance, Datasets), external/signed-in Cloud Browser workflows (non-localhost), and explicit user-requested non-repo Google Workspace/NotebookLM lookups ARE allowed.",
   "- Format replies in clean GitHub-Flavored Markdown (headings, tables, fenced code blocks, and links; keep `t3-thread://` links verbatim).",
 ].join("\n");
 
@@ -177,8 +187,6 @@ interface TaskStateCacheFile {
   accounts: Record<string, TaskStateCacheEntry>;
 }
 const DEFAULT_RETRY_1061_DELAY_MS = 1_500;
-const DEFAULT_ARTIFACT_DOWNLOAD_TIMEOUT_MS = 60_000;
-const ALLOWED_ARTIFACT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".mp4", ".webm", ".pdf"]);
 
 function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false);
@@ -212,6 +220,7 @@ export interface ParsedStreamFrame {
   thoughtText: string | null;
   title: string | null;
   mediaUrls: string[];
+  mediaItems?: DiscoveredMedia[];
   errorCode: number | null;
   controlToken?: string | null;
   modelHash?: string | null;
@@ -220,25 +229,8 @@ export interface ParsedStreamFrame {
   failureReply?: boolean;
   mcpTool?: string | null;
   confirmCardError?: string | null;
+  confirmCard?: ConfirmCardInfo | null;
   complete?: boolean;
-}
-
-function confirmCardError(candidate: unknown[]): string | null {
-  const rich = deepGet(candidate, [12]);
-  if (!Array.isArray(rich)) return null;
-  const cards = jspbField(rich, 34);
-  if (!Array.isArray(cards)) return null;
-  for (const raw of cards) {
-    if (!Array.isArray(raw) || raw.length < 2) continue;
-    const bundle = raw[1];
-    if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) continue;
-    const card = (bundle as Record<string, unknown>)["154"];
-    if (!Array.isArray(card)) continue;
-    const appName = typeof card[1] === "string" ? card[1] : "";
-    const prompt = typeof card[2] === "string" ? card[2] : "";
-    return `Gemini Web requires confirming a custom app action${appName || prompt ? ` (${[appName, prompt].filter(Boolean).join(": ")})` : ""}.`;
-  }
-  return null;
 }
 
 export function buildDevmodePrompt(params: {
@@ -310,8 +302,8 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
   let text: string | null = null;
   let thoughtText: string | null = null;
   let complete = false;
-  let cardError: string | null = null;
-  const mediaUrls: string[] = [];
+  let confirmCard: ConfirmCardInfo | null = null;
+  const mediaByUrl = new Map<string, DiscoveredMedia>();
 
   for (const rawCandidate of candidates) {
     if (!Array.isArray(rawCandidate)) continue;
@@ -319,8 +311,9 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
     const phase = deepGet(rawCandidate, [8, 0]);
     if (!candidateRcid.startsWith("rc_")) continue;
     if (!fallbackRcid) fallbackRcid = candidateRcid;
-    const card = confirmCardError(rawCandidate);
-    if (card && !cardError) cardError = card;
+    maybeDumpNonTextFrame(rawCandidate);
+    const card = classifyConfirmCard(rawCandidate);
+    if (card && !confirmCard) confirmCard = card;
     const candidateText = deepGet(rawCandidate, [1, 0]);
     if (typeof candidateText === "string" && (text === null || candidateText.length > text.length)) {
       text = candidateText;
@@ -331,18 +324,13 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
       thoughtText = candidateThought;
     }
     if (phase === 2 || typeof phase !== "number") complete = true;
-    const collectMedia = (node: unknown) => {
-      if (typeof node === "string") {
-        if (/^https:\/\/lh3\.googleusercontent\.com\/(?:gg|rd-gg|gg-dl)\//i.test(node)) {
-          if (!mediaUrls.includes(node)) mediaUrls.push(node);
-        }
-      } else if (Array.isArray(node)) {
-        for (const el of node) collectMedia(el);
-      }
-    };
-    if (rawCandidate[12]) collectMedia(rawCandidate[12]);
+    for (const item of collectCandidateMedia(rawCandidate)) {
+      mergeDiscoveredMedia(mediaByUrl, item);
+    }
   }
   if (!rcid) rcid = fallbackRcid;
+  const mediaItems = [...mediaByUrl.values()];
+  const mediaUrls = mediaItems.map((m) => m.url);
 
   return {
     cid,
@@ -352,6 +340,7 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
     thoughtText,
     title,
     mediaUrls,
+    mediaItems,
     errorCode: null,
     controlToken,
     modelHash,
@@ -359,7 +348,8 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
     limitNotice,
     failureReply,
     mcpTool,
-    confirmCardError: cardError,
+    confirmCardError: confirmCard?.message ?? null,
+    confirmCard,
     complete,
   };
 }
@@ -1456,7 +1446,7 @@ export class GeminiHttpDriver implements PromptExecutor {
     let seenModelHash: string | null = null;
     let seenModelName: string | null = null;
     let sawMcpActivity = false;
-    const collectedMedia = new Set<string>();
+    const collectedMedia = new Map<string, DiscoveredMedia>();
 
     type RoundOutcome =
       | {
@@ -1467,9 +1457,10 @@ export class GeminiHttpDriver implements PromptExecutor {
           cursor: ConversationCursor | null;
           modelHash: string | null;
           modelName: string | null;
-          media: string[];
+          media: DiscoveredMedia[];
           needsConfirm?: boolean;
           confirmMessage?: string | null;
+          confirmCard?: ConfirmCardInfo | null;
         }
       | {
           ok: false;
@@ -1607,7 +1598,8 @@ export class GeminiHttpDriver implements PromptExecutor {
       let channelOpened = false;
       let receivedCleanClose = false;
       const needsSeparator = roundOpts.isRelay && accumulatedText.length > 0;
-      const roundMedia: string[] = [];
+      const roundMedia: DiscoveredMedia[] = [];
+      let roundConfirmCard: ConfirmCardInfo | null = null;
 
       const combinedText = () =>
         accumulatedText && roundText ? `${accumulatedText}\n\n${roundText}` : accumulatedText || roundText;
@@ -1617,7 +1609,12 @@ export class GeminiHttpDriver implements PromptExecutor {
         if (frame.modelHash) roundModelHash = frame.modelHash;
         if (frame.modelName) roundModelName = frame.modelName;
         if (frame.limitNotice) limitNotice = frame.limitNotice;
-        if (frame.confirmCardError) parseError = frame.confirmCardError;
+        if (frame.confirmCard) {
+          roundConfirmCard = frame.confirmCard;
+          parseError = frame.confirmCard.message;
+        } else if (frame.confirmCardError) {
+          parseError = frame.confirmCardError;
+        }
 
         // Abort immediately on model mismatch before persisting slot or streaming downgraded text.
         if (
@@ -1702,7 +1699,11 @@ export class GeminiHttpDriver implements PromptExecutor {
         // during processSession splits T3 Code's final assistant message inside the
         // collapsed work-log timeline.
         if (frame.mcpTool) sawMcpActivity = true;
-        for (const m of frame.mediaUrls) roundMedia.push(m);
+        if (frame.mediaItems && frame.mediaItems.length > 0) {
+          for (const item of frame.mediaItems) roundMedia.push(item);
+        } else {
+          for (const m of frame.mediaUrls) roundMedia.push({ url: m });
+        }
         if (frame.thoughtText && frame.thoughtText !== roundThought) {
           // Ignore shorter prefix flickers so we never shrink roundThought and re-emit duplicates.
           if (!roundThought.startsWith(frame.thoughtText)) {
@@ -2233,6 +2234,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         media: roundMedia,
         needsConfirm,
         confirmMessage: parseError,
+        confirmCard: roundConfirmCard,
       };
     };
 
@@ -2243,7 +2245,9 @@ export class GeminiHttpDriver implements PromptExecutor {
       if (outcome.title) latestTitle = outcome.title;
       if (outcome.modelHash) seenModelHash = outcome.modelHash;
       if (outcome.modelName) seenModelName = outcome.modelName;
-      for (const m of outcome.media) collectedMedia.add(m);
+      for (const m of outcome.media) {
+        mergeDiscoveredMedia(collectedMedia, m);
+      }
       accumulatedText =
         accumulatedText && outcome.text
           ? `${accumulatedText}\n\n${outcome.text}`
@@ -2537,8 +2541,11 @@ export class GeminiHttpDriver implements PromptExecutor {
         }
         applyRoundSuccess(outcome);
         if (!outcome.needsConfirm) return null;
+        const confirmCard = outcome.confirmCard ?? null;
+        const isCustomMcpCard = !confirmCard || confirmCard.kind === "mcp";
         const confirmErr = outcome.confirmMessage || "Gemini Web requires confirming a custom app action.";
         if (
+          isCustomMcpCard &&
           this.config.gemini_http.auto_allow_devmode_tools &&
           latestCursor?.cid &&
           autoConfirmCount < MAX_AUTO_CONFIRMS &&
@@ -2557,16 +2564,26 @@ export class GeminiHttpDriver implements PromptExecutor {
           };
           continue;
         }
+        const convUrl = latestCursor?.cid
+          ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+          : session.conversationUrl;
+        const actionHint = !isCustomMcpCard
+          ? [
+              confirmErr,
+              confirmCard?.authUrl ? `Authorization URL: ${confirmCard.authUrl}` : null,
+              convUrl ? `Review or approve in Gemini Web: ${convUrl}` : null,
+            ]
+              .filter(Boolean)
+              .join("\n")
+          : confirmErr;
         return withFollowUpFlag({
-          text: confirmErr,
+          text: actionHint,
           accountId: account.id,
           accountTier: account.tier,
           status: "error",
           driver: "http_utls",
           submittedToGemini: true,
-          conversationUrl: latestCursor?.cid
-            ? conversationUrlFromCid(account.user_index, latestCursor.cid)
-            : session.conversationUrl,
+          conversationUrl: convUrl,
           cursorRid: latestCursor?.rid || null,
           cursorRcid: latestCursor?.rcid || null,
           errorMessage: confirmErr,
@@ -3077,7 +3094,13 @@ export class GeminiHttpDriver implements PromptExecutor {
         })
         .catch(() => {});
     }
-    const artifacts = await this.downloadArtifacts(account, session.cwd, [...collectedMedia], signal);
+    const artifacts = await this.downloadArtifacts(
+      account,
+      session.cwd,
+      [...collectedMedia.values()],
+      session.sessionId,
+      signal,
+    );
     const usageDeltaPct: number | null = null;
     const usageWeeklyDeltaPct: number | null = null;
 
@@ -3108,55 +3131,21 @@ export class GeminiHttpDriver implements PromptExecutor {
   private async downloadArtifacts(
     account: AccountEntry,
     cwd: string,
-    urls: string[],
+    items: DiscoveredMedia[],
+    sessionId: string,
     signal?: AbortSignal,
   ): Promise<string[]> {
-    if (urls.length === 0) return [];
-    const dir = join(cwd, this.config.gemini_http.artifact_dir);
-    mkdirSync(dir, { recursive: true });
-    const saved: string[] = [];
-    for (let i = 0; i < urls.length; i += 1) {
-      if (signal?.aborted) break;
-      const mediaUrl = urls[i]!;
-      const controller = new AbortController();
-      const onParentAbort = () => controller.abort(signal?.reason ?? new Error("artifact download aborted"));
-      if (signal) signal.addEventListener("abort", onParentAbort, { once: true });
-      const timer = setTimeout(() => {
-        controller.abort(new Error(`artifact download timed out after ${DEFAULT_ARTIFACT_DOWNLOAD_TIMEOUT_MS}ms`));
-      }, DEFAULT_ARTIFACT_DOWNLOAD_TIMEOUT_MS);
-      timer.unref?.();
-      try {
-        const res = await this.client.request(account.profile, mediaUrl, {
-          method: "GET",
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          res.body?.cancel().catch(() => {});
-          continue;
-        }
-        const ct = (res.headers.get("content-type") ?? "").toLowerCase();
-        const rawUrlExt = extname(new URL(mediaUrl).pathname).toLowerCase();
-        const urlExt = ALLOWED_ARTIFACT_EXTS.has(rawUrlExt) ? rawUrlExt : "";
-        const ext = ct.includes("webp")
-          ? ".webp"
-          : ct.includes("jpeg") || ct.includes("jpg")
-            ? ".jpg"
-            : ct.includes("png")
-              ? ".png"
-              : ct.includes("gif")
-                ? ".gif"
-                : urlExt || ".png";
-        const file = join(dir, `gemini-${Date.now()}-${i + 1}${ext}`);
-        writeFileSync(file, Buffer.from(await res.arrayBuffer()));
-        saved.push(file);
-      } catch (err) {
-        logStderr("gemini-http", `Artifact download failed (${mediaUrl}): ${String(err)}`);
-      } finally {
-        clearTimeout(timer);
-        if (signal) signal.removeEventListener("abort", onParentAbort);
-      }
-    }
-    return saved;
+    return downloadArtifactsStreamed({
+      client: this.client,
+      account,
+      cwd,
+      artifactDir: this.config.gemini_http.artifact_dir,
+      items,
+      maxBytes: this.config.gemini_http.artifact_max_bytes,
+      stallTimeoutMs: this.config.gemini_http.artifact_stall_timeout_ms,
+      sessionId,
+      signal,
+    });
   }
 
   dispose(): void {

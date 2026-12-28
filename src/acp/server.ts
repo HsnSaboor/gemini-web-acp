@@ -27,6 +27,7 @@ import {
   type SessionHistoryMessage,
 } from "./handoff.ts";
 import { buildAvailableCommands, discoverSkills, matchReferencedSkills, readSkillBody } from "./skills.ts";
+import { formatArtifactsMarkdown } from "./artifact-format.ts";
 import { formatAccountUsage, formatDailyStats, formatSessionsList } from "../telemetry/cli-report.ts";
 import { perfLog } from "../perf.ts";
 import {
@@ -1483,7 +1484,7 @@ export class AcpServer {
           sessionUpdate: "agent_message_chunk",
           content: {
             type: "text",
-            text: `\n\nSaved artifacts:\n${result.artifacts.map((a) => `- ${a}`).join("\n")}\n`,
+            text: formatArtifactsMarkdown(session.cwd, result.artifacts),
           },
         });
       }

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,7 +10,15 @@ import {
 } from "../src/acp/handoff.ts";
 import { AcpServer, type PromptExecutor, type PromptTurnResult } from "../src/acp/server.ts";
 import { SessionContext } from "../src/acp/session.ts";
-import { defaultConfig } from "../src/config.ts";
+import { defaultConfig, loadConfig } from "../src/config.ts";
+import {
+  ALLOWED_ARTIFACT_EXTS,
+  extForMime,
+  isImageExt,
+  mimeForFile,
+  parseContentDispositionFilename,
+  resolveArtifactFilename,
+} from "../src/mime-utils.ts";
 import { TelemetryDB } from "../src/telemetry/db.ts";
 
 const tempDirs: string[] = [];
@@ -638,6 +646,171 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     } finally {
       db.close();
     }
+  });
+
+  test("buildContextHandoffBlock appends Cloud VM isolation note only when rotating across different accounts", () => {
+    const history = [
+      {
+        session_id: "sess-vm-note",
+        role: "user" as const,
+        content: "Create report.pdf in the sandbox",
+        interaction_mode: "task" as const,
+      },
+      {
+        session_id: "sess-vm-note",
+        role: "assistant" as const,
+        content: "Saved report.pdf",
+        interaction_mode: "task" as const,
+      },
+    ];
+
+    const failover = buildContextHandoffBlock({
+      reason: "account_failover",
+      cwd: "/tmp/proj",
+      fromAccount: "mualim-pro",
+      toAccount: "alsaboor1-pro",
+      history,
+    });
+    expect(failover).toContain(
+      "Cloud VM note: /working_dir is isolated per Google account; files from mualim-pro's VM are not mounted here — re-fetch or use local .gemini-artifacts/.",
+    );
+
+    const sameAccount = buildContextHandoffBlock({
+      reason: "mode_switch",
+      cwd: "/tmp/proj",
+      fromAccount: "mualim-pro",
+      toAccount: "mualim-pro",
+      fromMode: "chat",
+      toMode: "task",
+      history,
+    });
+    expect(sameAccount).not.toContain("Cloud VM note:");
+
+    const missingAccount = buildContextHandoffBlock({
+      reason: "session_resume",
+      cwd: "/tmp/proj",
+      fromAccount: "mualim-pro",
+      history,
+    });
+    expect(missingAccount).not.toContain("Cloud VM note:");
+  });
+
+  test("mime-utils helpers: parseContentDispositionFilename, resolveArtifactFilename, isImageExt, and archive/Office/LaTeX maps", () => {
+    expect(mimeForFile("archive.zip")).toBe("application/zip");
+    expect(mimeForFile("bundle.gz")).toBe("application/gzip");
+    expect(mimeForFile("paper.tex")).toBe("application/x-tex");
+
+    expect(
+      extForMime("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ).toBe("docx");
+    expect(
+      extForMime("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ).toBe("xlsx");
+    expect(
+      extForMime("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    ).toBe("pptx");
+    expect(extForMime("application/zip")).toBe("zip");
+    expect(extForMime("application/x-zip-compressed")).toBe("zip");
+    expect(extForMime("application/gzip")).toBe("gz");
+    expect(extForMime("application/x-gzip")).toBe("gz");
+    expect(extForMime("application/x-tex")).toBe("tex");
+    expect(extForMime("text/x-tex")).toBe("tex");
+    expect(extForMime("application/octet-stream")).toBe("bin");
+
+    expect(ALLOWED_ARTIFACT_EXTS.has(".pdf")).toBe(true);
+    expect(ALLOWED_ARTIFACT_EXTS.has(".docx")).toBe(true);
+    expect(ALLOWED_ARTIFACT_EXTS.has(".tex")).toBe(true);
+    expect(ALLOWED_ARTIFACT_EXTS.has(".zip")).toBe(true);
+    expect(ALLOWED_ARTIFACT_EXTS.has(".gz")).toBe(true);
+    expect(ALLOWED_ARTIFACT_EXTS.has(".exe")).toBe(false);
+
+    expect(isImageExt(".png")).toBe(true);
+    expect(isImageExt("jpg")).toBe(true);
+    expect(isImageExt("WEBP")).toBe(true);
+    expect(isImageExt("/tmp/dir/photo.HEIC")).toBe(true);
+    expect(isImageExt("report.pdf")).toBe(false);
+    expect(isImageExt(".bin")).toBe(false);
+    expect(isImageExt("")).toBe(false);
+
+    expect(
+      parseContentDispositionFilename(
+        `attachment; filename="fallback.txt"; filename*=UTF-8''my%20report%20%E2%9C%93.pdf`,
+      ),
+    ).toBe("my report ✓.pdf");
+    expect(
+      parseContentDispositionFilename(`attachment; filename="../dir/sub\\secret\u0007.docx"`),
+    ).toBe("secret.docx");
+    expect(parseContentDispositionFilename(`inline; filename=notes.md`)).toBe("notes.md");
+    expect(parseContentDispositionFilename(`attachment; filename=".."`)).toBeNull();
+    expect(parseContentDispositionFilename(null)).toBeNull();
+
+    expect(
+      resolveArtifactFilename({
+        contentDisposition: `attachment; filename="quarterly.xlsx"`,
+        contentType: "application/octet-stream",
+        mediaUrl: "https://example.com/download?id=1",
+        fallbackBase: "artifact_1",
+      }),
+    ).toBe("quarterly.xlsx");
+    expect(
+      resolveArtifactFilename({
+        contentDisposition: null,
+        contentType: "application/octet-stream",
+        mediaUrl: "https://example.com/files/archive.zip?sig=abc",
+        fallbackBase: "artifact_2",
+      }),
+    ).toBe("artifact_2.zip");
+    expect(
+      resolveArtifactFilename({
+        contentDisposition: `attachment; filename="draft.exe"`,
+        contentType: "application/pdf",
+        mediaUrl: "https://example.com/blob",
+        fallbackBase: "artifact_3",
+      }),
+    ).toBe("draft.pdf");
+    expect(
+      resolveArtifactFilename({
+        contentDisposition: null,
+        contentType: "application/octet-stream",
+        mediaUrl: "https://example.com/blob",
+        fallbackBase: "artifact_4",
+      }),
+    ).toBe("artifact_4.bin");
+  });
+
+  test("config defaults and loadConfig clamping for artifact_max_bytes and artifact_stall_timeout_ms", () => {
+    const def = defaultConfig();
+    expect(def.gemini_http.artifact_max_bytes).toBe(262_144_000);
+    expect(def.gemini_http.artifact_stall_timeout_ms).toBe(30_000);
+
+    const dir = makeTempDir();
+    const lowPath = join(dir, "low.json");
+    writeFileSync(
+      lowPath,
+      JSON.stringify({
+        gemini_http: {
+          artifact_max_bytes: 512,
+          artifact_stall_timeout_ms: 100,
+        },
+      }),
+    );
+    const lowCfg = loadConfig(lowPath);
+    expect(lowCfg.gemini_http.artifact_max_bytes).toBe(1_048_576);
+    expect(lowCfg.gemini_http.artifact_stall_timeout_ms).toBe(5_000);
+
+    const customPath = join(dir, "custom.json");
+    writeFileSync(
+      customPath,
+      JSON.stringify({
+        gemini_http: {
+          artifact_max_bytes: 10 * 1024 * 1024,
+          artifact_stall_timeout_ms: 45_000,
+        },
+      }),
+    );
+    const customCfg = loadConfig(customPath);
+    expect(customCfg.gemini_http.artifact_max_bytes).toBe(10 * 1024 * 1024);
+    expect(customCfg.gemini_http.artifact_stall_timeout_ms).toBe(45_000);
   });
 
 });

@@ -300,6 +300,11 @@ export function buildContextHandoffBlock(params: BuildHandoffParams): string {
   } else if (params.reason === "session_resume") {
     headerLines.push("Continuing a previously active session from recorded history.");
   }
+  if (params.fromAccount && params.toAccount && params.fromAccount !== params.toAccount) {
+    headerLines.push(
+      `Cloud VM note: /working_dir is isolated per Google account; files from ${params.fromAccount}'s VM are not mounted here — re-fetch or use local .gemini-artifacts/.`,
+    );
+  }
 
   const footer = "</context_handoff>";
   const header = headerLines.join("\n") + "\n\nConversation history (oldest -> newest):\n";
