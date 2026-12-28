@@ -111,6 +111,15 @@ export interface QuotaSnapshotRecord {
   raw_json?: string | null;
   source_rpc?: string | null;
   trigger_reason: QuotaTriggerReason;
+  trigger_detail?: string | null;
+}
+
+export interface RateLimitEventRow {
+  captured_at: string;
+  account_id: string;
+  window_type: string;
+  remaining_percent: number | null;
+  trigger_detail: string | null;
 }
 
 export interface DailyStatsRow {
@@ -479,6 +488,7 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
   raw_json TEXT,
   source_rpc TEXT DEFAULT 'jSf9Qc',
   trigger_reason TEXT NOT NULL,
+  trigger_detail TEXT,
   captured_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
@@ -746,9 +756,9 @@ export class TelemetryDB {
 
     this.insertQuotaStmt = this.db.prepare(`
       INSERT INTO quota_snapshots (
-        account_id, window_type, used_percent, remaining_percent, resets_at, raw_json, source_rpc, trigger_reason
+        account_id, window_type, used_percent, remaining_percent, resets_at, raw_json, source_rpc, trigger_reason, trigger_detail
       ) VALUES (
-        $account_id, $window_type, $used_percent, $remaining_percent, $resets_at, $raw_json, $source_rpc, $trigger_reason
+        $account_id, $window_type, $used_percent, $remaining_percent, $resets_at, $raw_json, $source_rpc, $trigger_reason, $trigger_detail
       )
     `);
 
@@ -863,6 +873,7 @@ export class TelemetryDB {
     addColIfMissing("turns", "thinking_level", "TEXT NOT NULL DEFAULT 'high'");
     addColIfMissing("turns", "usage_5h_delta_pct", "REAL");
     addColIfMissing("quota_snapshots", "source_rpc", "TEXT DEFAULT 'jSf9Qc'");
+    addColIfMissing("quota_snapshots", "trigger_detail", "TEXT");
     addColIfMissing("session_conversations", "cursor_rid", "TEXT");
     addColIfMissing("session_conversations", "cursor_rcid", "TEXT");
 
@@ -1352,7 +1363,20 @@ export class TelemetryDB {
       $raw_json: snap.raw_json ?? null,
       $source_rpc: snap.source_rpc ?? "jSf9Qc",
       $trigger_reason: snap.trigger_reason,
+      $trigger_detail: snap.trigger_detail ?? null,
     });
+  }
+
+  getRecentRateLimitEvents(limit = 15): RateLimitEventRow[] {
+    return this.db
+      .prepare(`
+        SELECT captured_at, account_id, window_type, remaining_percent, trigger_detail
+        FROM quota_snapshots
+        WHERE trigger_reason = 'rate_limit'
+        ORDER BY id DESC
+        LIMIT $limit
+      `)
+      .all({ $limit: limit }) as RateLimitEventRow[];
   }
 
   /**

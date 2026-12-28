@@ -1827,7 +1827,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         await channel.terminate().catch(() => {});
         receivedCleanClose = true;
         if (/HTTP 429/.test(errMsg)) {
-          const snap = await this.pool.captureAccountUsage(account, "rate_limit");
+          const snap = await this.pool.captureAccountUsage(account, "rate_limit", "HTTP 429");
           const rem5h = snap?.fiveHourRemainingPct !== null && snap?.fiveHourRemainingPct !== undefined ? `${Math.round(snap.fiveHourRemainingPct)}% 5h` : "unknown 5h";
           const remWk = snap?.weeklyRemainingPct !== null && snap?.weeklyRemainingPct !== undefined ? `${Math.round(snap.weeklyRemainingPct)}% wk` : "unknown wk";
           const canRetrySameAccount = !transientRateLimitRetried && !hasEmittedAnswerText && hasRealQuotaRemaining(snap);
@@ -1969,7 +1969,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       if (bardCode !== null) {
         const code = bardCode;
         if ([1030, 1036, 1037, 1068, 1095].includes(code)) {
-          const snap = await this.pool.captureAccountUsage(account, "rate_limit");
+          const snap = await this.pool.captureAccountUsage(account, "rate_limit", `Bard ${code}`);
           const rem5h = snap?.fiveHourRemainingPct !== null && snap?.fiveHourRemainingPct !== undefined ? `${Math.round(snap.fiveHourRemainingPct)}% 5h` : "unknown 5h";
           const remWk = snap?.weeklyRemainingPct !== null && snap?.weeklyRemainingPct !== undefined ? `${Math.round(snap.weeklyRemainingPct)}% wk` : "unknown wk";
           const canRetrySameAccount = !transientRateLimitRetried && !hasEmittedAnswerText && hasRealQuotaRemaining(snap);
@@ -2106,11 +2106,11 @@ export class GeminiHttpDriver implements PromptExecutor {
       }
 
       if ((!hasEmittedAnswerText && isRateLimitText(roundText)) || limitNotice) {
-        const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-        const rem5h = snap?.fiveHourRemainingPct !== null && snap?.fiveHourRemainingPct !== undefined ? `${Math.round(snap.fiveHourRemainingPct)}% 5h` : "unknown 5h";
-        const remWk = snap?.weeklyRemainingPct !== null && snap?.weeklyRemainingPct !== undefined ? `${Math.round(snap.weeklyRemainingPct)}% wk` : "unknown wk";
         const noticeStr = limitNotice as string | null;
         const triggerDetail = noticeStr ? `notice: ${noticeStr.slice(0, 80)}` : "rate-limit text";
+        const snap = await this.pool.captureAccountUsage(account, "rate_limit", triggerDetail);
+        const rem5h = snap?.fiveHourRemainingPct !== null && snap?.fiveHourRemainingPct !== undefined ? `${Math.round(snap.fiveHourRemainingPct)}% 5h` : "unknown 5h";
+        const remWk = snap?.weeklyRemainingPct !== null && snap?.weeklyRemainingPct !== undefined ? `${Math.round(snap.weeklyRemainingPct)}% wk` : "unknown wk";
         const canRetrySameAccount = !transientRateLimitRetried && !hasEmittedAnswerText && hasRealQuotaRemaining(snap);
         if (canRetrySameAccount) {
           logStderr("gemini-http", `Transient rate-limit response (${triggerDetail}) on ${account.id} (${rem5h}, ${remWk} left) — retrying once on same account`);

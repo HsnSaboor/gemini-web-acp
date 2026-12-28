@@ -320,6 +320,7 @@ export class GeminiHttpPool {
   async captureAccountUsage(
     account: AccountEntry,
     reason: QuotaTriggerReason = "manual",
+    detail?: string | null,
   ): Promise<CachedAccountQuota | null> {
     try {
       const parsed = await fetchAccountUsage(this.client, this.bootstrap, account);
@@ -335,6 +336,7 @@ export class GeminiHttpPool {
             resets_at: w.resetsAt,
             raw_json: parsed.rawJson,
             trigger_reason: reason,
+            trigger_detail: detail ?? null,
             source_rpc: "jSf9Qc",
           });
         }

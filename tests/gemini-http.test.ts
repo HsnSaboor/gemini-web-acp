@@ -5224,11 +5224,13 @@ describe("Ardia passive cookie sync", () => {
       pool1.dispose();
 
       // Case 2: Repeated 1037 with 55% quota remaining rotates with accurate "temporary rate limit" notice
+      // and records exact trigger_detail ("Bard 1037") in quota_snapshots
       recvCalls = 0;
+      const telemetry2 = new TelemetryDB(":memory:");
       const httpClient2 = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: makeFetch(true) });
       httpClient2.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }, { name: "SAPISID", value: "s", domain: ".google.com" }]);
       const bootstrap2 = new BootstrapCache(httpClient2);
-      const pool2 = new GeminiHttpPool(defaultAccounts().accounts, httpClient2, bootstrap2, cfg.gemini_http);
+      const pool2 = new GeminiHttpPool(defaultAccounts().accounts, httpClient2, bootstrap2, cfg.gemini_http, telemetry2);
       const driver2 = new GeminiHttpDriver(httpClient2, bootstrap2, pool2, cfg, undefined, {
         botGuardSolver: MOCK_BOTGUARD_SOLVER,
         retryTransientRateLimitDelayMs: 5,
@@ -5247,8 +5249,12 @@ describe("Ardia passive cookie sync", () => {
       expect(recvCalls).toBe(3);
       expect(notices2.some((n) => n.includes("hit temporary rate limit (Bard 1037, 55% 5h left)"))).toBe(true);
       expect(notices2.some((n) => n.includes("hit quota limit"))).toBe(false);
+      const rlEvents = telemetry2.getRecentRateLimitEvents(10);
+      expect(rlEvents.length).toBeGreaterThanOrEqual(2);
+      expect(rlEvents.every((e) => e.trigger_detail === "Bard 1037")).toBe(true);
       session2.dispose();
       pool2.dispose();
+      telemetry2.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
