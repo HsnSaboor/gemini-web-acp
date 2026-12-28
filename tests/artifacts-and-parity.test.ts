@@ -774,6 +774,66 @@ describe("downloadArtifactsStreamed", () => {
     ]);
     expect(classifyConfirmCard(nativeSpoof)?.kind).toBe("native_action");
   });
+
+  test("appends authuser=<user_index> for multi-login accounts (user_index > 0) without duplicating", async () => {
+    const cwd = makeTempDir();
+    const seenUrls: string[] = [];
+    const account = { ...makeAccount(), user_index: 4 };
+
+    const client = makeMockClient((_profile, url) => {
+      seenUrls.push(url);
+      if (url.includes("contribution.usercontent.google.com")) {
+        if (!url.includes("authuser=4")) return new Response("Forbidden", { status: 403 });
+        return new Response(Buffer.from("%PDF-1.4\nOK"), {
+          status: 200,
+          headers: {
+            "content-type": "application/pdf",
+            "content-disposition": 'attachment; filename="smoke-test.pdf"',
+          },
+        });
+      }
+      if (url.includes("lh3.googleusercontent.com/gg/img")) {
+        if (!url.includes("authuser=4") || !url.includes("alr=yes")) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        return new Response("https://lh3.googleusercontent.com/rd-gg/signed-img", {
+          status: 200,
+          headers: { "content-type": "text/plain; charset=UTF-8" },
+        });
+      }
+      if (url === "https://lh3.googleusercontent.com/rd-gg/signed-img") {
+        return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const saved = await downloadArtifactsStreamed({
+      client,
+      account,
+      cwd,
+      artifactDir: ".gemini-artifacts",
+      items: [
+        {
+          url: "https://contribution.usercontent.google.com/download?c=tok&filename=smoke-test.pdf",
+          filenameHint: "smoke-test.pdf",
+        },
+        {
+          url: "https://lh3.googleusercontent.com/gg/img",
+        },
+      ],
+      maxBytes: 1024 * 1024,
+      stallTimeoutMs: 5_000,
+    });
+
+    expect(saved).toHaveLength(2);
+    expect(saved.map((p) => basename(p)).sort()).toEqual(["gemini-" + basename(saved[1]!).slice("gemini-".length), "smoke-test.pdf"].sort());
+    expect(seenUrls[0]).toContain("authuser=4");
+    expect(seenUrls.some((u) => u.includes("lh3.googleusercontent.com/gg/img") && u.includes("authuser=4") && u.includes("alr=yes"))).toBe(true);
+    expect(seenUrls).toContain("https://lh3.googleusercontent.com/rd-gg/signed-img");
+  });
 });
 
 describe("TASK_MODE_GUARDRAIL", () => {

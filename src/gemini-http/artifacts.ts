@@ -400,6 +400,25 @@ function appendAlrParam(rawUrl: string): string {
   }
 }
 
+/**
+ * Multi-login Google cookies default to `authuser=0`; accounts at `user_index > 0`
+ * (e.g. `/u/4/`) get HTTP 403 on `contribution.usercontent.google.com/download` and
+ * `lh3.googleusercontent.com/gg/...` unless `authuser=<user_index>` is included.
+ */
+function appendAuthUserParam(rawUrl: string, userIndex?: number): string {
+  if (typeof userIndex !== "number" || !Number.isInteger(userIndex) || userIndex <= 0) {
+    return rawUrl;
+  }
+  try {
+    const u = new URL(rawUrl);
+    if (/^\/u\/\d+\//.test(u.pathname) || u.searchParams.has("authuser")) return rawUrl;
+    u.searchParams.set("authuser", String(userIndex));
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 async function readBoundedText(res: Response, maxBytes: number): Promise<string | null> {
   const declared = Number(res.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) {
@@ -434,15 +453,17 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string 
 async function fetchWithAlrRedirects(params: {
   client: GeminiHttpClient;
   profile: string;
+  userIndex?: number;
   initialUrl: string;
   controller: AbortController;
   stallTimeoutMs: number;
   skipAlr?: boolean;
   extraHeaders?: Record<string, string>;
 }): Promise<{ res: Response; finalUrl: string } | null> {
-  const { client, profile, initialUrl, controller, stallTimeoutMs, skipAlr, extraHeaders } = params;
-  const useAlr = !skipAlr && isSupportedNativeMediaUrl(initialUrl) && !initialUrl.includes("=dv");
-  let currentUrl = useAlr ? appendAlrParam(initialUrl) : initialUrl;
+  const { client, profile, userIndex, initialUrl, controller, stallTimeoutMs, skipAlr, extraHeaders } = params;
+  const baseUrl = appendAuthUserParam(initialUrl, userIndex);
+  const useAlr = !skipAlr && isSupportedNativeMediaUrl(baseUrl) && !baseUrl.includes("=dv");
+  let currentUrl = useAlr ? appendAlrParam(baseUrl) : baseUrl;
   const seenUrls = new Set<string>([currentUrl]);
   let triedWithoutAlr = false;
 
@@ -467,10 +488,20 @@ async function fetchWithAlrRedirects(params: {
       res.body?.cancel().catch(() => {});
       if (hop === 0 && useAlr && !triedWithoutAlr && (res.status === 400 || res.status === 404)) {
         triedWithoutAlr = true;
-        currentUrl = initialUrl;
+        currentUrl = baseUrl;
         seenUrls.add(currentUrl);
         continue;
       }
+      logStderr(
+        "gemini-http",
+        `Artifact download HTTP ${res.status} on hop ${hop} (${(() => {
+          try {
+            return new URL(currentUrl).hostname;
+          } catch {
+            return "invalid-url";
+          }
+        })()})`,
+      );
       return null;
     }
 
@@ -492,10 +523,15 @@ async function fetchWithAlrRedirects(params: {
         currentUrl = nextUrl;
         continue;
       }
+      logStderr(
+        "gemini-http",
+        `Artifact ALR redirect rejected on hop ${hop} (next=${nextUrl ? nextUrl.slice(0, 80) : "empty"})`,
+      );
       return null;
     }
     return { res, finalUrl: currentUrl };
   }
+  logStderr("gemini-http", `Artifact ALR redirect exceeded ${MAX_ALR_HOPS} hops`);
   return null;
 }
 
@@ -637,6 +673,7 @@ export async function downloadArtifactsStreamed(opts: DownloadArtifactsOptions):
       const fetched = await fetchWithAlrRedirects({
         client: opts.client,
         profile: opts.account.profile,
+        userIndex: opts.account.user_index,
         initialUrl: item.url,
         controller,
         stallTimeoutMs: opts.stallTimeoutMs,
@@ -686,6 +723,7 @@ export async function downloadArtifactsStreamed(opts: DownloadArtifactsOptions):
             const resumed = await fetchWithAlrRedirects({
               client: opts.client,
               profile: opts.account.profile,
+              userIndex: opts.account.user_index,
               initialUrl: fetched.finalUrl,
               controller: resumeController,
               stallTimeoutMs: opts.stallTimeoutMs,
