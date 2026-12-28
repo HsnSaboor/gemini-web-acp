@@ -122,33 +122,12 @@ const IMAGE_EXTS: ReadonlySet<string> = new Set(
     .map(([ext]) => ext),
 );
 
-export const ALLOWED_ARTIFACT_EXTS: ReadonlySet<string> = new Set([
-  ...IMAGE_EXTS,
-  ".mp4",
-  ".webm",
-  ".mov",
-  ".mp3",
-  ".wav",
-  ".ogg",
-  ".m4a",
-  ".flac",
-  ".aac",
-  ".opus",
-  ".pdf",
-  ".docx",
-  ".xlsx",
-  ".pptx",
-  ".csv",
-  ".json",
-  ".md",
-  ".txt",
-  ".html",
-  ".tex",
-  ".zip",
-  ".gz",
-]);
-
+const SAFE_ARTIFACT_EXT_RE = /^\.[a-z0-9][a-z0-9+-]{0,15}$/i;
 const MAX_ARTIFACT_FILENAME_LEN = 200;
+
+export function isSafeArtifactExt(ext: string): boolean {
+  return SAFE_ARTIFACT_EXT_RE.test(ext.trim());
+}
 
 export function isImageExt(extOrPath: string): boolean {
   const trimmed = extOrPath.trim().toLowerCase();
@@ -208,7 +187,7 @@ function extFromMediaUrl(mediaUrl: string): string | null {
     pathname = mediaUrl.split(/[?#]/)[0] ?? mediaUrl;
   }
   const ext = extname(pathname).toLowerCase();
-  return ALLOWED_ARTIFACT_EXTS.has(ext) ? ext : null;
+  return isSafeArtifactExt(ext) ? ext : null;
 }
 
 export function resolveArtifactFilename(opts: {
@@ -220,7 +199,7 @@ export function resolveArtifactFilename(opts: {
 }): string {
   const mimeExtRaw = extForMime(opts.contentType, "");
   const mimeExt =
-    mimeExtRaw && mimeExtRaw !== "bin" && ALLOWED_ARTIFACT_EXTS.has(`.${mimeExtRaw}`)
+    mimeExtRaw && mimeExtRaw !== "bin" && isSafeArtifactExt(`.${mimeExtRaw}`)
       ? `.${mimeExtRaw}`
       : null;
   const resolvedExt = mimeExt ?? extFromMediaUrl(opts.mediaUrl) ?? ".bin";
@@ -230,7 +209,7 @@ export function resolveArtifactFilename(opts: {
     (opts.filenameHint ? sanitizeFilenameBase(opts.filenameHint) : null);
   if (candidateName) {
     const cdExt = extname(candidateName).toLowerCase();
-    if (cdExt && ALLOWED_ARTIFACT_EXTS.has(cdExt)) {
+    if (cdExt && isSafeArtifactExt(cdExt)) {
       return candidateName;
     }
     const stem = (cdExt ? candidateName.slice(0, -cdExt.length) : candidateName).trim();

@@ -12,9 +12,9 @@ import { AcpServer, type PromptExecutor, type PromptTurnResult } from "../src/ac
 import { SessionContext } from "../src/acp/session.ts";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import {
-  ALLOWED_ARTIFACT_EXTS,
   extForMime,
   isImageExt,
+  isSafeArtifactExt,
   mimeForFile,
   parseContentDispositionFilename,
   resolveArtifactFilename,
@@ -717,12 +717,13 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     expect(extForMime("text/x-tex")).toBe("tex");
     expect(extForMime("application/octet-stream")).toBe("bin");
 
-    expect(ALLOWED_ARTIFACT_EXTS.has(".pdf")).toBe(true);
-    expect(ALLOWED_ARTIFACT_EXTS.has(".docx")).toBe(true);
-    expect(ALLOWED_ARTIFACT_EXTS.has(".tex")).toBe(true);
-    expect(ALLOWED_ARTIFACT_EXTS.has(".zip")).toBe(true);
-    expect(ALLOWED_ARTIFACT_EXTS.has(".gz")).toBe(true);
-    expect(ALLOWED_ARTIFACT_EXTS.has(".exe")).toBe(false);
+    expect(isSafeArtifactExt(".pdf")).toBe(true);
+    expect(isSafeArtifactExt(".parquet")).toBe(true);
+    expect(isSafeArtifactExt(".sqlite")).toBe(true);
+    expect(isSafeArtifactExt(".7z")).toBe(true);
+    expect(isSafeArtifactExt(".c++")).toBe(true);
+    expect(isSafeArtifactExt(".bad ext")).toBe(false);
+    expect(isSafeArtifactExt("")).toBe(false);
 
     expect(isImageExt(".png")).toBe(true);
     expect(isImageExt("jpg")).toBe(true);
@@ -762,10 +763,26 @@ go okay please fix the token usage dashboard [Image: image.png; ref=image_123] a
     ).toBe("artifact_2.zip");
     expect(
       resolveArtifactFilename({
-        contentDisposition: `attachment; filename="draft.exe"`,
-        contentType: "application/pdf",
+        contentDisposition: `attachment; filename="dataset.parquet"`,
+        contentType: "application/octet-stream",
         mediaUrl: "https://example.com/blob",
         fallbackBase: "artifact_3",
+      }),
+    ).toBe("dataset.parquet");
+    expect(
+      resolveArtifactFilename({
+        contentDisposition: `attachment; filename="bundle.tar.gz"`,
+        contentType: "application/gzip",
+        mediaUrl: "https://example.com/blob",
+        fallbackBase: "artifact_3b",
+      }),
+    ).toBe("bundle.tar.gz");
+    expect(
+      resolveArtifactFilename({
+        contentDisposition: `attachment; filename="draft.bad ext"`,
+        contentType: "application/pdf",
+        mediaUrl: "https://example.com/blob",
+        fallbackBase: "artifact_3c",
       }),
     ).toBe("draft.pdf");
     expect(
