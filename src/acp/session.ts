@@ -64,6 +64,7 @@ export interface SessionCreateOptions {
   permissionMode?: string;
   delegationDepth?: number;
   threadId?: string | null;
+  clientEnv?: Readonly<Record<string, string>>;
   additionalDirectories?: string[];
   config: AppConfig;
   emitUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
@@ -278,6 +279,7 @@ export class SessionContext implements McpSessionLike {
   readonly conversationSlots = new Map<string, ConversationSlot>();
 
   private readonly explicitMcpServers: boolean;
+  private readonly clientEnv?: Readonly<Record<string, string>>;
   private readonly permissionDecisions = new Map<string, "allow" | "reject">();
   private lastLiveUsageEmitAt = 0;
   private lastRenamedT3Title: string | null = null;
@@ -314,13 +316,16 @@ export class SessionContext implements McpSessionLike {
     this.sessionId = sessionId;
     this.cwd = opts.cwd;
     this.explicitMcpServers = Boolean(opts.mcpServers && opts.mcpServers.length > 0);
-    // Explicit `null` (e.g. session/fork without a new threadId) must NOT fall back to process.env.T3CODE_THREAD_ID.
-    this.threadId = opts.threadId !== undefined ? opts.threadId : (process.env.T3CODE_THREAD_ID ?? null);
-    const rawDepth = opts.delegationDepth ?? Number(process.env.GEMINI_ACP_DELEGATION_DEPTH ?? 0);
+    this.clientEnv = opts.clientEnv;
+    const envVal = (key: string): string | undefined =>
+      opts.clientEnv !== undefined ? opts.clientEnv[key] : process.env[key];
+    // Explicit `null` (e.g. session/fork without a new threadId) must NOT fall back to T3CODE_THREAD_ID.
+    this.threadId = opts.threadId !== undefined ? opts.threadId : (envVal("T3CODE_THREAD_ID") ?? null);
+    const rawDepth = opts.delegationDepth ?? Number(envVal("GEMINI_ACP_DELEGATION_DEPTH") ?? 0);
     this.delegationDepth = Number.isFinite(rawDepth) && rawDepth >= 0 ? Math.floor(rawDepth) : 0;
     this.permissionMode =
       opts.permissionMode ??
-      process.env.GEMINI_ACP_PERMISSION_MODE ??
+      envVal("GEMINI_ACP_PERMISSION_MODE") ??
       (this.explicitMcpServers ? "client-boundary" : "full-access");
     this.model = resolveModelSpec(opts.modelId);
     this.interactionMode = this.model.interactionMode;
@@ -425,6 +430,7 @@ export class SessionContext implements McpSessionLike {
     const t3Endpoint = resolveT3Endpoint(
       opts.mcpServers,
       opts.config.mcp.max_delegation_depth,
+      opts.clientEnv,
     );
     const t3Proxy = t3Endpoint ? new T3McpProxy(t3Endpoint) : null;
     const builtinNames = new Set([...piBridge.tools.map((t) => t.name), "codemode"]);
@@ -472,7 +478,7 @@ export class SessionContext implements McpSessionLike {
     const refreshTasks: Promise<void>[] = [];
 
     // 1. Reconcile T3 Code MCP proxy endpoint / bearer token / headers if changed.
-    const nextT3Endpoint = resolveT3Endpoint(opts.mcpServers, this.maxDelegationDepth);
+    const nextT3Endpoint = resolveT3Endpoint(opts.mcpServers, this.maxDelegationDepth, this.clientEnv);
     const prevT3Url = this.t3Proxy?.url ?? null;
     const prevT3Auth = this.t3Proxy?.authorization ?? null;
     const nextT3Url = nextT3Endpoint?.url ?? null;

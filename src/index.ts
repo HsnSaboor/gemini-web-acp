@@ -2,6 +2,8 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import pkg from "../package.json";
 import type { AcpServer as AcpServerType } from "./acp/server.ts";
+import type { RunningAcpDaemonMux } from "./acp/daemon-mux.ts";
+import { resolveAcpSocketPath, shouldUseAcpShim, tryRunAcpShim } from "./acp/shim.ts";
 import {
   ACCOUNTS_PATH,
   CONFIG_PATH,
@@ -11,6 +13,7 @@ import {
   loadConfig,
   logStderr,
   type AccountEntry,
+  type AppConfig,
 } from "./config.ts";
 import { DEFAULT_PERF_LOG_PATH, newPerfTrace, perfLog, resolvePerfLogPath } from "./perf.ts";
 
@@ -134,7 +137,65 @@ function startBinaryUpgradeWatcher(
   return () => clearInterval(timer);
 }
 
-async function runAcp(): Promise<void> {
+async function createCoreRuntime(config: AppConfig, accounts: AccountEntry[]) {
+  const [
+    { BootstrapCache },
+    { GeminiHttpClient },
+    { GeminiHttpPool },
+    { GeminiHttpDriver },
+    { getBotGuardSolver },
+    { TelemetryDB },
+  ] = await Promise.all([
+    import("./gemini-http/bootstrap.ts"),
+    import("./gemini-http/client.ts"),
+    import("./gemini-http/pool.ts"),
+    import("./gemini-http/stream.ts"),
+    import("./gemini-http/botguard.ts"),
+    import("./telemetry/db.ts"),
+  ]);
+  const telemetry = new TelemetryDB(config.telemetry.db_path);
+  const httpClient = new GeminiHttpClient({
+    cookiesDir: config.gemini_http.cookies_dir,
+    cookieRotationMode: config.gemini_http.cookie_rotation_mode,
+  });
+  const bootstrap = new BootstrapCache(httpClient, undefined, {
+    ardiaProfile: "*",
+    diskCachePath: WIZ_CACHE_PATH,
+  });
+  const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
+  pool.hydrateCooldowns(telemetry.getRecentExhaustedAccounts());
+  pool.startKeepalive();
+  const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, config, telemetry);
+  const botGuardSolver = getBotGuardSolver();
+  return { telemetry, httpClient, bootstrap, pool, driver, botGuardSolver };
+}
+
+function prewarmProAccounts(
+  accounts: AccountEntry[],
+  bootstrap: { get(account: AccountEntry): Promise<unknown> },
+  driver: { prewarmCustomApp?: (account: AccountEntry) => Promise<void> },
+  onWizPrewarmed?: (accountId: string) => void,
+): void {
+  for (const acc of accounts.filter((a) => a.tier === "pro")) {
+    void bootstrap.get(acc).then(
+      () => onWizPrewarmed?.(acc.id),
+      () => {},
+    );
+    void driver.prewarmCustomApp?.(acc)?.catch(() => {});
+  }
+}
+
+async function runAcp(args: string[]): Promise<void> {
+  if (shouldUseAcpShim(args)) {
+    const shim = await tryRunAcpShim();
+    if (shim.handled) {
+      process.exit(shim.exitCode);
+    }
+  }
+  await runStandaloneAcp();
+}
+
+async function runStandaloneAcp(): Promise<void> {
   process.on("unhandledRejection", (reason) => {
     logStderr("acp", `Unhandled rejection: ${String(reason)}`);
   });
@@ -144,41 +205,17 @@ async function runAcp(): Promise<void> {
 
   const acpStartTrace = newPerfTrace("acp_startup");
   perfLog("acp_process_start", { pid: process.pid });
-  const [
-    { AcpServer },
-    { BootstrapCache },
-    { GeminiHttpClient },
-    { GeminiHttpPool },
-    { GeminiHttpDriver },
-    { getBotGuardSolver },
-    { startMcpServer },
-    { TelemetryDB },
-  ] = await Promise.all([
-    import("./acp/server.ts"),
-    import("./gemini-http/bootstrap.ts"),
-    import("./gemini-http/client.ts"),
-    import("./gemini-http/pool.ts"),
-    import("./gemini-http/stream.ts"),
-    import("./gemini-http/botguard.ts"),
-    import("./mcp/server.ts"),
-    import("./telemetry/db.ts"),
-  ]);
   const config = loadConfig();
   const accounts = loadAccounts();
-  const telemetry = new TelemetryDB(config.telemetry.db_path);
-  const httpClient = new GeminiHttpClient({
-    cookiesDir: config.gemini_http.cookies_dir,
-    cookieRotationMode: config.gemini_http.cookie_rotation_mode,
-  });
-  const bootstrap = new BootstrapCache(httpClient, undefined, { ardiaProfile: "*", diskCachePath: WIZ_CACHE_PATH });
-  const pool = new GeminiHttpPool(accounts, httpClient, bootstrap, config.gemini_http, telemetry);
-  pool.hydrateCooldowns(telemetry.getRecentExhaustedAccounts());
-  pool.startKeepalive();
-  const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, config, telemetry);
+  const [{ AcpServer }, { startMcpServer }, runtime] = await Promise.all([
+    import("./acp/server.ts"),
+    import("./mcp/server.ts"),
+    createCoreRuntime(config, accounts),
+  ]);
+  const { telemetry, bootstrap, pool, driver, botGuardSolver } = runtime;
   acpStartTrace.mark("core_constructed", { accounts: accounts.length });
 
   let acpServer: AcpServerType | null = null;
-  const botGuardSolver = getBotGuardSolver();
   const mcpServerOpts = {
     config: config.mcp,
     telemetry,
@@ -268,15 +305,9 @@ async function runAcp(): Promise<void> {
   process.once("SIGTERM", beginShutdown);
 
   acpStartTrace.mark("acp_ready");
-  for (const acc of accounts.filter((a) => a.tier === "pro")) {
-    void bootstrap.get(acc).then(
-      () => acpStartTrace.mark("wiz_prewarmed", { account_id: acc.id }),
-      () => {},
-    );
-    void (driver as { prewarmCustomApp?: (a: AccountEntry) => Promise<void> })
-      .prewarmCustomApp?.(acc)
-      ?.catch(() => {});
-  }
+  prewarmProAccounts(accounts, bootstrap, driver, (accountId) =>
+    acpStartTrace.mark("wiz_prewarmed", { account_id: accountId }),
+  );
   try {
     await acpServer.startStdio();
   } finally {
@@ -285,7 +316,15 @@ async function runAcp(): Promise<void> {
 }
 
 async function runStandaloneMcp(args: string[]): Promise<void> {
+  process.on("unhandledRejection", (reason) => {
+    logStderr("mcp", `Unhandled rejection: ${String(reason)}`);
+  });
+  process.on("uncaughtException", (err) => {
+    logStderr("mcp", `Uncaught exception: ${String(err)}`);
+  });
+
   const config = loadConfig();
+  const accounts = loadAccounts();
   const cwd = parseFlag(args, "--cwd") ?? process.cwd();
   const portRaw = parseFlag(args, "--port");
   if (portRaw !== undefined) {
@@ -297,36 +336,76 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
     config.mcp.port = parsedPort;
   }
 
-  const [{ SessionContext }, { startMcpServer }, { TelemetryDB }] = await Promise.all([
+  const [{ SessionContext }, { startMcpServer }, runtime] = await Promise.all([
     import("./acp/session.ts"),
     import("./mcp/server.ts"),
-    import("./telemetry/db.ts"),
+    createCoreRuntime(config, accounts),
   ]);
-  const telemetry = new TelemetryDB(config.telemetry.db_path);
-  const session = await SessionContext.create({ cwd, config });
-  const mcpServer = startMcpServer({
-    config: config.mcp,
-    telemetry,
-    // The standalone hub must never hijack explicit ACP session tool calls.
-    getSession: (sid) => (sid ? null : session),
-    preferPeers: true,
-  });
+  const { telemetry, bootstrap, pool, driver, botGuardSolver } = runtime;
 
-  console.log(`MCP server ready: ${mcpServer.url}`);
-  console.log(`Health endpoint: http://${config.mcp.host}:${mcpServer.port}/healthz`);
-  console.log(`Workspace cwd: ${cwd}`);
-  console.log(`Tools exposed: ${session.getTools().map((t) => t.name).join(", ")}`);
-
+  let fallbackSession: Awaited<ReturnType<typeof SessionContext.create>> | null = null;
+  let acpMux: RunningAcpDaemonMux | null = null;
+  let mcpServer: ReturnType<typeof startMcpServer> | null = null;
   let cleanedUp = false;
   let stopBinaryWatcher: () => void = () => {};
-  const cleanup = () => {
+  const cleanup = async () => {
     if (cleanedUp) return;
     cleanedUp = true;
     stopBinaryWatcher();
-    mcpServer.stop();
-    session.dispose();
+    if (acpMux) {
+      await acpMux.stop(2000).catch(() => {});
+    }
+    mcpServer?.stop();
+    fallbackSession?.dispose();
+    driver.dispose();
+    pool.dispose();
     telemetry.close();
   };
+
+  try {
+    void botGuardSolver.prefetchToken().catch(() => {});
+    void botGuardSolver.warm().catch(() => {});
+    prewarmProAccounts(accounts, bootstrap, driver);
+
+    fallbackSession = await SessionContext.create({ cwd, config });
+    if (!hasFlag(args, "--no-acp-mux")) {
+      const { startAcpDaemonMux } = await import("./acp/daemon-mux.ts");
+      acpMux = await startAcpDaemonMux({
+        socketPath: resolveAcpSocketPath(),
+        config,
+        telemetry,
+        executor: driver,
+        onSessionRegistered: (sid) => mcpServer?.registerSession(sid),
+        onSessionUnregistered: (sid) => mcpServer?.unregisterSession(sid),
+      });
+    }
+
+    const activeFallbackSession = fallbackSession;
+    mcpServer = startMcpServer({
+      config: config.mcp,
+      telemetry,
+      // Route explicit ACP session IDs to the in-process mux; never hijack unknown session IDs with fallbackSession.
+      getSession: (sid) => acpMux?.getSession(sid) ?? (sid ? null : activeFallbackSession),
+      preferPeers: true,
+      getHealthExtra: () => ({
+        acpMux: Boolean(acpMux),
+        acpConnections: acpMux?.getConnectionCount() ?? 0,
+        acpSessions: acpMux?.getSessionCount() ?? 0,
+      }),
+    });
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+
+  const activeMcpServer = mcpServer;
+  console.log(`MCP server ready: ${activeMcpServer.url}`);
+  console.log(`Health endpoint: http://${config.mcp.host}:${activeMcpServer.port}/healthz`);
+  if (acpMux) {
+    console.log(`ACP daemon mux socket: ${acpMux.socketPath}`);
+  }
+  console.log(`Workspace cwd: ${cwd}`);
+  console.log(`Tools exposed: ${fallbackSession.getTools().map((t) => t.name).join(", ")}`);
 
   await new Promise<void>((resolve) => {
     const onStop = () => {
@@ -336,13 +415,13 @@ async function runStandaloneMcp(args: string[]): Promise<void> {
     };
     stopBinaryWatcher = startBinaryUpgradeWatcher(
       "mcp",
-      () => !mcpServer.hasInFlightRequests(),
+      () => (acpMux ? acpMux.isIdle() : true) && !activeMcpServer.hasInFlightRequests(),
       onStop,
     );
     process.once("SIGINT", onStop);
     process.once("SIGTERM", onStop);
   });
-  cleanup();
+  await cleanup();
 }
 
 function printUsageHelp(): void {
@@ -739,7 +818,7 @@ async function main(): Promise<void> {
     case "acp":
     case "--acp":
     case "--experimental-acp":
-      await runAcp();
+      await runAcp(rest);
       break;
     case "mcp":
       await runStandaloneMcp(rest);

@@ -2,9 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { dlopen, FFIType, ptr, type Pointer } from "bun:ffi";
-import { getEncoding, initSync as initTiktokenSync, type Encoding } from "@goliapkg/tiktoken-wasm";
+import type { Encoding } from "@goliapkg/tiktoken-wasm";
 import tiktokenWasmPath from "@goliapkg/tiktoken-wasm/tiktoken_wasm_bg.wasm" with { type: "file" };
-import { Kitoken, initSync as initKitokenSync } from "kitoken/web";
 import kitokenWasmPath from "../../node_modules/kitoken/dist/web_bg.wasm" with { type: "file" };
 import gemma4KitGzPath from "../../assets/gemma4-262k.kit.gz" with { type: "file" };
 
@@ -71,6 +70,7 @@ function tryLoadSentencePieceFfi(): TokenizerBackend | null {
 
 function tryLoadGemma4Kitoken(): TokenizerBackend | null {
   try {
+    const { Kitoken, initSync: initKitokenSync } = require("kitoken/web") as typeof import("kitoken/web");
     initKitokenSync({ module: readFileSync(kitokenWasmPath) });
     const compressed = readFileSync(gemma4KitGzPath);
     const decompressed = Bun.gunzipSync(compressed);
@@ -88,6 +88,8 @@ function tryLoadGemma4Kitoken(): TokenizerBackend | null {
 
 function loadO200kFallback(): TokenizerBackend {
   if (!tiktokenEncoder) {
+    const { getEncoding, initSync: initTiktokenSync } =
+      require("@goliapkg/tiktoken-wasm") as typeof import("@goliapkg/tiktoken-wasm");
     initTiktokenSync({ module: readFileSync(tiktokenWasmPath) });
     tiktokenEncoder = getEncoding("o200k_base");
     tiktokenEncoder.prepare();

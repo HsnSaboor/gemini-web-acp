@@ -90,6 +90,7 @@ export interface AcpServerOptions {
   config: AppConfig;
   telemetry: TelemetryDB;
   executor: PromptExecutor;
+  clientEnv?: Readonly<Record<string, string>>;
   writeLine?: (json: string) => void;
   input?: NodeJS.ReadableStream;
   onSessionRegistered?: (sessionId: string) => Promise<void> | void;
@@ -126,6 +127,7 @@ export class AcpServer {
   private readonly config: AppConfig;
   private readonly telemetry: TelemetryDB;
   private readonly executor: PromptExecutor;
+  private readonly clientEnv?: Readonly<Record<string, string>>;
   private readonly input: NodeJS.ReadableStream;
   private readonly onSessionRegistered?: AcpServerOptions["onSessionRegistered"];
   private readonly onSessionUnregistered?: AcpServerOptions["onSessionUnregistered"];
@@ -136,6 +138,7 @@ export class AcpServer {
     this.config = opts.config;
     this.telemetry = opts.telemetry;
     this.executor = opts.executor;
+    this.clientEnv = opts.clientEnv;
     this.writeLine = opts.writeLine ?? ((line) => process.stdout.write(line + "\n"));
     this.input = opts.input ?? process.stdin;
     this.onSessionRegistered = opts.onSessionRegistered;
@@ -465,6 +468,7 @@ export class AcpServer {
           permissionMode: p.permissionMode,
           delegationDepth: p.delegationDepth,
           threadId: p.threadId,
+          ...(this.clientEnv ? { clientEnv: this.clientEnv } : {}),
           ...(additionalDirectories && additionalDirectories.length > 0 ? { additionalDirectories } : {}),
           config: this.config,
           emitUpdate: (sid, u) => this.emitSessionUpdate(sid, u),
@@ -563,6 +567,7 @@ export class AcpServer {
                 permissionMode: p.permissionMode,
                 delegationDepth: p.delegationDepth,
                 threadId: p.threadId ?? saved.thread_id ?? undefined,
+                ...(this.clientEnv ? { clientEnv: this.clientEnv } : {}),
                 ...(additionalDirectories && additionalDirectories.length > 0 ? { additionalDirectories } : {}),
                 config: this.config,
                 emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
@@ -770,6 +775,7 @@ export class AcpServer {
           delegationDepth: p.delegationDepth ?? source?.delegationDepth,
           // Explicit null prevents inheriting the parent process's T3CODE_THREAD_ID env var.
           threadId: typeof p.threadId === "string" ? p.threadId : null,
+          ...(this.clientEnv ? { clientEnv: this.clientEnv } : {}),
           config: this.config,
           emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
           askPermission: (sId, toolName, args, tcId, sig) => this.requestPermission(sId, toolName, args, tcId, sig),

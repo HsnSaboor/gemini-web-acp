@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { logStderr, normalizeRemotePeers, type McpConfig } from "../config.ts";
 import { redactSecrets } from "./guard.ts";
-import { countJsonTokens } from "../telemetry/tokenizer.ts";
+import { countJsonTokens, countTokens, getActiveTokenizerId } from "../telemetry/tokenizer.ts";
 import type { McpToolTarget, TelemetryDB } from "../telemetry/db.ts";
 import { textResult, type McpToolEntry, type McpToolResult, type ToolExecContext } from "./result-utils.ts";
 import { extForMime, normalizeMimeType, stripBase64DataUri } from "../mime-utils.ts";
@@ -63,6 +63,8 @@ export interface McpServerOptions {
   remotePeerListTimeoutMs?: number;
   /** Optional override for BotGuard token vending (defaults to lazy getBotGuardSolver().getToken()). */
   getBotGuardToken?: () => Promise<{ response: string; salt: string }>;
+  /** Optional extra fields to spread into GET /healthz JSON response. */
+  getHealthExtra?: () => Record<string, unknown>;
   /** Optional callback invoked when a peer process promotes itself to primary hub. */
   onPromoted?: () => void;
 }
@@ -159,6 +161,8 @@ function isAllowedOrigin(origin: string, publicUrl?: string): boolean {
 
 const MAX_TOOL_RESPONSE_CHARS = 120_000;
 const MAX_MCP_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_INTERNAL_TOKENIZE_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_INTERNAL_TOKENIZE_ITEMS = 100;
 const PEER_WARMUP_WINDOW_MS = 2_500;
 const PEER_WARMUP_POLL_MS = 100;
 const PEER_WARMUP_POLL_MAX_MS = 1_500;
@@ -352,6 +356,39 @@ function sha256(s: string): Buffer {
 function secretsMatch(provided: string, expected: string): boolean {
   if (!provided || !expected) return false;
   return timingSafeEqual(sha256(provided), sha256(expected));
+}
+
+function verifyInternalLoopbackRequest(
+  req: Request,
+  url: URL,
+  clientIp: string | null | undefined,
+  secret: string,
+  isPrimary: boolean,
+  allowedMethod: "GET" | "POST",
+): Response | null {
+  if (req.method !== allowedMethod) {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { Allow: allowedMethod },
+    });
+  }
+  if (!isPrimary) {
+    return Response.json({ ok: false, error: "Not primary hub" }, { status: 404 });
+  }
+  if (req.headers.has("origin")) {
+    return new Response("Forbidden: browser Origin not allowed on internal endpoint", { status: 403 });
+  }
+  if (!isLoopbackHost(url.hostname) || (clientIp && !isLoopbackHost(clientIp))) {
+    return new Response("Forbidden: localhost only", { status: 403 });
+  }
+  const authHeader = req.headers.get("authorization") ?? "";
+  const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+  const secretHeader = req.headers.get("x-gemini-acp-secret") ?? "";
+  const providedAuth = secretHeader || bearer;
+  if (!providedAuth || !secretsMatch(providedAuth, secret)) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+  return null;
 }
 
 function injectSessionParam(schema: Record<string, unknown>): Record<string, unknown> {
@@ -578,35 +615,17 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
 
   const handleRequest = async (req: Request, url: URL, clientIp?: string | null): Promise<Response> => {
     if (url.pathname === "/healthz") {
+      const extra = opts.getHealthExtra ? opts.getHealthExtra() : undefined;
       return Response.json({
+        ...(extra && typeof extra === "object" ? extra : {}),
         ok: true,
         hubId,
         mcpVersions: [MCP_MODERN_VERSION, MCP_LEGACY_DEFAULT_VERSION],
       });
     }
     if (url.pathname === "/internal/botguard-token") {
-      if (req.method !== "GET") {
-        return new Response("Method Not Allowed", {
-          status: 405,
-          headers: { Allow: "GET" },
-        });
-      }
-      if (!isPrimary) {
-        return Response.json({ ok: false, error: "Not primary hub" }, { status: 404 });
-      }
-      if (req.headers.get("origin")) {
-        return new Response("Forbidden: browser Origin not allowed on internal endpoint", { status: 403 });
-      }
-      if (!isLoopbackHost(url.hostname) || (clientIp && !isLoopbackHost(clientIp))) {
-        return new Response("Forbidden: localhost only", { status: 403 });
-      }
-      const authHeader = req.headers.get("authorization") ?? "";
-      const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
-      const secretHeader = req.headers.get("x-gemini-acp-secret") ?? "";
-      const providedAuth = secretHeader || bearer;
-      if (!providedAuth || !secretsMatch(providedAuth, config.secret)) {
-        return new Response("Unauthorized", { status: 401 });
-      }
+      const rejected = verifyInternalLoopbackRequest(req, url, clientIp, config.secret, isPrimary, "GET");
+      if (rejected) return rejected;
       try {
         const token = opts.getBotGuardToken
           ? await opts.getBotGuardToken()
@@ -616,6 +635,76 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         const msg = err instanceof Error ? err.message : String(err);
         return Response.json({ ok: false, error: redactSecrets(msg) }, { status: 503 });
       }
+    }
+    if (url.pathname === "/internal/tokenize") {
+      const rejected = verifyInternalLoopbackRequest(req, url, clientIp, config.secret, isPrimary, "POST");
+      if (rejected) return rejected;
+
+      const contentLengthHeader = req.headers.get("content-length");
+      if (contentLengthHeader) {
+        const declaredBytes = Number(contentLengthHeader);
+        if (Number.isFinite(declaredBytes) && declaredBytes > MAX_INTERNAL_TOKENIZE_BODY_BYTES) {
+          return Response.json({ ok: false, error: "Payload Too Large" }, { status: 413 });
+        }
+      }
+      const rawBodyText = await req.text();
+      if (Buffer.byteLength(rawBodyText, "utf8") > MAX_INTERNAL_TOKENIZE_BODY_BYTES) {
+        return Response.json({ ok: false, error: "Payload Too Large" }, { status: 413 });
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBodyText);
+      } catch {
+        return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return Response.json({ ok: false, error: "Expected JSON object" }, { status: 400 });
+      }
+
+      const body = parsed as Record<string, unknown>;
+      const hasText = Object.prototype.hasOwnProperty.call(body, "text") && body.text !== undefined;
+      const hasTexts = Object.prototype.hasOwnProperty.call(body, "texts") && body.texts !== undefined;
+      if (hasText === hasTexts) {
+        return Response.json(
+          { ok: false, error: "Expected either 'text' (string) or 'texts' (string[])" },
+          { status: 400 },
+        );
+      }
+
+      if (hasText) {
+        if (typeof body.text !== "string") {
+          return Response.json({ ok: false, error: "'text' must be a string" }, { status: 400 });
+        }
+        const count = countTokens(body.text);
+        return Response.json({
+          ok: true,
+          count,
+          counts: [count],
+          tokenizerId: getActiveTokenizerId(),
+        });
+      }
+
+      if (!Array.isArray(body.texts)) {
+        return Response.json({ ok: false, error: "'texts' must be an array of strings" }, { status: 400 });
+      }
+      if (body.texts.length > MAX_INTERNAL_TOKENIZE_ITEMS) {
+        return Response.json(
+          { ok: false, error: `'texts' exceeds maximum of ${MAX_INTERNAL_TOKENIZE_ITEMS} items` },
+          { status: 400 },
+        );
+      }
+      for (const item of body.texts) {
+        if (typeof item !== "string") {
+          return Response.json({ ok: false, error: "All elements of 'texts' must be strings" }, { status: 400 });
+        }
+      }
+      const counts = (body.texts as string[]).map((t) => countTokens(t));
+      return Response.json({
+        ok: true,
+        counts,
+        tokenizerId: getActiveTokenizerId(),
+      });
     }
     if (
       url.pathname === "/_peer/register" ||
@@ -833,7 +922,8 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
 
     if (method === "tools/list") {
       const session = getSession();
-      if ((preferPeers || !session) && isPrimary && peers.size > 0) {
+      const hasOwnSessions = ownSessions.size > 0;
+      if (((preferPeers && !hasOwnSessions) || !session) && isPrimary && peers.size > 0) {
         for (const [peerSid, peerPort] of [...peers.entries()].reverse()) {
           const fwd = await forwardToPeer(peerSid, peerPort, rawBodyText, req.headers);
           if (fwd.ok) return fwd.response;
@@ -842,7 +932,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           }
         }
       }
-      const noActiveLocalPeers = Boolean((preferPeers || !session) && peers.size === 0);
+      const noActiveLocalPeers = Boolean(((preferPeers && !hasOwnSessions) || !session) && peers.size === 0);
       if (isRemoteHop && noActiveLocalPeers) {
         return Response.json({ ok: false, miss: true, error: "No active sessions on peer" }, { status: 404 });
       }
@@ -903,7 +993,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       // When `preferPeers` is set (standalone hub), registered ACP peers supersede the
       // fallback local session so 1 active peer is counted as 1 session, not 2.
       const defaultLocal = getSession();
-      let preferPeerRouting = Boolean(preferPeers && isPrimary && peers.size > 0);
+      let preferPeerRouting = Boolean(preferPeers && isPrimary && peers.size > 0 && ownSessions.size === 0);
       let localCount = preferPeerRouting ? 0 : Math.max(ownSessions.size, defaultLocal ? 1 : 0);
       let totalActiveSessions = localCount + peers.size;
       if (!requestedSessionId && totalActiveSessions > 1) {
@@ -919,7 +1009,10 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         );
       }
       const failedPeerPorts = new Set<number>();
-      let session = preferPeerRouting ? null : getSession(requestedSessionId);
+      let session =
+        (requestedSessionId && ownSessions.has(requestedSessionId)) || !preferPeerRouting
+          ? getSession(requestedSessionId)
+          : null;
 
       // During hub startup or right after peer promotion, give surviving peers a short window
       // to re-register before failing an explicit session_id lookup.
@@ -934,7 +1027,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         while (!peers.has(requestedSessionId) && Date.now() < pollDeadline && !stopped) {
           await Bun.sleep(PEER_WARMUP_POLL_MS);
         }
-        preferPeerRouting = Boolean(preferPeers && isPrimary && peers.size > 0);
+        preferPeerRouting = Boolean(preferPeers && isPrimary && peers.size > 0 && ownSessions.size === 0);
         localCount = preferPeerRouting ? 0 : Math.max(ownSessions.size, defaultLocal ? 1 : 0);
         totalActiveSessions = localCount + peers.size;
       }

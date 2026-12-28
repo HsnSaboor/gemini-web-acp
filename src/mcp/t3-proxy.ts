@@ -268,10 +268,11 @@ function readEnvVarFromEntry(entry: AcpMcpServerEntry, key: string): string | un
   return undefined;
 }
 
-/** Resolves T3_ACP_MCP_ENDPOINT from ACP session/new mcpServers (HTTP or stdio env) or process.env. */
+/** Resolves T3_ACP_MCP_ENDPOINT from ACP session/new mcpServers (HTTP or stdio env) or env. */
 export function resolveT3Endpoint(
   mcpServers?: AcpMcpServerEntry[],
   maxDelegationDepth = 2,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): T3EndpointConfig | null {
   // 1. Direct HTTP MCP server entry (`type: "http"` / `url`)
   const httpEntry = mcpServers?.find((s) => s.name === "t3-code" && typeof s.url === "string" && s.url);
@@ -300,7 +301,7 @@ export function resolveT3Endpoint(
     }
     return {
       url: httpEntry.url,
-      authorization: authorization ?? process.env.T3_ACP_MCP_AUTHORIZATION,
+      authorization: authorization ?? env.T3_ACP_MCP_AUTHORIZATION,
       ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
       maxDelegationDepth,
     };
@@ -315,17 +316,17 @@ export function resolveT3Endpoint(
         url: stdioUrl,
         authorization:
           readEnvVarFromEntry(stdioEntry, "T3_ACP_MCP_AUTHORIZATION") ??
-          process.env.T3_ACP_MCP_AUTHORIZATION,
+          env.T3_ACP_MCP_AUTHORIZATION,
         maxDelegationDepth,
       };
     }
   }
-  // 3. Fallback to process environment.
-  const envUrl = process.env.T3_ACP_MCP_ENDPOINT;
+  // 3. Fallback to provided environment.
+  const envUrl = env.T3_ACP_MCP_ENDPOINT;
   if (envUrl) {
     return {
       url: envUrl,
-      authorization: process.env.T3_ACP_MCP_AUTHORIZATION,
+      authorization: env.T3_ACP_MCP_AUTHORIZATION,
       maxDelegationDepth,
     };
   }
