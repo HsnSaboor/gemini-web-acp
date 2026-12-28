@@ -284,7 +284,8 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
   const noticeField = jspbField(payload, 52);
   const noticeTitle = typeof deepGet(noticeField, [0, 0]) === "string" ? (deepGet(noticeField, [0, 0]) as string) : "";
   const noticeDetail = typeof deepGet(noticeField, [1, 0]) === "string" ? (deepGet(noticeField, [1, 0]) as string) : "";
-  const limitNotice = [noticeTitle, noticeDetail].join(" ").trim() || null;
+  const rawNotice = [noticeTitle, noticeDetail].join(" ").trim();
+  const limitNotice = rawNotice && isRateLimitNotice(rawNotice) ? rawNotice : null;
   const failureFlag = jspbField(payload, 31);
   const failureReply = failureFlag === true || failureFlag === 1;
 
@@ -377,6 +378,17 @@ export function conversationUrlFromCid(userIndex: number, cid: string): string {
 }
 
 export const SHORT_RATE_LIMIT_COOLDOWN_MS = 2 * 60 * 1000;
+const DEFAULT_RETRY_TRANSIENT_RATE_LIMIT_DELAY_MS = 1_500;
+
+export function hasRealQuotaRemaining(snap: CachedAccountQuota | null): boolean {
+  if (!snap || snap.isLimited) return false;
+  const hasAnyWindow = snap.fiveHourRemainingPct !== null || snap.weeklyRemainingPct !== null;
+  return (
+    hasAnyWindow &&
+    (snap.fiveHourRemainingPct === null || snap.fiveHourRemainingPct > 5) &&
+    (snap.weeklyRemainingPct === null || snap.weeklyRemainingPct > 5)
+  );
+}
 
 /**
  * Apply a rate-limit cooldown without falsely locking out a healthy account for the entire
@@ -388,19 +400,18 @@ export function applyRateLimitCooldown(
   snap: CachedAccountQuota | null,
 ): "already_cooled" | "short_transient" | "full_reset" {
   if (pool.isCooledDown(accountId)) return "already_cooled";
-  const hasAnyWindow =
-    snap !== null && (snap.fiveHourRemainingPct !== null || snap.weeklyRemainingPct !== null);
-  const hasRealQuota =
-    hasAnyWindow &&
-    !snap.isLimited &&
-    (snap.fiveHourRemainingPct === null || snap.fiveHourRemainingPct > 5) &&
-    (snap.weeklyRemainingPct === null || snap.weeklyRemainingPct > 5);
-  if (hasRealQuota) {
+  if (hasRealQuotaRemaining(snap)) {
     pool.markRateLimited(accountId, null, SHORT_RATE_LIMIT_COOLDOWN_MS);
     return "short_transient";
   }
   pool.markRateLimited(accountId, snap?.fiveHourResetsAt ?? snap?.weeklyResetsAt);
   return "full_reset";
+}
+
+export function isRateLimitNotice(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return /\b(?:limit|quota|too many|capacity|try again|rate[- ]?limit|usage|exhausted|reset)\b/i.test(trimmed);
 }
 
 export function isRateLimitText(text: string): boolean {
@@ -483,6 +494,7 @@ export interface ChannelTimeoutOptions {
   maxConsecutiveIdleTimeouts?: number;
   requestTimeoutMs?: number;
   retry1061DelayMs?: number;
+  retryTransientRateLimitDelayMs?: number;
   maxAutoContinuations?: number;
   detachedPollIntervalMs?: number;
   detachedMcpQuiesceMs?: number;
@@ -1037,9 +1049,13 @@ export class GeminiHttpDriver implements PromptExecutor {
         idx + 1 < candidates.length
       ) {
         const nextAcc = candidates[idx + 1]!;
+        const isTransient = /^Temporary rate limit\b/i.test(result.errorMessage ?? "");
+        const title = isTransient
+          ? `Account ${account.id} hit temporary rate limit (${(result.errorMessage ?? "").replace(/^Temporary rate limit on [^ (]+/i, "").trim().replace(/^\(|\)$/g, "") || "transient"}) — rotating to ${nextAcc.id}`
+          : `Account ${account.id} hit quota limit — rotating to ${nextAcc.id}`;
         params.onNotice({
           severity: "warning",
-          title: `Account ${account.id} hit quota limit — rotating to ${nextAcc.id}`,
+          title,
         });
         params.onStateChange?.();
         continue;
@@ -1455,7 +1471,15 @@ export class GeminiHttpDriver implements PromptExecutor {
           needsConfirm?: boolean;
           confirmMessage?: string | null;
         }
-      | { ok: false; result: PromptTurnResult; emittedAnswerText?: boolean; error?: unknown };
+      | {
+          ok: false;
+          result: PromptTurnResult;
+          emittedAnswerText?: boolean;
+          error?: unknown;
+          transientRateLimit?: { reason: string; snap: CachedAccountQuota | null };
+        };
+
+    let transientRateLimitRetried = false;
 
     const runRound = async (roundOpts: {
       prompt: string;
@@ -1804,7 +1828,27 @@ export class GeminiHttpDriver implements PromptExecutor {
         receivedCleanClose = true;
         if (/HTTP 429/.test(errMsg)) {
           const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-          applyRateLimitCooldown(this.pool, account.id, snap);
+          const rem5h = snap?.fiveHourRemainingPct !== null && snap?.fiveHourRemainingPct !== undefined ? `${Math.round(snap.fiveHourRemainingPct)}% 5h` : "unknown 5h";
+          const remWk = snap?.weeklyRemainingPct !== null && snap?.weeklyRemainingPct !== undefined ? `${Math.round(snap.weeklyRemainingPct)}% wk` : "unknown wk";
+          const canRetrySameAccount = !transientRateLimitRetried && !hasEmittedAnswerText && hasRealQuotaRemaining(snap);
+          if (canRetrySameAccount) {
+            logStderr("gemini-http", `Transient HTTP 429 on ${account.id} (${rem5h}, ${remWk} left) — retrying once on same account`);
+            return {
+              ok: false,
+              emittedAnswerText: false,
+              transientRateLimit: { reason: "HTTP 429", snap },
+              result: {
+                text: combinedText() || `Account ${account.id} returned HTTP 429 rate limit.`,
+                accountId: account.id,
+                accountTier: account.tier,
+                status: "rate_limited",
+                driver: "http_utls",
+                errorMessage: `Temporary rate limit on ${account.id} (HTTP 429, ${rem5h} left)`,
+              },
+            };
+          }
+          const cooldownKind = applyRateLimitCooldown(this.pool, account.id, snap);
+          logStderr("gemini-http", `Rate limit (HTTP 429) on ${account.id} (${rem5h}, ${remWk} left; cooldown=${cooldownKind})`);
           const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
           if (preserveProgress && roundCursor?.cid) {
             this.cursors.set(cKey, roundCursor);
@@ -1818,7 +1862,10 @@ export class GeminiHttpDriver implements PromptExecutor {
               accountTier: account.tier,
               status: "rate_limited",
               driver: "http_utls",
-              errorMessage: `HTTP 429 on ${account.id}`,
+              errorMessage:
+                cooldownKind === "short_transient"
+                  ? `Temporary rate limit on ${account.id} (HTTP 429, ${rem5h} left)`
+                  : `HTTP 429 on ${account.id}`,
               ...(preserveProgress
                 ? {
                     submittedToGemini: true,
@@ -1923,7 +1970,27 @@ export class GeminiHttpDriver implements PromptExecutor {
         const code = bardCode;
         if ([1030, 1036, 1037, 1068, 1095].includes(code)) {
           const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-          applyRateLimitCooldown(this.pool, account.id, snap);
+          const rem5h = snap?.fiveHourRemainingPct !== null && snap?.fiveHourRemainingPct !== undefined ? `${Math.round(snap.fiveHourRemainingPct)}% 5h` : "unknown 5h";
+          const remWk = snap?.weeklyRemainingPct !== null && snap?.weeklyRemainingPct !== undefined ? `${Math.round(snap.weeklyRemainingPct)}% wk` : "unknown wk";
+          const canRetrySameAccount = !transientRateLimitRetried && !hasEmittedAnswerText && hasRealQuotaRemaining(snap);
+          if (canRetrySameAccount) {
+            logStderr("gemini-http", `Transient Bard error ${code} on ${account.id} (${rem5h}, ${remWk} left) — retrying once on same account`);
+            return {
+              ok: false,
+              emittedAnswerText: false,
+              transientRateLimit: { reason: `Bard ${code}`, snap },
+              result: {
+                text: combinedText() || `Account ${account.id} hit usage limit (${code}).`,
+                accountId: account.id,
+                accountTier: account.tier,
+                status: "rate_limited",
+                driver: "http_utls",
+                errorMessage: `Temporary rate limit on ${account.id} (Bard ${code}, ${rem5h} left)`,
+              },
+            };
+          }
+          const cooldownKind = applyRateLimitCooldown(this.pool, account.id, snap);
+          logStderr("gemini-http", `Rate limit (Bard ${code}) on ${account.id} (${rem5h}, ${remWk} left; cooldown=${cooldownKind})`);
           const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
           if (preserveProgress && roundCursor?.cid) {
             this.cursors.set(cKey, roundCursor);
@@ -1947,7 +2014,10 @@ export class GeminiHttpDriver implements PromptExecutor {
                     cursorRcid: roundCursor?.rcid || null,
                   }
                 : {}),
-              errorMessage: `Usage limit on ${account.id} (${code})`,
+              errorMessage:
+                cooldownKind === "short_transient"
+                  ? `Temporary rate limit on ${account.id} (Bard ${code}, ${rem5h} left)`
+                  : `Usage limit on ${account.id} (${code})`,
             },
           };
         }
@@ -2037,7 +2107,29 @@ export class GeminiHttpDriver implements PromptExecutor {
 
       if ((!hasEmittedAnswerText && isRateLimitText(roundText)) || limitNotice) {
         const snap = await this.pool.captureAccountUsage(account, "rate_limit");
-        applyRateLimitCooldown(this.pool, account.id, snap);
+        const rem5h = snap?.fiveHourRemainingPct !== null && snap?.fiveHourRemainingPct !== undefined ? `${Math.round(snap.fiveHourRemainingPct)}% 5h` : "unknown 5h";
+        const remWk = snap?.weeklyRemainingPct !== null && snap?.weeklyRemainingPct !== undefined ? `${Math.round(snap.weeklyRemainingPct)}% wk` : "unknown wk";
+        const noticeStr = limitNotice as string | null;
+        const triggerDetail = noticeStr ? `notice: ${noticeStr.slice(0, 80)}` : "rate-limit text";
+        const canRetrySameAccount = !transientRateLimitRetried && !hasEmittedAnswerText && hasRealQuotaRemaining(snap);
+        if (canRetrySameAccount) {
+          logStderr("gemini-http", `Transient rate-limit response (${triggerDetail}) on ${account.id} (${rem5h}, ${remWk} left) — retrying once on same account`);
+          return {
+            ok: false,
+            emittedAnswerText: false,
+            transientRateLimit: { reason: triggerDetail, snap },
+            result: {
+              text: combinedText() || limitNotice || `Account ${account.id} hit usage limit.`,
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "rate_limited",
+              driver: "http_utls",
+              errorMessage: `Temporary rate limit on ${account.id} (${triggerDetail}, ${rem5h} left)`,
+            },
+          };
+        }
+        const cooldownKind = applyRateLimitCooldown(this.pool, account.id, snap);
+        logStderr("gemini-http", `Rate limit (${triggerDetail}) on ${account.id} (${rem5h}, ${remWk} left; cooldown=${cooldownKind})`);
         const preserveProgress = hasEmittedAnswerText || roundOpts.isRelay;
         if (preserveProgress && roundCursor?.cid) {
           this.cursors.set(cKey, roundCursor);
@@ -2061,7 +2153,10 @@ export class GeminiHttpDriver implements PromptExecutor {
                   cursorRcid: roundCursor?.rcid || null,
                 }
               : {}),
-            errorMessage: `Usage limit on ${account.id}`,
+            errorMessage:
+              cooldownKind === "short_transient"
+                ? `Temporary rate limit on ${account.id} (${triggerDetail}, ${rem5h} left)`
+                : `Usage limit on ${account.id}`,
           },
         };
       }
@@ -2246,6 +2341,30 @@ export class GeminiHttpDriver implements PromptExecutor {
             socketRetried = true;
             logStderr("gemini-http", `Transient socket error on ${account.id} before send — retrying once`);
             const slept = await sleepWithAbort(150, signal);
+            if (!slept) {
+              return withFollowUpFlag({
+                text: accumulatedText,
+                accountId: account.id,
+                accountTier: account.tier,
+                status: "cancelled",
+                driver: "http_utls",
+                conversationUrl: latestCursor?.cid
+                  ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+                  : session.conversationUrl,
+                cursorRid: latestCursor?.rid || null,
+                cursorRcid: latestCursor?.rcid || null,
+              });
+            }
+            continue;
+          }
+
+          // On transient rate-limit (429 / Bard 1030/1036/1037/1068/1095 / notice) when jSf9Qc confirms
+          // plenty of remaining quota (>5% on both windows), retry ONCE on the same pinned account after
+          // a short backoff to preserve warm KV-cache and avoid unnecessary failover.
+          if (outcome.transientRateLimit && !transientRateLimitRetried && !signal.aborted && !outcome.emittedAnswerText) {
+            transientRateLimitRetried = true;
+            const delayMs = this.channelOptions.retryTransientRateLimitDelayMs ?? DEFAULT_RETRY_TRANSIENT_RATE_LIMIT_DELAY_MS;
+            const slept = await sleepWithAbort(delayMs, signal);
             if (!slept) {
               return withFollowUpFlag({
                 text: accumulatedText,

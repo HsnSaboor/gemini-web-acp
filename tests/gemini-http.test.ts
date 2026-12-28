@@ -31,7 +31,9 @@ import {
   buildProcessSessionInner,
   CHAT_MODE_PREAMBLE,
   GeminiHttpDriver,
+  hasRealQuotaRemaining,
   isGeminiCannedErrorResponse,
+  isRateLimitNotice,
   isServedModelDowngrade,
   offloadOversizedPrompt,
   parseProcessSessionPayload,
@@ -282,7 +284,7 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
         }
         if (url.includes("processSession") && url.includes("CVER=22")) {
           channelOpens += 1;
-          if (channelOpens === 1) return new Response("Rate limited", { status: 429 });
+          if (channelOpens <= 2) return new Response("Rate limited", { status: 429 });
           return new Response(`[["c","sid-1"]]`, { status: 200, headers: { "x-http-session-id": "gsession-1" } });
         }
         if (url.includes("processSession") && url.includes("gsessionid=")) {
@@ -298,7 +300,10 @@ describe("gemini-http v2.0 browserless protocol & driver", () => {
       httpClient.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }, { name: "SAPISID", value: "s0", domain: ".google.com" }]);
       const bootstrap = new BootstrapCache(httpClient);
       const pool = new GeminiHttpPool(defaultAccounts().accounts, httpClient, bootstrap, cfg.gemini_http, db);
-      const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, cfg, db, { botGuardSolver: MOCK_BOTGUARD_SOLVER });
+      const driver = new GeminiHttpDriver(httpClient, bootstrap, pool, cfg, db, {
+        botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        retryTransientRateLimitDelayMs: 5,
+      });
       const session = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
 
       const chunks: string[] = [];
@@ -5109,6 +5114,141 @@ describe("Ardia passive cookie sync", () => {
       expect(seenRequests[2]!.cookie).toContain("__Secure-1PSIDTS=ts_refreshed_hop");
       expect(seenRequests[2]!.cookie).not.toContain("LSID=");
       expect(client.loadProfileCookies("pro").find((c) => c.name === "__Secure-1PSIDTS")?.value).toBe("ts_refreshed_hop");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("filters non-limit payload[52] notices and retries transient 1037 once on same account when quota remains", async () => {
+    expect(isRateLimitNotice("Task mode beta enabled")).toBe(false);
+    expect(isRateLimitNotice("Model updated to Neon")).toBe(false);
+    expect(isRateLimitNotice("You've reached your usage limit until 7:00 PM")).toBe(true);
+    expect(isRateLimitNotice("Temporarily at capacity, try again later")).toBe(true);
+    expect(
+      hasRealQuotaRemaining({
+        fiveHourUsedPct: 45,
+        fiveHourRemainingPct: 55,
+        fiveHourResetsAt: null,
+        weeklyUsedPct: 23,
+        weeklyRemainingPct: 77,
+        weeklyResetsAt: null,
+        isLimited: false,
+        capturedAtMs: Date.now(),
+      }),
+    ).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), "gwa-transient-1037-"));
+    try {
+      const cfg = defaultConfig();
+      cfg.gemini_http.cookies_dir = dir;
+      cfg.gemini_http.calibration_path = join(dir, "none.json");
+      cfg.mcp.load_pi_extensions = false;
+      cfg.mcp.load_user_mcp = false;
+
+      const futureSec = Math.floor(Date.now() / 1000) + 3600;
+      const quotaPayload = JSON.stringify([2, [[2100, 0.45, 1, [[futureSec, 0]], null, null, 2400]], false]);
+      const bard1037Frame = () => {
+        const f1 = JSON.stringify([[1, { __sm__: { status: [[[13, "rate limited", [[null, [1037]]]]]] } }]]);
+        return `${f1.length}\n${f1}`;
+      };
+      const okFrame = (text: string) => {
+        const payload = new Array(53).fill(null);
+        payload[1] = ["c_stay1", "r_stay1"];
+        const cand = new Array(38).fill(null);
+        cand[0] = "rc_stay1";
+        cand[1] = [text];
+        cand[8] = [2];
+        payload[4] = [cand];
+        payload[39] = "e6fa609c3fa255c0";
+        payload[42] = "Neon";
+        // Non-limit banner in payload[52] must NOT trigger rate_limited
+        payload[52] = [["Task mode active"], ["Using Neon"]];
+        const msg = [[null, [null, null, null, null, null, null, [[null, null, null, [null, null, null, payload]]]]]];
+        const f1 = JSON.stringify([[1, msg]]);
+        const f2 = JSON.stringify([[2, ["close"]]]);
+        return `${f1.length}\n${f1}${f2.length}\n${f2}`;
+      };
+
+      // Case 1: Transient 1037 succeeds on same-account retry without rotating or cooling down
+      let recvCalls = 0;
+      const makeFetch = (always1037OnFirstAccount: boolean) => async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.includes("/app") && !url.includes("batchexecute")) {
+          return new Response(`{"SNlM0e":"tok","cfb2h":"boq","FdrFJe":"1","TuX5cc":"en","d2zJAe":"k","PI9WOb":"t"}`, { status: 200 });
+        }
+        if (url.includes("rpcids=jSf9Qc")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "jSf9Qc", quotaPayload]])}\n`, { status: 200 });
+        }
+        if (url.includes("rpcids=SFvMZb")) {
+          return new Response(`)]}'\n\n10\n${JSON.stringify([["wrb.fr", "SFvMZb", "[[]]"]])}\n`, { status: 200 });
+        }
+        if (url.includes("processSession") && url.includes("CVER=22")) {
+          return new Response(`[["c","sid-1"]]`, { status: 200, headers: { "x-http-session-id": "gsid-1" } });
+        }
+        if (url.includes("processSession") && init?.method === "POST") {
+          return new Response("", { status: 200 });
+        }
+        if (url.includes("processSession")) {
+          recvCalls += 1;
+          if (!always1037OnFirstAccount) {
+            return new Response(recvCalls === 1 ? bard1037Frame() : okFrame("Recovered on same account"), { status: 200 });
+          }
+          // Fail twice on first account (initial + 1 retry), then succeed on rotated account
+          return new Response(recvCalls <= 2 ? bard1037Frame() : okFrame("Rotated cleanly"), { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+
+      const httpClient1 = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: makeFetch(false) });
+      httpClient1.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }, { name: "SAPISID", value: "s", domain: ".google.com" }]);
+      const bootstrap1 = new BootstrapCache(httpClient1);
+      const pool1 = new GeminiHttpPool(defaultAccounts().accounts, httpClient1, bootstrap1, cfg.gemini_http);
+      const driver1 = new GeminiHttpDriver(httpClient1, bootstrap1, pool1, cfg, undefined, {
+        botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        retryTransientRateLimitDelayMs: 5,
+      });
+      const session1 = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      const notices1: string[] = [];
+      const res1 = await driver1.runTurn({
+        session: session1,
+        promptText: "Hello",
+        onChunk: () => {},
+        onNotice: (n) => notices1.push(typeof n === "string" ? n : n.title),
+        signal: new AbortController().signal,
+      });
+      expect(res1.status).toBe("ok");
+      expect(res1.text).toBe("Recovered on same account");
+      expect(recvCalls).toBe(2);
+      expect(notices1.length).toBe(0);
+      expect(pool1.isCooledDown(res1.accountId)).toBe(false);
+      session1.dispose();
+      pool1.dispose();
+
+      // Case 2: Repeated 1037 with 55% quota remaining rotates with accurate "temporary rate limit" notice
+      recvCalls = 0;
+      const httpClient2 = new GeminiHttpClient({ cookiesDir: dir, fetchImpl: makeFetch(true) });
+      httpClient2.setProfileCookies("pro", [{ name: "__Secure-1PSID", value: "v", domain: ".google.com" }, { name: "SAPISID", value: "s", domain: ".google.com" }]);
+      const bootstrap2 = new BootstrapCache(httpClient2);
+      const pool2 = new GeminiHttpPool(defaultAccounts().accounts, httpClient2, bootstrap2, cfg.gemini_http);
+      const driver2 = new GeminiHttpDriver(httpClient2, bootstrap2, pool2, cfg, undefined, {
+        botGuardSolver: MOCK_BOTGUARD_SOLVER,
+        retryTransientRateLimitDelayMs: 5,
+      });
+      const session2 = await SessionContext.create({ cwd: dir, modelId: "gemini-neon-high-pool", config: cfg });
+      const notices2: string[] = [];
+      const res2 = await driver2.runTurn({
+        session: session2,
+        promptText: "Hello",
+        onChunk: () => {},
+        onNotice: (n) => notices2.push(typeof n === "string" ? n : n.title),
+        signal: new AbortController().signal,
+      });
+      expect(res2.status).toBe("ok");
+      expect(res2.text).toBe("Rotated cleanly");
+      expect(recvCalls).toBe(3);
+      expect(notices2.some((n) => n.includes("hit temporary rate limit (Bard 1037, 55% 5h left)"))).toBe(true);
+      expect(notices2.some((n) => n.includes("hit quota limit"))).toBe(false);
+      session2.dispose();
+      pool2.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
