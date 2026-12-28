@@ -12,7 +12,7 @@ export interface DiscoveredSkill {
 export interface AcpAvailableCommand {
   name: string;
   description: string;
-  input?: { hint: string };
+  input?: { hint: string } | { type: "text"; hint: string };
   _meta?: Record<string, unknown>;
 }
 
@@ -180,20 +180,22 @@ export function discoverSkills(cwd: string): DiscoveredSkill[] {
 }
 
 /**
- * Builds ACP v1 `available_commands_update` list: built-in slash commands plus
+ * Builds ACP v1/v2 `available_commands_update` list: built-in slash commands plus
  * skills tagged for T3 Code's `$` Skills picker (`$name` + `cognition.ai/category: Skills`).
  */
-export function buildAvailableCommands(skills: DiscoveredSkill[]): AcpAvailableCommand[] {
+export function buildAvailableCommands(skills: DiscoveredSkill[], protocolVersion = 1): AcpAvailableCommand[] {
   const modelIds = MODEL_SPECS.map((m) => m.id).join(", ");
+  const input = (hint: string) =>
+    protocolVersion >= 2 ? { type: "text" as const, hint } : { hint };
   return [
-    { name: "model", description: `Switch Gemini Web model (${modelIds})`, input: { hint: "model-id" } },
-    { name: "mode", description: "Switch Gemini Web mode (chat | task)", input: { hint: "chat | task" } },
-    { name: "thinking", description: "Set Gemini Web thinking level (low | medium | high)", input: { hint: "low | medium | high" } },
+    { name: "model", description: `Switch Gemini Web model (${modelIds})`, input: input("model-id") },
+    { name: "mode", description: "Switch Gemini Web mode (chat | task)", input: input("chat | task") },
+    { name: "thinking", description: "Set Gemini Web thinking level (low | medium | high)", input: input("low | medium | high") },
     { name: "stats", description: "Show today's SQLite token telemetry summary" },
-    { name: "usage", description: "Show per-account 5h/weekly remaining quota and token usage (pass 'live' to refresh)", input: { hint: "live | account-id" } },
+    { name: "usage", description: "Show per-account 5h/weekly remaining quota and token usage (pass 'live' to refresh)", input: input("live | account-id") },
     { name: "sessions", description: "List persisted SQLite ACP sessions & Gemini chat IDs" },
     { name: "handoff", description: "Export a structured context handoff block for moving this session to another harness or thread" },
-    { name: "compact", description: "Compact thread context into a fresh Gemini Web chat with a concise handoff summary", input: { hint: "optional focus instructions" } },
+    { name: "compact", description: "Compact thread context into a fresh Gemini Web chat with a concise handoff summary", input: input("optional focus instructions") },
     ...skills.map((s) => ({
       name: `$${s.name}`,
       description: s.description,

@@ -745,12 +745,16 @@ describe("ACP v1 server & T3 proxy", () => {
       writeLine: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
     });
 
-    // protocolVersion validation
+    // protocolVersion validation (v2 negotiated when client >= 2, v1 fallback when client === 1)
     await acp.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 0 } });
     expect((out.at(-1)!.error as { code: number }).code).toBe(-32022);
     await acp.handleMessage({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "1" } });
     expect((out.at(-1)!.error as { code: number }).code).toBe(-32602);
     await acp.handleMessage({ jsonrpc: "2.0", id: 3, method: "initialize", params: { protocolVersion: 2 } });
+    expect((out.at(-1)!.result as { protocolVersion: number }).protocolVersion).toBe(2);
+    await acp.handleMessage({ jsonrpc: "2.0", id: 301, method: "initialize", params: { protocolVersion: 3 } });
+    expect((out.at(-1)!.result as { protocolVersion: number }).protocolVersion).toBe(2);
+    await acp.handleMessage({ jsonrpc: "2.0", id: 302, method: "initialize", params: { protocolVersion: 1 } });
     expect((out.at(-1)!.result as { protocolVersion: number }).protocolVersion).toBe(1);
 
     // authenticate -> -32602
@@ -1341,5 +1345,77 @@ describe("ACP v1 server & T3 proxy", () => {
     } finally {
       mockExtMcp.stop(true);
     }
+  });
+
+  test("v1 vs v2 configOptions, availableCommands, and describeToolCall diff shapes stay protocol-exact", () => {
+    const cmdsV1 = buildAvailableCommands([], 1);
+    const cmdsV2 = buildAvailableCommands([], 2);
+    expect(cmdsV1.find((c) => c.name === "model")?.input).toEqual({ hint: "model-id" });
+    expect(cmdsV2.find((c) => c.name === "model")?.input).toEqual({ type: "text", hint: "model-id" });
+
+    const v1Edit = describeToolCall(
+      "edit",
+      { path: "a.ts", edits: [{ oldText: "old", newText: "new" }] },
+      "/tmp/proj",
+      { preEditText: "old\n", protocolVersion: 1 },
+    );
+    expect(v1Edit.content).toEqual([
+      { type: "diff", path: "/tmp/proj/a.ts", oldText: "old\n", newText: "new\n" },
+    ]);
+
+    const v2Edit = describeToolCall(
+      "edit",
+      { path: "a.ts", edits: [{ oldText: "old", newText: "new" }] },
+      "/tmp/proj",
+      { preEditText: "old\n", protocolVersion: 2 },
+    );
+    expect(v2Edit.content?.[0]).toMatchObject({
+      type: "diff",
+      changes: [{ operation: "modify", path: "/tmp/proj/a.ts" }],
+      patch: { format: "git_patch" },
+    });
+    const v2EditPatch = (v2Edit.content?.[0] as { patch?: { format: string; text: string } }).patch!.text;
+    expect(v2EditPatch).toContain("diff --git a/tmp/proj/a.ts b/tmp/proj/a.ts");
+    expect(v2EditPatch).toContain("--- a/tmp/proj/a.ts\n+++ b/tmp/proj/a.ts");
+    expect(v2EditPatch).toContain("-old\n+new");
+
+    const v2WriteNew = describeToolCall(
+      "write",
+      { path: "new.ts", content: "export const x = 1;\n" },
+      "/tmp/proj",
+      { protocolVersion: 2 },
+    );
+    expect(v2WriteNew.content?.[0]).toMatchObject({
+      type: "diff",
+      changes: [{ operation: "add", path: "/tmp/proj/new.ts" }],
+      patch: { format: "git_patch" },
+    });
+    const v2WritePatch = (v2WriteNew.content?.[0] as { patch?: { format: string; text: string } }).patch!.text;
+    expect(v2WritePatch).toContain("diff --git a/tmp/proj/new.ts b/tmp/proj/new.ts");
+    expect(v2WritePatch).toContain("new file mode 100644\n--- /dev/null\n+++ b/tmp/proj/new.ts");
+    expect(v2WritePatch).toContain("+export const x = 1;");
+
+    const v2MultiFallback = describeToolCall(
+      "edit",
+      {
+        path: "multi.ts",
+        edits: [
+          { oldText: "foo", newText: "bar" },
+          { oldText: "baz", newText: "qux" },
+        ],
+      },
+      "/tmp/proj",
+      { protocolVersion: 2 },
+    );
+    expect(v2MultiFallback.content?.[0]).toMatchObject({
+      type: "diff",
+      changes: [{ operation: "modify", path: "/tmp/proj/multi.ts" }],
+      patch: { format: "snippet" },
+    });
+    const multiPatch = (v2MultiFallback.content?.[0] as { patch?: { format: string; text: string } }).patch!.text;
+    expect(multiPatch).not.toContain("diff --git ");
+    expect(multiPatch).not.toContain("@@ ");
+    expect(multiPatch).toContain("-foo\n+bar");
+    expect(multiPatch).toContain("-baz\n+qux");
   });
 });

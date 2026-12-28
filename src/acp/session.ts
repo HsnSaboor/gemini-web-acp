@@ -29,6 +29,7 @@ export interface ConversationSlot {
   lastSyncedMessageId: number;
   cursorRid?: string | null;
   cursorRcid?: string | null;
+  controlToken?: string | null;
 }
 
 export interface TurnCounters {
@@ -66,6 +67,7 @@ export interface SessionCreateOptions {
   clientEnv?: Readonly<Record<string, string>>;
   additionalDirectories?: string[];
   config: AppConfig;
+  getProtocolVersion?: () => number;
   emitUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
   askPermission?: (
     sessionId: string,
@@ -104,11 +106,82 @@ function readPreEditText(filePath: string, cwd: string): string | undefined {
   }
 }
 
+type DiffOperation = "add" | "delete" | "modify" | "move" | "copy";
+
+function splitPatchLines(s: string): string[] {
+  if (!s) return [];
+  const lines = s.split("\n");
+  if (lines.length > 0 && lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+function buildDiffLines(
+  oldText: string | undefined,
+  newText: string | undefined,
+): { oldLines: string[]; newLines: string[]; body: string[] } {
+  const oldLines = oldText !== undefined ? splitPatchLines(oldText) : [];
+  const newLines = newText !== undefined ? splitPatchLines(newText) : [];
+  return {
+    oldLines,
+    newLines,
+    body: [
+      ...oldLines.map((l) => `-${l}`),
+      ...newLines.map((l) => `+${l}`),
+    ],
+  };
+}
+
+function buildPatchHunk(oldText: string | undefined, newText: string | undefined): string {
+  const { oldLines, newLines, body } = buildDiffLines(oldText, newText);
+  if (oldLines.length === 0 && newLines.length === 0) return "";
+  const oldStart = oldLines.length === 0 ? 0 : 1;
+  const newStart = newLines.length === 0 ? 0 : 1;
+  return [
+    `@@ -${oldStart},${oldLines.length} +${newStart},${newLines.length} @@`,
+    ...body,
+  ].join("\n");
+}
+
+function buildEditSnippet(edits: Array<{ oldText?: string; newText?: string }>): string {
+  const blocks: string[] = [];
+  for (const e of edits) {
+    if (typeof e?.newText !== "string") continue;
+    const { body } = buildDiffLines(typeof e.oldText === "string" ? e.oldText : undefined, e.newText);
+    if (body.length > 0) blocks.push(body.join("\n"));
+  }
+  return blocks.join("\n...\n");
+}
+
+function buildUnifiedPatch(
+  absPath: string,
+  operation: Extract<DiffOperation, "add" | "delete" | "modify">,
+  hunks: Array<{ oldText?: string; newText?: string }>,
+): string {
+  if (hunks.length === 0) return "";
+  const normPath = absPath.replace(/^\/+/, "");
+  const fmtPath = (prefix: "a" | "b") =>
+    /[\s"\\]/.test(normPath) ? JSON.stringify(`${prefix}/${normPath}`) : `${prefix}/${normPath}`;
+  const aPath = fmtPath("a");
+  const bPath = fmtPath("b");
+  const header = [`diff --git ${aPath} ${bPath}`];
+  if (operation === "add") {
+    header.push("new file mode 100644", "--- /dev/null", `+++ ${bPath}`);
+  } else if (operation === "delete") {
+    header.push("deleted file mode 100644", `--- ${aPath}`, "+++ /dev/null");
+  } else {
+    header.push(`--- ${aPath}`, `+++ ${bPath}`);
+  }
+  const renderedHunks = hunks
+    .map((h) => buildPatchHunk(h.oldText, h.newText))
+    .filter((h) => h.length > 0);
+  return [...header, ...renderedHunks].join("\n");
+}
+
 export function describeToolCall(
   toolName: string,
   args: Record<string, unknown>,
   cwd: string,
-  opts?: { target?: McpToolTarget; preEditText?: string; omitDiff?: boolean },
+  opts?: { target?: McpToolTarget; preEditText?: string; omitDiff?: boolean; protocolVersion?: number },
 ): {
   kind: AcpToolKind;
   title: string;
@@ -116,6 +189,7 @@ export function describeToolCall(
   content?: Array<Record<string, unknown>>;
   _meta?: Record<string, unknown>;
 } {
+  const protocolVersion = opts?.protocolVersion ?? 1;
   const pathArg = typeof args.path === "string" && args.path.trim() ? args.path.trim() : undefined;
   const resolveLoc = (p: string, line?: number) => {
     const abs = resolveFsPath(p, cwd);
@@ -151,34 +225,61 @@ export function describeToolCall(
     const abs = pathArg ? resolveLoc(pathArg).path : undefined;
     let diffs: Array<Record<string, unknown>> = [];
     if (!opts?.omitDiff && abs && edits.length > 0) {
+      let updated: string | undefined;
       if (opts?.preEditText !== undefined) {
-        let updated = opts.preEditText;
+        let candidate = opts.preEditText;
         let allApplied = true;
         for (const e of edits) {
           if (typeof e?.oldText !== "string" || typeof e?.newText !== "string") {
             allApplied = false;
             break;
           }
-          const idx = updated.indexOf(e.oldText);
+          const idx = candidate.indexOf(e.oldText);
           if (idx < 0) {
             allApplied = false;
             break;
           }
-          updated = updated.slice(0, idx) + e.newText + updated.slice(idx + e.oldText.length);
+          candidate = candidate.slice(0, idx) + e.newText + candidate.slice(idx + e.oldText.length);
         }
         if (allApplied) {
-          diffs = [{ type: "diff", path: abs, oldText: opts.preEditText, newText: updated }];
+          updated = candidate;
         }
       }
-      if (diffs.length === 0) {
-        diffs = edits
-          .filter((e) => typeof e?.newText === "string")
-          .map((e) => ({
-            type: "diff",
-            path: abs,
-            ...(typeof e.oldText === "string" ? { oldText: e.oldText } : {}),
-            newText: e.newText!,
-          }));
+      if (protocolVersion >= 2) {
+        const operation: DiffOperation = "modify";
+        if (updated !== undefined && opts?.preEditText !== undefined) {
+          const patchText = buildUnifiedPatch(abs, operation, [{ oldText: opts.preEditText, newText: updated }]);
+          diffs = [
+            {
+              type: "diff",
+              changes: [{ operation, path: abs }],
+              ...(patchText ? { patch: { format: "git_patch", text: patchText } } : {}),
+            },
+          ];
+        } else {
+          const snippetText = buildEditSnippet(edits);
+          diffs = [
+            {
+              type: "diff",
+              changes: [{ operation, path: abs }],
+              ...(snippetText ? { patch: { format: "snippet", text: snippetText } } : {}),
+            },
+          ];
+        }
+      } else {
+        if (updated !== undefined) {
+          diffs = [{ type: "diff", path: abs, oldText: opts!.preEditText, newText: updated }];
+        }
+        if (diffs.length === 0) {
+          diffs = edits
+            .filter((e) => typeof e?.newText === "string")
+            .map((e) => ({
+              type: "diff",
+              path: abs,
+              ...(typeof e.oldText === "string" ? { oldText: e.oldText } : {}),
+              newText: e.newText!,
+            }));
+        }
       }
     }
     return {
@@ -191,22 +292,34 @@ export function describeToolCall(
   if (toolName === "write") {
     const abs = pathArg ? resolveLoc(pathArg).path : undefined;
     const text = typeof args.content === "string" ? args.content : undefined;
-    return {
-      kind: "edit",
-      title: pathArg ? `Write ${pathArg}` : "Write file",
-      ...(pathArg ? { locations: [resolveLoc(pathArg)] } : {}),
-      ...(!opts?.omitDiff && abs && text !== undefined
-        ? {
-            content: [
+    const operation = opts?.preEditText === undefined ? "add" : "modify";
+    const diffContent =
+      !opts?.omitDiff && abs && text !== undefined
+        ? protocolVersion >= 2
+          ? [
+              {
+                type: "diff",
+                changes: [{ operation, path: abs }],
+                patch: {
+                  format: "git_patch",
+                  text: buildUnifiedPatch(abs, operation, [{ oldText: opts?.preEditText, newText: text }]),
+                },
+              },
+            ]
+          : [
               {
                 type: "diff",
                 path: abs,
                 ...(opts?.preEditText !== undefined ? { oldText: opts.preEditText } : {}),
                 newText: text,
               },
-            ],
-          }
-        : {}),
+            ]
+        : undefined;
+    return {
+      kind: "edit",
+      title: pathArg ? `Write ${pathArg}` : "Write file",
+      ...(pathArg ? { locations: [resolveLoc(pathArg)] } : {}),
+      ...(diffContent ? { content: diffContent } : {}),
     };
   }
   if (toolName === "grep") {
@@ -245,6 +358,99 @@ export function describeToolCall(
   return { kind: "other", title: toolName };
 }
 
+export interface NativeToolDescriptor {
+  name: string;
+  kind: AcpToolKind;
+  title: string;
+}
+
+/**
+ * Projects Gemini Cloud VM & internal native tool calls into canonical ACP tool
+ * descriptors so T3 Code renders `execute_bash` as native `command_execution`,
+ * `google:search` as search, `google:browse` as fetch, `view_file` as read,
+ * `write_to_file` as edit, and internal tools with clean human-readable titles.
+ */
+export function describeNativeToolCall(
+  namespace: string,
+  toolName: string,
+  explanation?: string | null,
+): NativeToolDescriptor {
+  const ns = namespace.trim();
+  const rawName = toolName.trim();
+  const cleanExpl = explanation?.trim() || "";
+  const fqName =
+    ns && ns !== "default_api" && !rawName.includes(":") ? `${ns}:${rawName}` : rawName;
+
+  if (rawName === "execute_bash" || fqName === "execute_bash") {
+    return {
+      name: "vm.execute_bash",
+      kind: "execute",
+      title: cleanExpl || "Run VM bash command",
+    };
+  }
+  if (fqName === "google:search" || rawName === "google:search") {
+    return {
+      name: "google:search",
+      kind: "search",
+      title: cleanExpl || "Google Search",
+    };
+  }
+  if (fqName === "google:browse" || rawName === "google:browse") {
+    return {
+      name: "google:browse",
+      kind: "fetch",
+      title: cleanExpl || "Browse web page",
+    };
+  }
+  if (rawName === "view_file" || fqName === "view_file") {
+    return {
+      name: "vm.view_file",
+      kind: "read",
+      title: cleanExpl || "View file",
+    };
+  }
+  if (rawName === "write_to_file" || fqName === "write_to_file") {
+    return {
+      name: "vm.write_to_file",
+      kind: "edit",
+      title: cleanExpl || "Write file",
+    };
+  }
+  if (fqName === "google:show_file" || rawName === "google:show_file") {
+    return {
+      name: "google:show_file",
+      kind: "other",
+      title: cleanExpl || "Show file",
+    };
+  }
+  if (rawName === "lookup_skills" || fqName === "lookup_skills") {
+    return {
+      name: "lookup_skills",
+      kind: "other",
+      title: cleanExpl || "Look up skills",
+    };
+  }
+  if (rawName === "invoke_subagent" || fqName === "invoke_subagent" || ns === "invoke_subagent") {
+    return {
+      name: "invoke_subagent",
+      kind: "other",
+      title: cleanExpl || "Run background subagent",
+    };
+  }
+  if (rawName === "request_internet_access" || fqName === "request_internet_access") {
+    return {
+      name: "request_internet_access",
+      kind: "other",
+      title: cleanExpl || "Request VM internet access",
+    };
+  }
+  return {
+    name: fqName || "native_tool",
+    kind: "other",
+    title: cleanExpl || fqName || "Native tool",
+  };
+}
+
 
 /** Per-thread ACP session holding worktree-scoped pi tools, T3 proxy, and turn telemetry. */
 export class SessionContext implements McpSessionLike {
@@ -278,6 +484,7 @@ export class SessionContext implements McpSessionLike {
   private turnCancelled = false;
   private disposed = false;
   readonly conversationSlots = new Map<string, ConversationSlot>();
+  readonly activeSubagents = new Map<string, { title: string | null; completed: boolean }>();
 
   private readonly explicitMcpServers: boolean;
   private readonly clientEnv?: Readonly<Record<string, string>>;
@@ -289,6 +496,8 @@ export class SessionContext implements McpSessionLike {
   private readonly seenToolImageHashes = new Set<string>();
   private visualRelaysRemaining = DEFAULT_MAX_VISUAL_RELAYS;
   private readonly preEditByToolCall = new Map<string, string>();
+  private readonly openMcpToolCallIds = new Set<string>();
+  private readonly openNativeToolCalls = new Map<string, string>();
 
   private readonly piBridge: PiBridge;
   private t3Proxy: T3McpProxy | null;
@@ -300,6 +509,7 @@ export class SessionContext implements McpSessionLike {
   private readonly extensionTools: McpToolEntry[];
   private userDirectTools: McpToolEntry[];
   private t3Tools: McpToolEntry[] = [];
+  private getProtocolVersion?: SessionCreateOptions["getProtocolVersion"];
   private emitUpdate?: SessionCreateOptions["emitUpdate"];
   private askPermission?: SessionCreateOptions["askPermission"];
 
@@ -349,6 +559,7 @@ export class SessionContext implements McpSessionLike {
     this.extensionTools = extensionTools;
     this.userDirectTools = userDirectTools;
     this.t3Tools = t3Tools;
+    this.getProtocolVersion = opts.getProtocolVersion;
     this.emitUpdate = opts.emitUpdate;
     this.askPermission = opts.askPermission;
     this.codemodeTool =
@@ -586,6 +797,7 @@ export class SessionContext implements McpSessionLike {
             : 0,
       cursorRid: slot.cursorRid ?? (sameConversation ? (prev?.cursorRid ?? null) : null),
       cursorRcid: slot.cursorRcid ?? (sameConversation ? (prev?.cursorRcid ?? null) : null),
+      controlToken: slot.controlToken ?? (sameConversation ? (prev?.controlToken ?? null) : null),
     });
   }
 
@@ -599,6 +811,7 @@ export class SessionContext implements McpSessionLike {
           lastSyncedMessageId: s.last_synced_message_id,
           cursorRid: s.cursor_rid ?? null,
           cursorRcid: s.cursor_rcid ?? null,
+          controlToken: s.control_token ?? null,
         });
       } else {
         this.setSlot(s);
@@ -704,9 +917,10 @@ export class SessionContext implements McpSessionLike {
     return this.model.tier === "free" ? 32_768 : 1_048_576;
   }
 
-  toThinkingConfigOption() {
+  toThinkingConfigOption(protocolVersion = 1) {
+    const idField = protocolVersion >= 2 ? { configId: "thinking" as const } : { id: "thinking" as const };
     return {
-      id: "thinking",
+      ...idField,
       name: "Thinking Level",
       category: "thought_level",
       type: "select" as const,
@@ -719,9 +933,9 @@ export class SessionContext implements McpSessionLike {
     };
   }
 
-  toConfigOptions() {
-    const options: any[] = [this.toModelConfigOption()];
-    if (this.interactionMode === "chat") options.push(this.toThinkingConfigOption());
+  toConfigOptions(protocolVersion = 1) {
+    const options: any[] = [this.toModelConfigOption(protocolVersion)];
+    if (this.interactionMode === "chat") options.push(this.toThinkingConfigOption(protocolVersion));
     return options;
   }
 
@@ -753,6 +967,9 @@ export class SessionContext implements McpSessionLike {
     this.lastToolStartedAt = 0;
     this.lastToolFinishedAt = 0;
     this.lastLiveUsageEmitAt = 0;
+    this.openMcpToolCallIds.clear();
+    this.openNativeToolCalls.clear();
+    this.activeSubagents.clear();
     const counters: TurnCounters = {
       turnUuid: randomUUID(),
       startedAt: Date.now(),
@@ -862,7 +1079,54 @@ export class SessionContext implements McpSessionLike {
     this.abortController = undefined;
     this.inFlightToolCalls = 0;
     this.preEditByToolCall.clear();
+    this.openMcpToolCallIds.clear();
+    this.openNativeToolCalls.clear();
+    this.activeSubagents.clear();
     this.cleanupPendingImages();
+  }
+
+  trackOpenNativeToolCall(toolCallId: string, targetSessionId: string = this.sessionId): void {
+    if (!toolCallId) return;
+    this.openNativeToolCalls.set(toolCallId, targetSessionId);
+  }
+
+  markNativeToolCallSettled(toolCallId: string): void {
+    if (!toolCallId) return;
+    this.openNativeToolCalls.delete(toolCallId);
+  }
+
+  /**
+   * Settles any still-open native (and optionally MCP) tool calls to a terminal
+   * status (`completed` on clean finish, `failed` on cancel/error) so T3 Code
+   * never renders orphaned in-progress rows.
+   */
+  settleOpenToolCalls(
+    status: "completed" | "failed",
+    opts?: { includeMcp?: boolean; onlySessionId?: string },
+  ): number {
+    let settled = 0;
+    for (const [toolCallId, targetSessionId] of [...this.openNativeToolCalls.entries()]) {
+      if (opts?.onlySessionId && targetSessionId !== opts.onlySessionId) continue;
+      this.openNativeToolCalls.delete(toolCallId);
+      this.emitUpdate?.(targetSessionId, {
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status,
+      });
+      settled += 1;
+    }
+    if (opts?.includeMcp && (!opts.onlySessionId || opts.onlySessionId === this.sessionId)) {
+      for (const toolCallId of [...this.openMcpToolCallIds]) {
+        this.openMcpToolCallIds.delete(toolCallId);
+        this.emitUpdate?.(this.sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status,
+        });
+        settled += 1;
+      }
+    }
+    return settled;
   }
 
   getPreEditText(
@@ -890,8 +1154,15 @@ export class SessionContext implements McpSessionLike {
     toolName: string,
     args: Record<string, unknown>,
     toolCallId?: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     if (this.disposed) return false;
+    const sessionSignal = this.abortController?.signal;
+    const combinedSignal =
+      sessionSignal && signal
+        ? AbortSignal.any([sessionSignal, signal])
+        : (signal ?? sessionSignal);
+    if (combinedSignal?.aborted) return false;
     if (this.permissionMode === "full-access" || !this.askPermission) return true;
     const cached = this.permissionDecisions.get(toolName);
     if (cached === "allow") return true;
@@ -903,11 +1174,11 @@ export class SessionContext implements McpSessionLike {
         toolName,
         args,
         toolCallId,
-        this.abortController?.signal,
+        combinedSignal,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const isAborted = Boolean(this.abortController?.signal.aborted) || /cancel|abort/i.test(msg);
+      const isAborted = Boolean(combinedSignal?.aborted) || /cancel|abort/i.test(msg);
       const isHandlerFailure =
         (err instanceof RpcError && err.code === -32601) ||
         /request handler failed|method not found|-32601|not implemented/i.test(msg);
@@ -975,6 +1246,7 @@ export class SessionContext implements McpSessionLike {
   }): void {
     this.inFlightToolCalls += 1;
     this.lastToolStartedAt = Date.now();
+    this.openMcpToolCallIds.add(event.toolCallId);
     let preEditText: string | undefined;
     if ((event.toolName === "write" || event.toolName === "edit") && typeof event.args.path === "string") {
       preEditText = readPreEditText(event.args.path, this.cwd);
@@ -989,6 +1261,7 @@ export class SessionContext implements McpSessionLike {
     const desc = describeToolCall(event.toolName, event.args, this.cwd, {
       target: event.target,
       preEditText,
+      protocolVersion: this.getProtocolVersion?.() ?? 1,
     });
     this.emitUpdate?.(this.sessionId, {
       sessionUpdate: "tool_call",
@@ -1027,12 +1300,16 @@ export class SessionContext implements McpSessionLike {
     this.inFlightToolCalls = Math.max(0, this.inFlightToolCalls - 1);
     this.lastToolFinishedAt = Date.now();
     const preEditText = event.toolCallId ? this.preEditByToolCall.get(event.toolCallId) : undefined;
-    if (event.toolCallId) this.preEditByToolCall.delete(event.toolCallId);
+    if (event.toolCallId) {
+      this.preEditByToolCall.delete(event.toolCallId);
+      this.openMcpToolCallIds.delete(event.toolCallId);
+    }
 
     const desc = describeToolCall(event.toolName, event.args, this.cwd, {
       target: event.target,
       preEditText,
       omitDiff: event.isError,
+      protocolVersion: this.getProtocolVersion?.() ?? 1,
     });
     if (this.activeTurn) {
       this.activeTurn.mcpCallCount += 1;
@@ -1159,9 +1436,10 @@ export class SessionContext implements McpSessionLike {
     };
   }
 
-  toModelConfigOption() {
+  toModelConfigOption(protocolVersion = 1) {
+    const idField = protocolVersion >= 2 ? { configId: "model" as const } : { id: "model" as const };
     return {
-      id: "model",
+      ...idField,
       name: "Model",
       category: "model",
       type: "select" as const,
@@ -1224,6 +1502,9 @@ export class SessionContext implements McpSessionLike {
     this.pendingHandoffReason = null;
     this.cleanupPendingImages();
     this.preEditByToolCall.clear();
+    this.openMcpToolCallIds.clear();
+    this.openNativeToolCalls.clear();
+    this.activeSubagents.clear();
     this.conversationSlots.clear();
     this.codemodeStore.clear();
     this.permissionDecisions.clear();
@@ -1231,6 +1512,7 @@ export class SessionContext implements McpSessionLike {
     this.userDirectTools = [];
     this.extensionTools.length = 0;
     this.codemodeTool = null;
+    this.getProtocolVersion = undefined;
     this.emitUpdate = undefined;
     this.askPermission = undefined;
     this.t3Proxy?.dispose();

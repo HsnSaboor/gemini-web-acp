@@ -7,6 +7,7 @@ import { redactSecrets } from "./guard.ts";
 import { countJsonTokens, countTokens, getActiveTokenizerId } from "../telemetry/tokenizer.ts";
 import type { McpToolTarget, TelemetryDB } from "../telemetry/db.ts";
 import { textResult, type McpToolEntry, type McpToolResult, type ToolExecContext } from "./result-utils.ts";
+import { DEFAULT_MCP_OUTPUT_MAX_BYTES, limitMcpTextOutput } from "./output-limit.ts";
 import { extForMime, normalizeMimeType, stripBase64DataUri } from "../mime-utils.ts";
 import { perfLog } from "../perf.ts";
 
@@ -27,7 +28,12 @@ export interface McpSessionLike {
   queueToolImage?(filePath: string, toolName: string, hash: string): boolean;
   clearToolImages?(toolName?: string): number;
   getVisualRelaysRemaining?(): number;
-  requestPermission?(toolName: string, args: Record<string, unknown>, toolCallId?: string): Promise<boolean>;
+  requestPermission?(
+    toolName: string,
+    args: Record<string, unknown>,
+    toolCallId?: string,
+    signal?: AbortSignal,
+  ): Promise<boolean>;
   onToolStart?(event: {
     toolCallId: string;
     toolName: string;
@@ -67,6 +73,12 @@ export interface McpServerOptions {
   getHealthExtra?: () => Record<string, unknown>;
   /** Optional callback invoked when a peer process promotes itself to primary hub. */
   onPromoted?: () => void;
+  /** Optional override for UTF-8 byte cap before middle-truncation + temp spill (default 20_480). */
+  outputLimitBytes?: number;
+  /** Optional override for temp spill directory (defaults to `<tmpdir>/gemini-web-acp-spill`). */
+  spillDir?: string;
+  /** Optional override for SSE progress heartbeat interval in ms (default 2_000). */
+  progressHeartbeatMs?: number;
 }
 
 const SERVER_INFO = { name: "gemini-web-acp", version: "2.0.0" } as const;
@@ -118,14 +130,19 @@ function isRemotePeerUnavailableStatus(status: number): boolean {
   return status === 502 || status === 503 || (status >= 520 && status <= 530);
 }
 
-function decodeMcpHeaderName(raw: string): string {
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+function decodeMcpHeaderName(raw: string): string | null {
   const trimmed = raw.trim();
   const match = /^=\?base64\?(.*)\?=$/i.exec(trimmed);
   if (!match) return trimmed;
+  const payload = match[1] ?? "";
+  if (!payload || !STRICT_BASE64_RE.test(payload)) return null;
   try {
-    return Buffer.from(match[1] ?? "", "base64").toString("utf8");
+    return UTF8_FATAL_DECODER.decode(Buffer.from(payload, "base64"));
   } catch {
-    return trimmed;
+    return null;
   }
 }
 
@@ -160,6 +177,19 @@ function isAllowedOrigin(origin: string, publicUrl?: string): boolean {
 }
 
 const MAX_TOOL_RESPONSE_CHARS = 120_000;
+const DEFAULT_PROGRESS_HEARTBEAT_MS = 2_000;
+const SPILL_ELIGIBLE_TOOLS = new Set([
+  "bash",
+  "bash_poll",
+  "codemode",
+  "grep",
+  "find",
+  "ls",
+  "read",
+  "read_files",
+  "ci_logs",
+]);
+const SSE_ENCODER = new TextEncoder();
 const MAX_MCP_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_INTERNAL_TOKENIZE_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_INTERNAL_TOKENIZE_ITEMS = 100;
@@ -172,6 +202,69 @@ const PEER_PROMOTE_FAILURE_THRESHOLD = 2;
 
 function isValidPort(port: unknown): port is number {
   return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function isJsonWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
+function isValidJsonDocument(text: string): boolean {
+  if (text.length === 0 || text.length > MAX_TOOL_RESPONSE_CHARS) return false;
+  let start = 0;
+  let end = text.length - 1;
+  while (start <= end && isJsonWhitespace(text.charCodeAt(start))) start++;
+  if (start > end) return false;
+  while (end >= start && isJsonWhitespace(text.charCodeAt(end))) end--;
+  const first = text.charCodeAt(start);
+  const last = text.charCodeAt(end);
+  const isObject = first === 0x7b && last === 0x7d;
+  const isArray = first === 0x5b && last === 0x5d;
+  if (!isObject && !isArray) return false;
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function applySpillOutputLimit(
+  tool: McpToolEntry,
+  result: McpToolResult,
+  blocks: McpToolResult["content"],
+  maxBytes: number,
+  spillDir?: string,
+): McpToolResult["content"] {
+  if (!SPILL_ELIGIBLE_TOOLS.has(tool.name) || tool.outputSchema || result.structuredContent) {
+    return blocks;
+  }
+  return blocks.map((block) => {
+    if (block.type !== "text" || typeof block.text !== "string") return block;
+    if (maxBytes <= 0 || Buffer.byteLength(block.text, "utf8") <= maxBytes) return block;
+    if (isValidJsonDocument(block.text)) return block;
+    const limited = limitMcpTextOutput(block.text, {
+      maxBytes,
+      ...(spillDir ? { spillDir } : {}),
+    });
+    return limited.truncated ? { ...block, text: limited.text } : block;
+  });
+}
+
+function parseProgressToken(meta?: Record<string, unknown>): string | number | undefined {
+  const raw = meta?.progressToken;
+  if (typeof raw === "string" && raw.length > 0) return raw;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  return undefined;
+}
+
+function clientAcceptsSse(req: Request): boolean {
+  const accept = req.headers.get("accept")?.toLowerCase() ?? "";
+  if (!accept) return true;
+  return accept.includes("text/event-stream") || accept.includes("*/*");
+}
+
+function formatSseMessage(payload: unknown): Uint8Array {
+  return SSE_ENCODER.encode(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
 }
 
 function truncateWireContent(blocks: McpToolResult["content"]): McpToolResult["content"] {
@@ -405,13 +498,17 @@ function injectSessionParam(schema: Record<string, unknown>): Record<string, unk
   return { ...schema, type: schema.type ?? "object", properties };
 }
 
-function rpcOk(id: unknown, result: Record<string, unknown>, isModern: boolean): Response {
+function buildRpcOkPayload(
+  id: unknown,
+  result: Record<string, unknown>,
+  isModern: boolean,
+): Record<string, unknown> {
   if (isModern) {
     const existingMeta =
-      result._meta && typeof result._meta === "object"
+      result._meta && typeof result._meta === "object" && !Array.isArray(result._meta)
         ? (result._meta as Record<string, unknown>)
         : {};
-    return Response.json({
+    return {
       jsonrpc: "2.0",
       id,
       result: {
@@ -419,13 +516,21 @@ function rpcOk(id: unknown, result: Record<string, unknown>, isModern: boolean):
         ...result,
         _meta: { ...existingMeta, [META_SERVER_INFO]: SERVER_INFO },
       },
-    });
+    };
   }
-  return Response.json({ jsonrpc: "2.0", id, result });
+  return { jsonrpc: "2.0", id, result };
+}
+
+function buildRpcErrPayload(id: unknown, code: number, message: string): Record<string, unknown> {
+  return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
+}
+
+function rpcOk(id: unknown, result: Record<string, unknown>, isModern: boolean): Response {
+  return Response.json(buildRpcOkPayload(id, result, isModern));
 }
 
 function rpcErr(id: unknown, code: number, message: string, status = 200): Response {
-  return Response.json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }, { status });
+  return Response.json(buildRpcErrPayload(id, code, message), { status });
 }
 
 export interface RunningMcpServer {
@@ -458,6 +563,9 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     peerForwardTimeoutMs = 55_000,
     remotePeerCooldownMs = DEFAULT_REMOTE_PEER_COOLDOWN_MS,
     remotePeerListTimeoutMs = DEFAULT_REMOTE_PEER_LIST_TIMEOUT_MS,
+    outputLimitBytes = DEFAULT_MCP_OUTPUT_MAX_BYTES,
+    spillDir,
+    progressHeartbeatMs = DEFAULT_PROGRESS_HEARTBEAT_MS,
   } = opts;
   const peers = new Map<string, number>(); // sessionId -> peer localhost port
   const remotePeers = normalizeRemotePeers(config.remote_peers);
@@ -465,6 +573,27 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
   const ownSessions = new Set<string>(); // sessions owned by this process
   const registeredWithHubId = new Map<string, string>(); // sessionId -> last primary hubId that acked
   const drainingServers = new Set<ReturnType<typeof Bun.serve>>();
+  const inFlightControllers = new Map<string, Set<AbortController>>(); // `${sessionScope}\0${typeof id}:${id}` -> Set<AbortController>
+  const getInFlightKey = (req: Request, reqId: string | number): string => {
+    const sessionScope = req.headers.get("mcp-session-id")?.trim() || "default";
+    return `${sessionScope}\0${typeof reqId}:${reqId}`;
+  };
+  const registerInFlightController = (key: string, ctrl: AbortController): (() => void) => {
+    let set = inFlightControllers.get(key);
+    if (!set) {
+      set = new Set();
+      inFlightControllers.set(key, set);
+    }
+    set.add(ctrl);
+    return () => {
+      const current = inFlightControllers.get(key);
+      if (!current) return;
+      current.delete(ctrl);
+      if (current.size === 0) {
+        inFlightControllers.delete(key);
+      }
+    };
+  };
   const primaryUrl = `http://${config.host}:${config.port}`;
   const hubId = randomBytes(6).toString("hex");
   let isPrimary = true;
@@ -478,47 +607,184 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
   let monitorTimer: ReturnType<typeof setInterval> | null = null;
 
   type ForwardResult =
-    | { ok: true; response: Response }
-    | { ok: false; timeout: true; error: string }
-    | { ok: false; timeout: false; error: string };
+    | { ok: true; response: Response; streaming: boolean }
+    | { ok: false; timeout: true; aborted?: false; error: string }
+    | { ok: false; timeout: false; aborted: true; reason: string; error: string }
+    | { ok: false; timeout: false; aborted?: false; error: string };
+
+  const buildSseProxyResponse = (
+    fwd: Response,
+    fetchAc: AbortController,
+    callerSignal: AbortSignal | undefined,
+    onCallerAbort: () => void,
+    claimStreamLifecycle?: () => () => void,
+  ): Response => {
+    inFlightMcpRequests++;
+    const releaseCallerLifecycle = claimStreamLifecycle?.();
+    let finished = false;
+    const finishStream = () => {
+      if (finished) return;
+      finished = true;
+      if (callerSignal) {
+        callerSignal.removeEventListener("abort", onCallerAbort);
+      }
+      inFlightMcpRequests = Math.max(0, inFlightMcpRequests - 1);
+      releaseCallerLifecycle?.();
+    };
+
+    const reader = fwd.body?.getReader();
+    const proxyStream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (!reader) {
+          controller.close();
+          finishStream();
+          return;
+        }
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            finishStream();
+          } else if (value) {
+            controller.enqueue(value);
+          }
+        } catch (err) {
+          finishStream();
+          if (callerSignal?.aborted || fetchAc.signal.aborted) {
+            try {
+              controller.close();
+            } catch {
+              // Ignore already-closed stream.
+            }
+          } else {
+            controller.error(err);
+          }
+        }
+      },
+      cancel(reason) {
+        if (!fetchAc.signal.aborted) {
+          fetchAc.abort(reason ?? "Client disconnected");
+        }
+        void reader?.cancel(reason).catch(() => {});
+        finishStream();
+      },
+    });
+
+    return new Response(proxyStream, {
+      status: fwd.status,
+      headers: {
+        "content-type": fwd.headers.get("content-type") ?? "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+      },
+    });
+  };
 
   const forwardToPeer = async (
     sessionKey: string,
     peerPort: number,
     rawBodyText: string,
     reqHeaders?: Headers,
+    callerSignal?: AbortSignal,
+    claimStreamLifecycle?: () => () => void,
   ): Promise<ForwardResult> => {
     const headers = buildForwardHeaders(reqHeaders);
     const targetUrl = `http://${config.host}:${peerPort}/mcp/${encodeURIComponent(config.secret)}`;
 
-    const attempt = async (): Promise<Response> => {
-      const fwd = await fetch(targetUrl, {
-        method: "POST",
-        headers,
-        body: rawBodyText,
-        signal: AbortSignal.timeout(peerForwardTimeoutMs),
-      });
-      if (fwd.status === 202 || fwd.status === 204) {
-        return new Response(null, { status: fwd.status });
+    const attempt = async (): Promise<{
+      response: Response;
+      streaming: boolean;
+      timedOut: false;
+    }> => {
+      const fetchAc = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        if (!fetchAc.signal.aborted) {
+          fetchAc.abort(new DOMException("Peer forward timed out", "TimeoutError"));
+        }
+      }, peerForwardTimeoutMs);
+      timer.unref?.();
+
+      const onCallerAbort = () => {
+        if (!fetchAc.signal.aborted) {
+          fetchAc.abort(callerSignal?.reason ?? "Cancelled by client");
+        }
+      };
+      if (callerSignal) {
+        if (callerSignal.aborted) {
+          onCallerAbort();
+        } else {
+          callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        }
       }
-      return new Response(await fwd.text(), {
-        status: fwd.status,
-        headers: { "content-type": fwd.headers.get("content-type") ?? "application/json" },
-      });
+
+      const detachAbort = () => {
+        clearTimeout(timer);
+        if (callerSignal) {
+          callerSignal.removeEventListener("abort", onCallerAbort);
+        }
+      };
+
+      try {
+        const fwd = await fetch(targetUrl, {
+          method: "POST",
+          headers,
+          body: rawBodyText,
+          signal: fetchAc.signal,
+        });
+        if (fwd.status === 202 || fwd.status === 204) {
+          detachAbort();
+          return { response: new Response(null, { status: fwd.status }), streaming: false, timedOut: false };
+        }
+        const contentType = fwd.headers.get("content-type") ?? "";
+        if (contentType.toLowerCase().includes("text/event-stream")) {
+          // Apply peerForwardTimeoutMs ONLY to initial response headers for SSE streams.
+          clearTimeout(timer);
+          return {
+            response: buildSseProxyResponse(fwd, fetchAc, callerSignal, onCallerAbort, claimStreamLifecycle),
+            streaming: true,
+            timedOut: false,
+          };
+        }
+        const bodyText = await fwd.text();
+        detachAbort();
+        return {
+          response: new Response(bodyText, {
+            status: fwd.status,
+            headers: { "content-type": contentType || "application/json" },
+          }),
+          streaming: false,
+          timedOut: false,
+        };
+      } catch (err) {
+        detachAbort();
+        if (timedOut) {
+          throw new DOMException(String(err), "TimeoutError");
+        }
+        throw err;
+      }
     };
 
     const isTimeoutErr = (err: unknown): boolean => {
       const errName = (err as { name?: string })?.name ?? "";
-      return errName === "TimeoutError" || errName === "AbortError";
+      return errName === "TimeoutError";
     };
 
     let lastErr: unknown;
     for (let tryIdx = 0; tryIdx < 2; tryIdx += 1) {
+      if (callerSignal?.aborted) {
+        const reason = String(callerSignal.reason ?? "Cancelled by client");
+        return { ok: false, timeout: false, aborted: true, reason, error: reason };
+      }
       try {
-        const response = await attempt();
-        return { ok: true, response };
+        const res = await attempt();
+        return { ok: true, response: res.response, streaming: res.streaming };
       } catch (err) {
         lastErr = err;
+        if (callerSignal?.aborted) {
+          const reason = String(callerSignal.reason ?? "Cancelled by client");
+          return { ok: false, timeout: false, aborted: true, reason, error: String(err) };
+        }
         if (isTimeoutErr(err)) {
           logStderr("mcp-hub", `Peer :${peerPort} timed out for ${sessionKey}: ${String(err)}`);
           return { ok: false, timeout: true, error: String(err) };
@@ -549,22 +815,33 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
   };
 
   type RemoteForwardResult =
-    | { ok: true; response: Response }
-    | { ok: false; timedOut: boolean; tried: number };
+    | { ok: true; response: Response; streaming: boolean }
+    | { ok: false; timedOut: boolean; aborted: boolean; reason?: string; tried: number };
 
   const forwardToRemotePeers = async (
     label: string,
     rawBodyText: string,
     reqHeaders: Headers,
     timeoutMs: number,
+    callerSignal?: AbortSignal,
+    claimStreamLifecycle?: () => () => void,
   ): Promise<RemoteForwardResult> => {
     if (remotePeers.length === 0) {
-      return { ok: false, timedOut: false, tried: 0 };
+      return { ok: false, timedOut: false, aborted: false, tried: 0 };
     }
     const headers = buildForwardHeaders(reqHeaders, { [REMOTE_PEER_HOP_HEADER]: "1" });
     let tried = 0;
     let timedOut = false;
     for (const peerUrl of remotePeers) {
+      if (callerSignal?.aborted) {
+        return {
+          ok: false,
+          timedOut: false,
+          aborted: true,
+          reason: String(callerSignal.reason ?? "Cancelled by client"),
+          tried,
+        };
+      }
       const now = Date.now();
       const downUntil = remotePeerDownUntil.get(peerUrl) ?? 0;
       if (downUntil > now) {
@@ -572,36 +849,94 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       }
       tried += 1;
       const targetUrl = resolveRemotePeerEndpoint(peerUrl, config.secret);
+      const fetchAc = new AbortController();
+      let attemptTimedOut = false;
+      const timer = setTimeout(() => {
+        attemptTimedOut = true;
+        if (!fetchAc.signal.aborted) {
+          fetchAc.abort(new DOMException("Remote peer forward timed out", "TimeoutError"));
+        }
+      }, timeoutMs);
+      timer.unref?.();
+
+      const onCallerAbort = () => {
+        if (!fetchAc.signal.aborted) {
+          fetchAc.abort(callerSignal?.reason ?? "Cancelled by client");
+        }
+      };
+      if (callerSignal) {
+        if (callerSignal.aborted) {
+          onCallerAbort();
+        } else {
+          callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        }
+      }
+
+      const detachAbort = () => {
+        clearTimeout(timer);
+        if (callerSignal) {
+          callerSignal.removeEventListener("abort", onCallerAbort);
+        }
+      };
+
       try {
         const fwd = await fetch(targetUrl, {
           method: "POST",
           headers,
           body: rawBodyText,
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: fetchAc.signal,
         });
         if (fwd.status === 404) {
+          detachAbort();
+          void fwd.body?.cancel().catch(() => {});
           remotePeerDownUntil.delete(peerUrl);
           continue;
         }
         if (isRemotePeerUnavailableStatus(fwd.status)) {
+          detachAbort();
+          void fwd.body?.cancel().catch(() => {});
           remotePeerDownUntil.set(peerUrl, Date.now() + remotePeerCooldownMs);
           logStderr("mcp-hub", `Remote peer ${peerUrl} unavailable (HTTP ${fwd.status}) for ${label}`);
           continue;
         }
         remotePeerDownUntil.delete(peerUrl);
         if (fwd.status === 202 || fwd.status === 204) {
-          return { ok: true, response: new Response(null, { status: fwd.status }) };
+          detachAbort();
+          return { ok: true, response: new Response(null, { status: fwd.status }), streaming: false };
         }
+        const contentType = fwd.headers.get("content-type") ?? "";
+        if (contentType.toLowerCase().includes("text/event-stream")) {
+          // Apply timeoutMs ONLY to initial response headers for SSE streams.
+          clearTimeout(timer);
+          return {
+            ok: true,
+            response: buildSseProxyResponse(fwd, fetchAc, callerSignal, onCallerAbort, claimStreamLifecycle),
+            streaming: true,
+          };
+        }
+        const bodyText = await fwd.text();
+        detachAbort();
         return {
           ok: true,
-          response: new Response(await fwd.text(), {
+          response: new Response(bodyText, {
             status: fwd.status,
-            headers: { "content-type": fwd.headers.get("content-type") ?? "application/json" },
+            headers: { "content-type": contentType || "application/json" },
           }),
+          streaming: false,
         };
       } catch (err) {
+        detachAbort();
+        if (callerSignal?.aborted) {
+          return {
+            ok: false,
+            timedOut: false,
+            aborted: true,
+            reason: String(callerSignal.reason ?? "Cancelled by client"),
+            tried,
+          };
+        }
         const errName = (err as { name?: string })?.name ?? "";
-        const isTimeout = errName === "TimeoutError" || errName === "AbortError";
+        const isTimeout = attemptTimedOut || errName === "TimeoutError";
         if (isTimeout) timedOut = true;
         remotePeerDownUntil.set(peerUrl, Date.now() + remotePeerCooldownMs);
         logStderr(
@@ -610,7 +945,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         );
       }
     }
-    return { ok: false, timedOut, tried };
+    return { ok: false, timedOut, aborted: false, tried };
   };
 
   const handleRequest = async (req: Request, url: URL, clientIp?: string | null): Promise<Response> => {
@@ -818,7 +1153,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     }
     logStderr("mcp-http", `POST ${method}${typeof params.name === "string" ? `(${params.name})` : ""}`);
     const meta =
-      params._meta && typeof params._meta === "object"
+      params._meta && typeof params._meta === "object" && !Array.isArray(params._meta)
         ? (params._meta as Record<string, unknown>)
         : undefined;
     const isModern =
@@ -838,6 +1173,24 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           `Mismatched Mcp-Method header: expected '${body.method.trim()}', got '${headerMethod}'`,
           400,
         );
+      }
+      if (method === "notifications/cancelled") {
+        const reqId = params.requestId;
+        if (typeof reqId === "string" || typeof reqId === "number") {
+          const key = getInFlightKey(req, reqId);
+          const ctrls = inFlightControllers.get(key);
+          if (ctrls) {
+            const reason =
+              typeof params.reason === "string" && params.reason.trim()
+                ? params.reason.trim()
+                : "Cancelled by client";
+            for (const ctrl of [...ctrls]) {
+              if (!ctrl.signal.aborted) {
+                ctrl.abort(reason);
+              }
+            }
+          }
+        }
       }
       return new Response(null, { status: 202 });
     }
@@ -871,6 +1224,9 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           return rpcErr(id, -32020, "Missing required Mcp-Name header for tools/call", 400);
         }
         const headerName = decodeMcpHeaderName(rawHeaderName);
+        if (headerName === null) {
+          return rpcErr(id, -32020, "Invalid Base64 encoding in Mcp-Name header", 400);
+        }
         if (typeof params.name === "string" && params.name.trim() !== headerName) {
           return rpcErr(
             id,
@@ -925,8 +1281,11 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       const hasOwnSessions = ownSessions.size > 0;
       if (((preferPeers && !hasOwnSessions) || !session) && isPrimary && peers.size > 0) {
         for (const [peerSid, peerPort] of [...peers.entries()].reverse()) {
-          const fwd = await forwardToPeer(peerSid, peerPort, rawBodyText, req.headers);
+          const fwd = await forwardToPeer(peerSid, peerPort, rawBodyText, req.headers, req.signal);
           if (fwd.ok) return fwd.response;
+          if (fwd.aborted) {
+            return rpcErr(id, -32800, fwd.reason);
+          }
           if (fwd.timeout) {
             return rpcErr(id, -32000, `Peer session '${peerSid}' timed out during tools/list`);
           }
@@ -942,8 +1301,12 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           rawBodyText,
           req.headers,
           Math.min(peerForwardTimeoutMs, remotePeerListTimeoutMs),
+          req.signal,
         );
         if (remoteFwd.ok) return remoteFwd.response;
+        if (remoteFwd.aborted) {
+          return rpcErr(id, -32800, remoteFwd.reason ?? "Cancelled by client");
+        }
       }
       const tools = session ? session.getTools() : [];
       if (session && (tools.length < 15 || session.needsToolRefresh?.()) && session.refreshTools) {
@@ -970,7 +1333,7 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       const toolName = (
         typeof params.name === "string"
           ? params.name
-          : decodeMcpHeaderName(req.headers.get("mcp-name") ?? "")
+          : (decodeMcpHeaderName(req.headers.get("mcp-name") ?? "") ?? "")
       ).trim();
       if (!toolName) {
         return rpcErr(id, -32602, "Invalid params: 'name' is required");
@@ -986,6 +1349,43 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         typeof rawArgs.session_id === "string" ? rawArgs.session_id : undefined;
       delete rawArgs.session_id;
 
+      const requestAbortController = new AbortController();
+      const cleanupCallbacks: Array<() => void> = [];
+      const linkSignal = (source?: AbortSignal) => {
+        if (!source) return;
+        if (source.aborted) {
+          if (!requestAbortController.signal.aborted) {
+            requestAbortController.abort(source.reason ?? "Aborted");
+          }
+          return;
+        }
+        const onAbort = () => {
+          if (!requestAbortController.signal.aborted) {
+            requestAbortController.abort(source.reason ?? "Aborted");
+          }
+        };
+        source.addEventListener("abort", onAbort, { once: true });
+        cleanupCallbacks.push(() => source.removeEventListener("abort", onAbort));
+      };
+      linkSignal(req.signal);
+      if (hasId && (typeof id === "string" || typeof id === "number")) {
+        const requestKey = getInFlightKey(req, id);
+        cleanupCallbacks.push(registerInFlightController(requestKey, requestAbortController));
+      }
+      let cleanedUp = false;
+      const cleanupRequest = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        for (const fn of cleanupCallbacks) fn();
+        cleanupCallbacks.length = 0;
+      };
+      let handOffCleanupToStream = false;
+      const claimStreamLifecycle = () => {
+        handOffCleanupToStream = true;
+        return cleanupRequest;
+      };
+
+      try {
       // Exact local session match first, then exact registered peer owner.
       // Only allow implicit default routing when strictly a single active session exists;
       // when multiple concurrent T3 Code threads are active, require an explicit session_id
@@ -1024,8 +1424,16 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         Date.now() - hubStartedAt <= PEER_WARMUP_WINDOW_MS
       ) {
         const pollDeadline = Date.now() + PEER_WARMUP_POLL_MAX_MS;
-        while (!peers.has(requestedSessionId) && Date.now() < pollDeadline && !stopped) {
+        while (
+          !peers.has(requestedSessionId) &&
+          Date.now() < pollDeadline &&
+          !stopped &&
+          !requestAbortController.signal.aborted
+        ) {
           await Bun.sleep(PEER_WARMUP_POLL_MS);
+        }
+        if (requestAbortController.signal.aborted) {
+          return rpcErr(id, -32800, String(requestAbortController.signal.reason ?? "Request cancelled"));
         }
         preferPeerRouting = Boolean(preferPeers && isPrimary && peers.size > 0 && ownSessions.size === 0);
         localCount = preferPeerRouting ? 0 : Math.max(ownSessions.size, defaultLocal ? 1 : 0);
@@ -1035,8 +1443,18 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       if (!session && requestedSessionId && isPrimary && peers.size > 0) {
         const peerPort = peers.get(requestedSessionId);
         if (peerPort) {
-          const fwd = await forwardToPeer(requestedSessionId, peerPort, rawBodyText, req.headers);
+          const fwd = await forwardToPeer(
+            requestedSessionId,
+            peerPort,
+            rawBodyText,
+            req.headers,
+            requestAbortController.signal,
+            claimStreamLifecycle,
+          );
           if (fwd.ok) return fwd.response;
+          if (fwd.aborted) {
+            return rpcErr(id, -32800, fwd.reason);
+          }
           if (fwd.timeout) {
             return rpcErr(
               id,
@@ -1063,8 +1481,13 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
             rawBodyText,
             req.headers,
             peerForwardTimeoutMs,
+            requestAbortController.signal,
+            claimStreamLifecycle,
           );
           if (remoteFwd.ok) return remoteFwd.response;
+          if (remoteFwd.aborted) {
+            return rpcErr(id, -32800, remoteFwd.reason ?? "Cancelled by client");
+          }
           if (remoteFwd.timedOut) {
             return rpcErr(
               id,
@@ -1094,8 +1517,18 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
           for (const [peerSid, peerPort] of [...peers.entries()].reverse()) {
             if (tried.has(peerPort)) continue;
             tried.add(peerPort);
-            const fwd = await forwardToPeer(peerSid, peerPort, rawBodyText, req.headers);
+            const fwd = await forwardToPeer(
+              peerSid,
+              peerPort,
+              rawBodyText,
+              req.headers,
+              requestAbortController.signal,
+              claimStreamLifecycle,
+            );
             if (fwd.ok) return fwd.response;
+            if (fwd.aborted) {
+              return rpcErr(id, -32800, fwd.reason);
+            }
             if (fwd.timeout) {
               return rpcErr(
                 id,
@@ -1115,8 +1548,13 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
               rawBodyText,
               req.headers,
               peerForwardTimeoutMs,
+              requestAbortController.signal,
+              claimStreamLifecycle,
             );
             if (remoteFwd.ok) return remoteFwd.response;
+            if (remoteFwd.aborted) {
+              return rpcErr(id, -32800, remoteFwd.reason ?? "Cancelled by client");
+            }
             if (remoteFwd.timedOut) {
               return rpcErr(id, -32000, `Remote peer timed out executing '${toolName}'`);
             }
@@ -1129,27 +1567,29 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         }
       }
 
+      linkSignal(session.abortController?.signal);
+
       const isTurnCancelled = () =>
         Boolean(session.abortController?.signal.aborted || session.isTurnCancelledOrEnded?.());
+      const cancelledResultPayload = {
+        ...textResult(
+          "Error: This turn was cancelled by the user in T3 Code. Stop immediately and do not invoke any further tools.",
+          true,
+        ),
+      };
       const cancelledResponse = () => {
         logStderr(
           "mcp-hub",
           `Rejected post-cancel/inactive tool call '${toolName}' for session ${session.sessionId}`,
         );
-        return rpcOk(
-          id,
-          {
-            ...textResult(
-              "Error: This turn was cancelled by the user in T3 Code. Stop immediately and do not invoke any further tools.",
-              true,
-            ),
-          },
-          isModern,
-        );
+        return rpcOk(id, cancelledResultPayload, isModern);
       };
 
       if (isTurnCancelled()) {
         return cancelledResponse();
+      }
+      if (requestAbortController.signal.aborted) {
+        return rpcErr(id, -32800, String(requestAbortController.signal.reason ?? "Request cancelled"));
       }
 
       let tool = session.getTools().find((t) => t.name === toolName);
@@ -1157,6 +1597,9 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         await session.refreshTools().catch(() => {});
         if (isTurnCancelled()) {
           return cancelledResponse();
+        }
+        if (requestAbortController.signal.aborted) {
+          return rpcErr(id, -32800, String(requestAbortController.signal.reason ?? "Request cancelled"));
         }
         tool = session.getTools().find((t) => t.name === toolName);
       }
@@ -1180,7 +1623,12 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
       const toolCallId = `tc-${randomBytes(5).toString("hex")}`;
       const subRequestPermission = session.requestPermission
         ? (tn: string, a: Record<string, unknown>) =>
-            session.requestPermission!(tn, a, `${toolCallId}-${randomBytes(2).toString("hex")}`)
+            session.requestPermission!(
+              tn,
+              a,
+              `${toolCallId}-${randomBytes(2).toString("hex")}`,
+              requestAbortController.signal,
+            )
         : undefined;
       const needsPerm = Boolean(tool.destructive && session.requestPermission);
       // Must run BEFORE onToolStart() because onToolStart increments inFlightToolCalls.
@@ -1192,115 +1640,298 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
         args: rawArgs,
         status: needsPerm ? "pending" : "in_progress",
       });
+
+      const awaitPermissionWithAbort = (
+        permPromise: Promise<boolean>,
+        signal: AbortSignal,
+      ): Promise<{ aborted: true } | { aborted: false; allowed: boolean }> => {
+        if (signal.aborted) {
+          void permPromise.catch(() => {});
+          return Promise.resolve({ aborted: true });
+        }
+        return new Promise((resolve, reject) => {
+          const onAbort = () => {
+            void permPromise.catch(() => {});
+            resolve({ aborted: true });
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          permPromise.then(
+            (allowed) => {
+              signal.removeEventListener("abort", onAbort);
+              resolve({ aborted: false, allowed });
+            },
+            (err) => {
+              signal.removeEventListener("abort", onAbort);
+              reject(err);
+            },
+          );
+        });
+      };
+
       const started = Date.now();
-      let result: McpToolResult;
-      try {
-        if (needsPerm) {
-          const allowed = await session.requestPermission!(tool.name, rawArgs, toolCallId);
-          if (isTurnCancelled()) {
-            return cancelledResponse();
-          }
-          if (!allowed) {
-            result = textResult(`Permission denied by user for '${tool.name}'`, true);
+      const emitCancelledToolEvent = () => {
+        session.onToolEvent?.({
+          toolCallId,
+          toolName: tool.name,
+          target: tool.target,
+          args: rawArgs,
+          argTokens: countJsonTokens(rawArgs),
+          resultTokens: 0,
+          durationMs: Date.now() - started,
+          isError: true,
+          resultText: "Cancelled",
+        });
+      };
+      const runToolCall = async (): Promise<
+        | { kind: "ok"; wireResult: Record<string, unknown> }
+        | { kind: "turn_cancelled" }
+        | { kind: "request_cancelled"; reason: string }
+      > => {
+        let result: McpToolResult;
+        try {
+          if (needsPerm) {
+            const permOutcome = await awaitPermissionWithAbort(
+              session.requestPermission!(tool.name, rawArgs, toolCallId, requestAbortController.signal),
+              requestAbortController.signal,
+            );
+            if (isTurnCancelled()) {
+              emitCancelledToolEvent();
+              return { kind: "turn_cancelled" };
+            }
+            if (permOutcome.aborted || requestAbortController.signal.aborted) {
+              emitCancelledToolEvent();
+              return {
+                kind: "request_cancelled",
+                reason: String(requestAbortController.signal.reason ?? "Request cancelled"),
+              };
+            }
+            if (!permOutcome.allowed) {
+              result = textResult(`Permission denied by user for '${tool.name}'`, true);
+            } else {
+              session.onToolApproved?.(toolCallId);
+              const ctx: ToolExecContext = {
+                cwd: session.cwd,
+                sessionId: session.sessionId,
+                delegationDepth: session.delegationDepth,
+                signal: requestAbortController.signal,
+                ...(subRequestPermission ? { requestPermission: subRequestPermission } : {}),
+              };
+              result = await tool.execute(rawArgs, ctx);
+            }
           } else {
-            session.onToolApproved?.(toolCallId);
             const ctx: ToolExecContext = {
               cwd: session.cwd,
               sessionId: session.sessionId,
               delegationDepth: session.delegationDepth,
-              signal: session.abortController?.signal,
+              signal: requestAbortController.signal,
               ...(subRequestPermission ? { requestPermission: subRequestPermission } : {}),
             };
             result = await tool.execute(rawArgs, ctx);
           }
-        } else {
-          const ctx: ToolExecContext = {
-            cwd: session.cwd,
-            sessionId: session.sessionId,
-            delegationDepth: session.delegationDepth,
-            signal: session.abortController?.signal,
-            ...(subRequestPermission ? { requestPermission: subRequestPermission } : {}),
-          };
-          result = await tool.execute(rawArgs, ctx);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        result = textResult(`Error executing '${tool.name}': ${redactSecrets(msg)}`, true);
-      }
-
-      const durationMs = Date.now() - started;
-      const resultText = result.content
-        .map((c) => (c.type === "text" ? c.text ?? "" : `[${c.type}]`))
-        .join("\n");
-      const argTokens = countJsonTokens(rawArgs);
-      const resultTokens = countJsonTokens(resultText);
-      const isError = Boolean(result.isError);
-
-      perfLog("mcp_tool", {
-        session_id: session.sessionId,
-        tool_name: tool.name,
-        target: tool.target,
-        duration_ms: durationMs,
-        is_error: isError,
-        round_step: roundStep,
-        arg_tokens: argTokens,
-        result_tokens: resultTokens,
-      });
-      if (telemetry && session.activeTurnUuid) {
-        try {
-          telemetry.recordMcpCall({
-            turn_uuid: session.activeTurnUuid,
-            tool_name: tool.name,
-            target: tool.target,
-            arg_tokens: argTokens,
-            result_tokens: resultTokens,
-            duration_ms: durationMs,
-            is_error: isError,
-            round_step: roundStep,
-          });
         } catch (err) {
-          logStderr("telemetry", `Failed to log mcp_call: ${String(err)}`);
+          const msg = err instanceof Error ? err.message : String(err);
+          result = textResult(`Error executing '${tool.name}': ${redactSecrets(msg)}`, true);
         }
+
+        const durationMs = Date.now() - started;
+        const resultText = result.content
+          .map((c) => (c.type === "text" ? c.text ?? "" : `[${c.type}]`))
+          .join("\n");
+        const argTokens = countJsonTokens(rawArgs);
+        const resultTokens = countJsonTokens(resultText);
+        const isError = Boolean(result.isError);
+
+        perfLog("mcp_tool", {
+          session_id: session.sessionId,
+          tool_name: tool.name,
+          target: tool.target,
+          duration_ms: durationMs,
+          is_error: isError,
+          round_step: roundStep,
+          arg_tokens: argTokens,
+          result_tokens: resultTokens,
+        });
+        if (telemetry && session.activeTurnUuid) {
+          try {
+            telemetry.recordMcpCall({
+              turn_uuid: session.activeTurnUuid,
+              tool_name: tool.name,
+              target: tool.target,
+              arg_tokens: argTokens,
+              result_tokens: resultTokens,
+              duration_ms: durationMs,
+              is_error: isError,
+              round_step: roundStep,
+            });
+          } catch (err) {
+            logStderr("telemetry", `Failed to log mcp_call: ${String(err)}`);
+          }
+        }
+
+        session.onToolEvent?.({
+          toolCallId,
+          toolName: tool.name,
+          target: tool.target,
+          args: rawArgs,
+          argTokens,
+          resultTokens,
+          durationMs,
+          isError,
+          resultText,
+          exitCode: result.exitCode,
+        });
+
+        if (isTurnCancelled()) {
+          return { kind: "turn_cancelled" };
+        }
+        if (requestAbortController.signal.aborted) {
+          return {
+            kind: "request_cancelled",
+            reason: String(requestAbortController.signal.reason ?? "Request cancelled"),
+          };
+        }
+
+        if (!result.isError && tool.name === "html_render") {
+          const cleared = session.clearToolImages?.("html_preview") ?? 0;
+          if (cleared > 0) {
+            logStderr("mcp-media", `Cleared ${cleared} superseded html_preview image(s) after html_render`);
+          }
+        }
+        const staged = stageResultImages(session, tool.name, result.content, Boolean(result.isError));
+        if (staged.queued > 0) {
+          logStderr("mcp-media", `Queued ${staged.queued} image(s) from ${tool.name} for visual relay`);
+        }
+
+        // Apply UTF-8-safe middle-truncation + temp spill to eligible large text tools first
+        // (preserving JSON/structured tools), then run wire safety cap and append visual notices.
+        const spillLimited = applySpillOutputLimit(
+          tool,
+          result,
+          staged.content,
+          outputLimitBytes,
+          spillDir,
+        );
+        const wireContent = [...truncateWireContent(spillLimited), ...staged.notices];
+
+        const wireResult: Record<string, unknown> = {
+          content: wireContent,
+          ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
+          ...(result.isError ? { isError: true } : {}),
+        };
+        return { kind: "ok", wireResult };
+      };
+
+      const progressToken = parseProgressToken(meta);
+      if (progressToken !== undefined && clientAcceptsSse(req)) {
+        handOffCleanupToStream = true;
+        inFlightMcpRequests++;
+        let closed = false;
+        let lastProgress = 0;
+        let progressTimer: ReturnType<typeof setInterval> | null = null;
+        const stopProgressTimer = () => {
+          if (progressTimer !== null) {
+            clearInterval(progressTimer);
+            progressTimer = null;
+          }
+        };
+        const onAbortStopTimer = () => stopProgressTimer();
+        requestAbortController.signal.addEventListener("abort", onAbortStopTimer, { once: true });
+
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const emitProgress = (nextValue: number, message?: string) => {
+              if (closed || requestAbortController.signal.aborted) return;
+              const progress = nextValue > lastProgress ? nextValue : lastProgress + 1;
+              lastProgress = progress;
+              try {
+                controller.enqueue(
+                  formatSseMessage({
+                    jsonrpc: "2.0",
+                    method: "notifications/progress",
+                    params: {
+                      progressToken,
+                      progress,
+                      ...(message ? { message } : {}),
+                    },
+                  }),
+                );
+              } catch {
+                closed = true;
+                stopProgressTimer();
+              }
+            };
+
+            emitProgress(1, `Running ${tool.name}`);
+            if (progressHeartbeatMs > 0 && !requestAbortController.signal.aborted) {
+              progressTimer = setInterval(() => {
+                const elapsedSec = Math.max(1, Math.round((Date.now() - started) / 1000));
+                emitProgress(lastProgress + 1, `Running ${tool.name} (${elapsedSec}s)...`);
+              }, progressHeartbeatMs);
+              progressTimer.unref?.();
+            }
+
+            try {
+              const outcome = await runToolCall();
+              stopProgressTimer();
+              if (!closed && !req.signal.aborted) {
+                if (outcome.kind === "ok") {
+                  controller.enqueue(formatSseMessage(buildRpcOkPayload(id, outcome.wireResult, isModern)));
+                } else if (outcome.kind === "turn_cancelled") {
+                  logStderr(
+                    "mcp-hub",
+                    `Rejected post-cancel/inactive tool call '${toolName}' for session ${session.sessionId}`,
+                  );
+                  controller.enqueue(formatSseMessage(buildRpcOkPayload(id, cancelledResultPayload, isModern)));
+                } else {
+                  controller.enqueue(formatSseMessage(buildRpcErrPayload(id, -32800, outcome.reason)));
+                }
+              }
+            } finally {
+              stopProgressTimer();
+              requestAbortController.signal.removeEventListener("abort", onAbortStopTimer);
+              cleanupRequest();
+              inFlightMcpRequests = Math.max(0, inFlightMcpRequests - 1);
+              if (!closed) {
+                closed = true;
+                try {
+                  controller.close();
+                } catch {
+                  // Stream already closed or cancelled.
+                }
+              }
+            }
+          },
+          cancel() {
+            closed = true;
+            stopProgressTimer();
+            if (!requestAbortController.signal.aborted) {
+              requestAbortController.abort("Client disconnected");
+            }
+          },
+        });
+
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache, no-transform",
+          },
+        });
       }
 
-      session.onToolEvent?.({
-        toolCallId,
-        toolName: tool.name,
-        target: tool.target,
-        args: rawArgs,
-        argTokens,
-        resultTokens,
-        durationMs,
-        isError,
-        resultText,
-        exitCode: result.exitCode,
-      });
-
-      if (isTurnCancelled()) {
+      const outcome = await runToolCall();
+      if (outcome.kind === "turn_cancelled") {
         return cancelledResponse();
       }
-
-      if (!result.isError && tool.name === "html_render") {
-        const cleared = session.clearToolImages?.("html_preview") ?? 0;
-        if (cleared > 0) {
-          logStderr("mcp-media", `Cleared ${cleared} superseded html_preview image(s) after html_render`);
+      if (outcome.kind === "request_cancelled") {
+        return rpcErr(id, -32800, outcome.reason);
+      }
+      return rpcOk(id, outcome.wireResult, isModern);
+      } finally {
+        if (!handOffCleanupToStream) {
+          cleanupRequest();
         }
       }
-      const staged = stageResultImages(session, tool.name, result.content, Boolean(result.isError));
-      if (staged.queued > 0) {
-        logStderr("mcp-media", `Queued ${staged.queued} image(s) from ${tool.name} for visual relay`);
-      }
-
-      // stageResultImages strips all handled image blocks (staged OR deduplicated) into a new array.
-      // Append visual-relay notices AFTER truncation so oversized tool text never drops them.
-      const wireContent = [...truncateWireContent(staged.content), ...staged.notices];
-
-      const wireResult: Record<string, unknown> = {
-        content: wireContent,
-        ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
-        ...(result.isError ? { isError: true } : {}),
-      };
-      return rpcOk(id, wireResult, isModern);
     }
 
     return rpcErr(id, -32601, `Method not found: ${method}`);
@@ -1545,6 +2176,14 @@ export function startMcpServer(opts: McpServerOptions): RunningMcpServer {
     stop() {
       stopped = true;
       stopMonitor();
+      for (const ctrls of inFlightControllers.values()) {
+        for (const ctrl of ctrls) {
+          if (!ctrl.signal.aborted) {
+            ctrl.abort("Server stopped");
+          }
+        }
+      }
+      inFlightControllers.clear();
       for (const old of drainingServers) {
         try {
           old.stop(true);

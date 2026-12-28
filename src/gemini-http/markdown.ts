@@ -1,3 +1,5 @@
+import { splitMarkdownCodeSegments, stripFileTagsOutsideCode } from "../acp/markdown.ts";
+
 /**
  * Returns true if the entire text is a Gemini Web safety confirmation action-card
  * placeholder URL (`http://googleusercontent.com/action_card_content/<id>`).
@@ -53,93 +55,40 @@ function sanitizeOutsideCode(segment: string): string {
   return result;
 }
 
-function splitMarkdownCodeSegments(text: string): Array<{ text: string; isCode: boolean }> {
-  const segments: Array<{ text: string; isCode: boolean }> = [];
-  const pushProseWithInlineCode = (prose: string) => {
-    if (!prose) return;
-    let cursor = 0;
-    while (cursor < prose.length) {
-      const tickStart = prose.indexOf("`", cursor);
-      if (tickStart === -1) {
-        segments.push({ text: prose.slice(cursor), isCode: false });
-        break;
-      }
-      if (tickStart > cursor) {
-        segments.push({ text: prose.slice(cursor, tickStart), isCode: false });
-      }
-      let tickEnd = tickStart;
-      while (tickEnd < prose.length && prose[tickEnd] === "`") tickEnd += 1;
-      const ticks = prose.slice(tickStart, tickEnd);
-      const nlPos = prose.indexOf("\n", tickEnd);
-      const closeIdx = prose.indexOf(ticks, tickEnd);
-      if (closeIdx !== -1 && (nlPos === -1 || closeIdx < nlPos)) {
-        const end = closeIdx + ticks.length;
-        segments.push({ text: prose.slice(tickStart, end), isCode: true });
-        cursor = end;
-      } else {
-        segments.push({ text: ticks, isCode: false });
-        cursor = tickEnd;
-      }
-    }
-  };
-
-  const lines = text.split(/(?<=\n)/);
-  let proseBuf = "";
-  let inFence: { char: string; len: number; buf: string } | null = null;
-  for (const line of lines) {
-    if (inFence) {
-      inFence.buf += line;
-      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(line);
-      if (closeMatch && closeMatch[1]![0] === inFence.char && closeMatch[1]!.length >= inFence.len) {
-        segments.push({ text: inFence.buf, isCode: true });
-        inFence = null;
-      }
-      continue;
-    }
-    const openMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(line);
-    if (openMatch) {
-      const fence = openMatch[1]!;
-      // Backtick info strings cannot contain backticks (CommonMark spec); otherwise it's inline code on that line.
-      const restOfLine = line.slice(openMatch[0].length);
-      if (fence[0] !== "`" || !restOfLine.includes("`")) {
-        if (proseBuf) {
-          pushProseWithInlineCode(proseBuf);
-          proseBuf = "";
-        }
-        inFence = { char: fence[0]!, len: fence.length, buf: line };
-        continue;
-      }
-    }
-    proseBuf += line;
-  }
-  if (inFence) {
-    // Unclosed fence extends to EOF — treat as code so streaming code blocks are never mutated.
-    segments.push({ text: inFence.buf, isCode: true });
-  } else if (proseBuf) {
-    pushProseWithInlineCode(proseBuf);
-  }
-  return segments;
-}
+const NEEDS_SANITIZE_RE =
+  /\[file-tag:|google\.com\/(?:search|url)\?|googleusercontent\.com\/action_card_content\//i;
 
 /**
  * Unwraps Gemini Web's server-side link sanitizer which rewrites custom schemes
  * (`t3-thread://`, `t3-context://`) and local paths (`/abs/path`, `~/...`, `file:///...`)
  * into `https://www.google.com/search?q=...` or `google.com/url?q=...` redirects,
- * and strips any leaked `action_card_content` placeholder URLs while preserving
- * fenced code blocks (backtick/tilde, 3+ chars, including unclosed streaming fences)
- * and inline code spans verbatim.
+ * and strips any leaked `[file-tag: ...]` or `action_card_content` placeholder URLs
+ * while preserving fenced code blocks (backtick/tilde, 3+ chars, including unclosed
+ * streaming fences) and inline code spans verbatim in a single pass.
  */
 export function sanitizeGeminiMarkdown(text: string): string {
   if (!text) return text;
-  if (!/google\.com\/(?:search|url)\?|googleusercontent\.com\/action_card_content\//i.test(text)) {
-    return text;
-  }
+  if (!NEEDS_SANITIZE_RE.test(text)) return text;
+  const hadTrailingNewline = text.endsWith("\n");
+  const hasFileTag = /\[file-tag:/i.test(text);
   const segments = splitMarkdownCodeSegments(text);
   let out = "";
   for (const seg of segments) {
-    out += seg.isCode ? seg.text : sanitizeOutsideCode(seg.text);
+    if (seg.isCode) {
+      out += seg.text;
+    } else {
+      const noFileTags = hasFileTag ? stripFileTagsOutsideCode(seg.text) : seg.text;
+      out += sanitizeOutsideCode(noFileTags);
+    }
   }
-  return out.trim().length === 0 ? "" : out;
+  if (hasFileTag) {
+    out = out.replace(/\n{3,}/g, "\n\n");
+  }
+  if (out.trim().length === 0) return "";
+  if (hasFileTag && !hadTrailingNewline) {
+    out = out.replace(/\n+$/, "");
+  }
+  return out;
 }
 
 /**

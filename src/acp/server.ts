@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
 import pkg from "../../package.json" with { type: "json" };
@@ -13,7 +14,10 @@ import {
 } from "../config.ts";
 import type { TurnStatus, TelemetryDB } from "../telemetry/db.ts";
 import { countTokens } from "../telemetry/tokenizer.ts";
-import { describeToolCall, SessionContext, type PermissionDecision } from "./session.ts";
+import { describeNativeToolCall, describeToolCall, SessionContext, type PermissionDecision } from "./session.ts";
+import type { ConfirmCardInfo } from "../gemini-http/artifacts.ts";
+import type { ParsedPlanMilestone, ParsedSubagentBlock } from "../gemini-http/rpc.ts";
+import type { ConfirmCardDecision, NativeToolUpdateEvent } from "../gemini-http/stream.ts";
 import { unlinkSync } from "node:fs";
 import { buildTurn1ContextBlock } from "./context.ts";
 import {
@@ -53,6 +57,7 @@ export interface PromptTurnResult {
   conversationUrl?: string | null;
   cursorRid?: string | null;
   cursorRcid?: string | null;
+  controlToken?: string | null;
   conversationTitle?: string | null;
   artifacts?: string[];
   errorMessage?: string;
@@ -79,6 +84,13 @@ export interface PromptExecutor {
     onThought?: (delta: string) => void;
     onNotice: (notice: string | NoticePayload) => void;
     onStateChange?: () => void;
+    onNativeToolUpdate?: (update: NativeToolUpdateEvent) => void;
+    onSubagentUpdate?: (subagent: ParsedSubagentBlock) => void;
+    onPlanUpdate?: (milestones: ParsedPlanMilestone[]) => void;
+    onConfirmCard?: (params: {
+      card: ConfirmCardInfo;
+      conversationUrl: string | null;
+    }) => Promise<ConfirmCardDecision>;
     signal: AbortSignal;
   }): Promise<PromptTurnResult>;
   cancelTurn?(session: SessionContext): Promise<void>;
@@ -100,17 +112,43 @@ export interface AcpServerOptions {
   eofShutdownTimeoutMs?: number;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function safeSliceUtf16(str: string, maxUnits: number): string {
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  const lastCode = str.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
+
 function stripLeadingErrorPrefix(message: string): string {
   return message.replace(/^(?:Error:\s*)+/i, "").trim();
 }
 
+function formatFailedTurnMessage(result: PromptTurnResult): string {
+  const errPart = stripLeadingErrorPrefix(result.errorMessage?.trim() ?? "");
+  const textPart = stripLeadingErrorPrefix(result.text.trim());
+  if (textPart && errPart) {
+    if (textPart === errPart || textPart.startsWith(errPart)) return textPart;
+    if (errPart.startsWith(textPart)) return errPart;
+    return `${errPart}\n${textPart}`;
+  }
+  return textPart || errPart || `Turn failed (${result.status})`;
+}
+
 /**
- * ACP v1 stdio JSON-RPC 2.0 server.
+ * ACP v1/v2 stdio JSON-RPC 2.0 server.
  * Diagnostic logs ALWAYS go to stderr so stdout remains pure newline-delimited JSON-RPC.
  */
 export class AcpServer {
   readonly sessions = new Map<string, SessionContext>();
   private lastSessionId: string | null = null;
+  private negotiatedProtocolVersion = 1;
   private clientCapabilities: Record<string, unknown> | null = null;
   private clientInfo: Record<string, unknown> | null = null;
   private nextOutboundId = 1;
@@ -121,6 +159,7 @@ export class AcpServer {
   private readonly sessionPromptQueues = new Map<string, Promise<void>>();
   private readonly inFlightLoads = new Map<string, Promise<SessionContext>>();
   private readonly teardownEpochBySession = new Map<string, number>();
+  private readonly persistedSlotFingerprints = new Map<string, string>();
   private accountBillingKindCache: Map<string, string | undefined> | null = null;
   private accountBillingKindCachedAt = 0;
   private shuttingDown = false;
@@ -172,8 +211,111 @@ export class AcpServer {
     this.writeLine(JSON.stringify({ jsonrpc: "2.0", ...msg }));
   }
 
-  private emitSessionUpdate(sessionId: string, update: Record<string, unknown>): void {
-    this.send({ method: "session/update", params: { sessionId, update } });
+  private emitSessionUpdate(
+    sessionId: string,
+    update: Record<string, unknown>,
+    meta?: Record<string, unknown>,
+  ): void {
+    // ACP v2 unifies tool call creation and updates under `tool_call_update`;
+    // emitting v1 `tool_call` to a v2 client triggers `_t3_unknown`.
+    const normalized =
+      this.negotiatedProtocolVersion >= 2 && update.sessionUpdate === "tool_call"
+        ? { ...update, sessionUpdate: "tool_call_update" }
+        : update;
+    this.send({
+      method: "session/update",
+      params: {
+        sessionId,
+        update: normalized,
+        ...(meta ? { _meta: meta } : {}),
+      },
+    });
+  }
+
+  private isT3CodeClient(): boolean {
+    const name = typeof this.clientInfo?.name === "string" ? this.clientInfo.name.trim().toLowerCase() : "";
+    return name === "t3-code" || name === "t3code" || name === "t3 code";
+  }
+
+  private clientSupportsSubagents(): boolean {
+    if (this.negotiatedProtocolVersion < 2) return false;
+    const caps = this.clientCapabilities;
+    if (!caps) return false;
+    if (caps.subagents != null && caps.subagents !== false) return true;
+    const sessionCaps = isPlainRecord(caps.session) ? caps.session : null;
+    return sessionCaps?.subagents != null && sessionCaps.subagents !== false;
+  }
+
+  private clientSupportsReplayComplete(): boolean {
+    if (this.negotiatedProtocolVersion < 2) return false;
+    const caps = this.clientCapabilities;
+    const sessionCaps = isPlainRecord(caps?.session) ? caps.session : null;
+    if (sessionCaps?.replayComplete != null && sessionCaps.replayComplete !== false) return true;
+    // T3 Code alpha.3 normalizes `replay_complete` to `_t3_unknown`; suppress unless explicitly opted in.
+    return !this.isT3CodeClient();
+  }
+
+  private settleActiveSubagents(
+    session: SessionContext,
+    stopReason: "end_turn" | "cancelled" | "error",
+  ): void {
+    if (!this.clientSupportsSubagents()) {
+      session.activeSubagents.clear();
+      return;
+    }
+    const toolStatus = stopReason === "end_turn" ? "completed" : "failed";
+    for (const [subagentCid, info] of session.activeSubagents) {
+      if (info.completed) continue;
+      info.completed = true;
+      session.settleOpenToolCalls(toolStatus, { onlySessionId: subagentCid });
+      this.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "subagent_update",
+        sessionId: subagentCid,
+        title: info.title,
+        state: { state: "idle", stopReason },
+      });
+      this.emitStateUpdate(subagentCid, "idle", { stopReason });
+    }
+  }
+
+  private emitUserMessageAck(sessionId: string, prompt: AcpPromptParams["prompt"]): void {
+    if (this.negotiatedProtocolVersion < 2) return;
+    this.emitSessionUpdate(sessionId, {
+      sessionUpdate: "user_message",
+      messageId: `user-${randomUUID()}`,
+      content: prompt,
+    });
+  }
+
+  private emitStateUpdate(
+    sessionId: string,
+    state: "running" | "requires_action" | "idle",
+    opts?: {
+      stopReason?: "end_turn" | "cancelled" | "error";
+      usage?: {
+        inputTokens: number;
+        outputTokens: number;
+        totalTokens: number;
+        thoughtTokens?: number;
+      };
+      error?: { code: number; message: string };
+    },
+  ): void {
+    if (this.negotiatedProtocolVersion < 2) return;
+    if (state === "idle") {
+      this.emitSessionUpdate(sessionId, {
+        sessionUpdate: "state_update",
+        state: "idle",
+        ...(opts?.stopReason ? { stopReason: opts.stopReason } : {}),
+        ...(opts?.usage ? { usage: opts.usage } : {}),
+        ...(opts?.error ? { error: opts.error } : {}),
+      });
+      return;
+    }
+    this.emitSessionUpdate(sessionId, {
+      sessionUpdate: "state_update",
+      state,
+    });
   }
 
   private rejectPendingPermissions(sessionId?: string, reason = "Session closed or cancelled"): void {
@@ -226,6 +368,8 @@ export class AcpServer {
         }
         session.cancelEpoch += 1;
         this.rejectPendingPermissions(sid, "Session closed");
+        session.settleOpenToolCalls("failed", { includeMcp: true });
+        this.settleActiveSubagents(session, "cancelled");
         session.cancel();
         try {
           await this.executor.cancelTurn?.(session).catch(() => {});
@@ -240,8 +384,89 @@ export class AcpServer {
         }
       }
     } finally {
+      if (sid) {
+        this.clearPersistedSlotFingerprints(sid);
+      }
       if (opts?.deleteTelemetry && sid) {
         this.telemetry.deleteSession(sid);
+      }
+    }
+  }
+
+  private async sendOutboundRequest(
+    sessionId: string,
+    method: string,
+    params: Record<string, unknown>,
+    opts?: {
+      signal?: AbortSignal;
+      rejectOnAbort?: boolean;
+      timeoutResult?: Record<string, unknown> | null;
+      rejectAsNull?: boolean;
+    },
+  ): Promise<Record<string, unknown> | null> {
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      if (opts?.rejectOnAbort) throw new Error(`${method} cancelled`);
+      return null;
+    }
+    const id = this.nextOutboundId++;
+    this.emitStateUpdate(sessionId, "requires_action");
+    try {
+      return await new Promise<Record<string, unknown> | null>((resolve, reject) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const onAbort = () => {
+          if (this.pendingOutbound.delete(id)) {
+            cleanup();
+            this.send({ method: "$/cancel_request", params: { requestId: id } });
+            if (opts?.rejectOnAbort) {
+              reject(new Error(`${method} cancelled`));
+            } else {
+              resolve(null);
+            }
+          }
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(() => {
+          if (this.pendingOutbound.delete(id)) {
+            cleanup();
+            this.send({ method: "$/cancel_request", params: { requestId: id } });
+            resolve(opts?.timeoutResult ?? null);
+          }
+        }, this.permissionTimeoutMs);
+        this.pendingOutbound.set(id, {
+          sessionId,
+          resolve: (v) => {
+            cleanup();
+            resolve(isPlainRecord(v) ? v : {});
+          },
+          reject: (err) => {
+            cleanup();
+            if (opts?.rejectAsNull) {
+              resolve(null);
+            } else {
+              reject(err);
+            }
+          },
+        });
+        this.send({
+          id,
+          method,
+          params: {
+            sessionId,
+            ...params,
+          },
+        });
+      });
+    } finally {
+      if (!signal?.aborted && this.sessions.get(sessionId)?.activeTurn) {
+        this.emitStateUpdate(sessionId, "running");
       }
     }
   }
@@ -254,72 +479,46 @@ export class AcpServer {
     signal?: AbortSignal,
   ): Promise<PermissionDecision> {
     if (signal?.aborted) return "reject_once";
-    const id = this.nextOutboundId++;
-    const correlatedId = toolCallId ?? `perm-${id}`;
+    const correlatedId = toolCallId ?? `perm-${this.nextOutboundId}`;
     const session = this.sessions.get(sessionId);
     const desc = describeToolCall(toolName, args, session?.cwd ?? process.cwd(), {
       target: session?.getToolTarget(toolName),
       preEditText: session?.getPreEditText(toolCallId, toolName, args),
+      protocolVersion: this.negotiatedProtocolVersion,
     });
-    const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const cleanup = () => {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-        signal?.removeEventListener("abort", onAbort);
-      };
-      const onAbort = () => {
-        if (this.pendingOutbound.delete(id)) {
-          cleanup();
-          this.send({ method: "$/cancel_request", params: { requestId: id } });
-          reject(new Error("Permission request cancelled"));
-        }
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      timer = setTimeout(() => {
-        if (this.pendingOutbound.delete(id)) {
-          cleanup();
-          this.send({ method: "$/cancel_request", params: { requestId: id } });
-          resolve({ outcome: { outcome: "cancelled" } });
-        }
-      }, this.permissionTimeoutMs);
-      this.pendingOutbound.set(id, {
-        sessionId,
-        resolve: (v) => {
-          cleanup();
-          resolve((v ?? {}) as Record<string, unknown>);
-        },
-        reject: (err) => {
-          cleanup();
-          reject(err);
-        },
-      });
-      this.send({
-        id,
-        method: "session/request_permission",
-        params: {
-          sessionId,
-          toolCall: {
-            toolCallId: correlatedId,
-            name: toolName,
+    const toolCall = {
+      toolCallId: correlatedId,
+      name: toolName,
+      title: desc.title,
+      kind: desc.kind,
+      ...(desc.locations ? { locations: desc.locations } : {}),
+      ...(desc.content ? { content: desc.content } : {}),
+      ...(desc._meta ? { _meta: desc._meta } : {}),
+      rawInput: args,
+    };
+    const options = [
+      { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+      { optionId: "allow_always", name: "Allow Always", kind: "allow_always" },
+      { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+      { optionId: "reject_always", name: "Deny Always", kind: "reject_always" },
+    ];
+    const params =
+      this.negotiatedProtocolVersion >= 2
+        ? {
             title: desc.title,
-            kind: desc.kind,
-            ...(desc.locations ? { locations: desc.locations } : {}),
-            ...(desc.content ? { content: desc.content } : {}),
-            ...(desc._meta ? { _meta: desc._meta } : {}),
-            rawInput: args,
-          },
-          options: [
-            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
-            { optionId: "allow_always", name: "Allow Always", kind: "allow_always" },
-            { optionId: "reject_once", name: "Deny", kind: "reject_once" },
-            { optionId: "reject_always", name: "Deny Always", kind: "reject_always" },
-          ],
-        },
-      });
-    });
+            subject: { type: "tool_call", toolCall },
+            options,
+          }
+        : {
+            toolCall,
+            options,
+          };
+    const response =
+      (await this.sendOutboundRequest(sessionId, "session/request_permission", params, {
+        signal,
+        rejectOnAbort: true,
+        timeoutResult: { outcome: { outcome: "cancelled" } },
+      })) ?? {};
     const outcome = response.outcome as { outcome?: string; optionId?: string } | undefined;
     if (outcome?.outcome === "selected") {
       if (
@@ -332,6 +531,105 @@ export class AcpServer {
       }
     }
     return "reject_once";
+  }
+
+  private async sendOutboundElicitation(
+    sessionId: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown> | null> {
+    return this.sendOutboundRequest(sessionId, "elicitation/create", params, {
+      signal,
+      rejectOnAbort: false,
+      timeoutResult: null,
+      rejectAsNull: true,
+    });
+  }
+
+  /**
+   * Bridges Gemini Web non-MCP confirmation cards (`154`, `158`, `167`, `172`, `bobbin:`)
+   * to ACP `elicitation/create` when the client advertises `elicitation`
+   * support, falling back cleanly to the `convUrl`/`authUrl` action hint text
+   * if unsupported, declined, or cancelled.
+   */
+  private async requestConfirmCardElicitation(
+    sessionId: string,
+    card: ConfirmCardInfo,
+    conversationUrl: string | null,
+    signal?: AbortSignal,
+  ): Promise<ConfirmCardDecision> {
+    if (signal?.aborted) return "fallback";
+    const elicitationCaps = this.clientCapabilities?.elicitation;
+    if (!isPlainRecord(elicitationCaps)) return "fallback";
+
+    const explicitSupportsText = (card as ConfirmCardInfo & { supportsTextConfirm?: boolean }).supportsTextConfirm;
+    const supportsTextConfirm =
+      explicitSupportsText !== undefined
+        ? explicitSupportsText
+        : card.kind === "vm_internet" || card.kind === "mcp";
+
+    if (!supportsTextConfirm) {
+      const targetUrl = card.authUrl || conversationUrl;
+      if (elicitationCaps.url == null || elicitationCaps.url === false || !targetUrl) {
+        return "fallback";
+      }
+      const elicitationId = `elicit-${card.kind}-${randomUUID()}`;
+      const response = await this.sendOutboundElicitation(
+        sessionId,
+        {
+          mode: "url",
+          elicitationId,
+          url: targetUrl,
+          message: card.message,
+        },
+        signal,
+      );
+      if (response?.action === "accept") {
+        this.send({
+          method: "elicitation/complete",
+          params: { elicitationId },
+        });
+        return "allow";
+      }
+      return "fallback";
+    }
+
+    if (elicitationCaps.form == null || elicitationCaps.form === false) {
+      return "fallback";
+    }
+    const messageLines = [card.message, conversationUrl ? `Gemini Web: ${conversationUrl}` : null]
+      .filter(Boolean)
+      .join("\n");
+    const response = await this.sendOutboundElicitation(
+      sessionId,
+      {
+        mode: "form",
+        message: messageLines,
+        requestedSchema: {
+          type: "object",
+          title: card.header || "Confirmation required",
+          properties: {
+            decision: {
+              type: "string",
+              title: "Action",
+              description: card.body || card.message,
+              oneOf: [
+                { const: "allow", title: "Allow" },
+                { const: "deny", title: "Deny" },
+              ],
+            },
+          },
+          required: ["decision"],
+        },
+      },
+      signal,
+    );
+    if (response?.action === "accept") {
+      const content = response.content as Record<string, unknown> | undefined;
+      if (content?.decision === "allow") return "allow";
+      if (content?.decision === "deny") return "deny";
+    }
+    return "fallback";
   }
 
   async handleMessage(msg: JsonRpcRequest): Promise<void> {
@@ -394,25 +692,55 @@ export class AcpServer {
           if (params.protocolVersion < 1) {
             throw new RpcError(-32022, `Unsupported protocolVersion: ${params.protocolVersion}`, {
               requested: params.protocolVersion,
-              supported: [1],
+              supported: [1, 2],
             });
           }
-          negotiatedVersion = Math.min(params.protocolVersion, 1);
+          negotiatedVersion = params.protocolVersion >= 2 ? 2 : 1;
         }
-        if (params.clientCapabilities && typeof params.clientCapabilities === "object") {
-          this.clientCapabilities = params.clientCapabilities as Record<string, unknown>;
+        this.negotiatedProtocolVersion = negotiatedVersion;
+        const v1Caps = isPlainRecord(params.clientCapabilities) ? params.clientCapabilities : null;
+        const v2Caps = isPlainRecord(params.capabilities) ? params.capabilities : null;
+        if (v1Caps || v2Caps) {
+          const merged: Record<string, unknown> = { ...(v1Caps ?? {}), ...(v2Caps ?? {}) };
+          if (isPlainRecord(v1Caps?.session) && isPlainRecord(v2Caps?.session)) {
+            merged.session = { ...v1Caps.session, ...v2Caps.session };
+          }
+          this.clientCapabilities = merged;
         }
-        if (params.clientInfo && typeof params.clientInfo === "object") {
-          this.clientInfo = params.clientInfo as Record<string, unknown>;
+        const v1Info = isPlainRecord(params.clientInfo) ? params.clientInfo : null;
+        const v2Info = isPlainRecord(params.info) ? params.info : null;
+        if (v2Info || v1Info) {
+          this.clientInfo = v2Info ?? v1Info;
         }
         // Advertise http: true, acp: false to avoid T3 Code issue #30013 (pre-1.10 MCP-over-ACP bug).
         perfLog("acp_initialize", {
           elapsed_ms: Math.round(performance.now() - initStarted),
-          client: params.clientInfo,
+          client: this.clientInfo,
+          protocol_version: negotiatedVersion,
         });
+        if (negotiatedVersion >= 2) {
+          reply({
+            result: {
+              protocolVersion: 2,
+              info: { name: "gemini-web-acp", title: "Gemini Web ACP", version: pkg.version },
+              capabilities: {
+                session: {
+                  prompt: { image: {}, audio: {}, embeddedContext: {} },
+                  mcp: { stdio: {}, http: {} },
+                  title: {},
+                  delete: {},
+                  fork: {},
+                  additionalDirectories: {},
+                },
+              },
+              authMethods: [],
+            },
+          });
+          return;
+        }
         reply({
           result: {
-            protocolVersion: negotiatedVersion,
+            protocolVersion: 1,
             agentInfo: { name: "gemini-web-acp", title: "Gemini Web ACP", version: pkg.version },
             agentCapabilities: {
               loadSession: true,
@@ -472,6 +800,7 @@ export class AcpServer {
           ...(this.clientEnv ? { clientEnv: this.clientEnv } : {}),
           ...(additionalDirectories && additionalDirectories.length > 0 ? { additionalDirectories } : {}),
           config: this.config,
+          getProtocolVersion: () => this.negotiatedProtocolVersion,
           emitUpdate: (sid, u) => this.emitSessionUpdate(sid, u),
           askPermission: (sid, toolName, args, tcId, sig) => this.requestPermission(sid, toolName, args, tcId, sig),
         });
@@ -511,7 +840,7 @@ export class AcpServer {
             sessionId: session.sessionId,
             modes: session.toModeState(),
             models: session.toModelsState(),
-            configOptions: session.toConfigOptions(),
+            configOptions: session.toConfigOptions(this.negotiatedProtocolVersion),
           },
         });
         this.emitAvailableCommands(session);
@@ -571,6 +900,7 @@ export class AcpServer {
                 ...(this.clientEnv ? { clientEnv: this.clientEnv } : {}),
                 ...(additionalDirectories && additionalDirectories.length > 0 ? { additionalDirectories } : {}),
                 config: this.config,
+                getProtocolVersion: () => this.negotiatedProtocolVersion,
                 emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
                 askPermission: (sId, toolName, args, tcId, sig) =>
                   this.requestPermission(sId, toolName, args, tcId, sig),
@@ -668,23 +998,41 @@ export class AcpServer {
         this.lastSessionId = session.sessionId;
         this.persistSession(session);
         await this.onSessionRegistered?.(session.sessionId);
-        // Per ACP spec, session/load MUST replay prior conversation messages via session/update
-        // notifications BEFORE sending the LoadSessionResponse.
-        if (method === "session/load") {
+        // Per ACP spec, session/load (v1) and session/resume with replayFrom (v2) MUST
+        // replay prior conversation messages via session/update notifications BEFORE replying.
+        const shouldReplay =
+          method === "session/load" || (method === "session/resume" && params.replayFrom != null);
+        if (shouldReplay) {
           const history = this.telemetry.getSessionMessages(session.sessionId, 100);
+          const replayMeta = this.negotiatedProtocolVersion >= 2 ? { isReplay: true } : undefined;
           for (const entry of history) {
             if (!entry.content.trim()) continue;
+            const messageId =
+              this.negotiatedProtocolVersion >= 2
+                ? `msg-${entry.turn_uuid ?? entry.id}-${entry.role}`
+                : undefined;
+            this.emitSessionUpdate(
+              session.sessionId,
+              {
+                sessionUpdate: entry.role === "user" ? "user_message_chunk" : "agent_message_chunk",
+                ...(messageId ? { messageId } : {}),
+                content: { type: "text", text: entry.content },
+              },
+              replayMeta,
+            );
+          }
+          if (this.clientSupportsReplayComplete() && params.replayFrom != null) {
             this.emitSessionUpdate(session.sessionId, {
-              sessionUpdate: entry.role === "user" ? "user_message_chunk" : "agent_message_chunk",
-              content: { type: "text", text: entry.content },
+              sessionUpdate: "replay_complete",
             });
           }
         }
+        this.emitStateUpdate(session.sessionId, session.activeTurn ? "running" : "idle");
         reply({
           result: {
             modes: session.toModeState(),
             models: session.toModelsState(),
-            configOptions: session.toConfigOptions(),
+            configOptions: session.toConfigOptions(this.negotiatedProtocolVersion),
           },
         });
         this.emitAvailableCommands(session);
@@ -778,6 +1126,7 @@ export class AcpServer {
           threadId: typeof p.threadId === "string" ? p.threadId : null,
           ...(this.clientEnv ? { clientEnv: this.clientEnv } : {}),
           config: this.config,
+          getProtocolVersion: () => this.negotiatedProtocolVersion,
           emitUpdate: (sId, u) => this.emitSessionUpdate(sId, u),
           askPermission: (sId, toolName, args, tcId, sig) => this.requestPermission(sId, toolName, args, tcId, sig),
         });
@@ -809,7 +1158,7 @@ export class AcpServer {
             sessionId: forked.sessionId,
             modes: forked.toModeState(),
             models: forked.toModelsState(),
-            configOptions: forked.toConfigOptions(),
+            configOptions: forked.toConfigOptions(this.negotiatedProtocolVersion),
           },
         });
         this.emitAvailableCommands(forked);
@@ -879,7 +1228,7 @@ export class AcpServer {
         this.emitSessionStateUpdates(session, prevMode);
         reply({
           result: {
-            configOptions: session.toConfigOptions(),
+            configOptions: session.toConfigOptions(this.negotiatedProtocolVersion),
           },
         });
         return;
@@ -935,6 +1284,8 @@ export class AcpServer {
         if (session) {
           session.cancelEpoch += 1;
           this.rejectPendingPermissions(session.sessionId, "Turn cancelled");
+          session.settleOpenToolCalls("failed", { includeMcp: true });
+          this.settleActiveSubagents(session, "cancelled");
           session.cancel();
           await this.executor.cancelTurn?.(session);
         }
@@ -951,6 +1302,11 @@ export class AcpServer {
         const enqueuedEpoch = session.cancelEpoch;
         await this.enqueueSessionPrompt(session.sessionId, async () => {
           if (session.cancelEpoch !== enqueuedEpoch || !this.sessions.has(session.sessionId)) {
+            this.emitUserMessageAck(session.sessionId, p.prompt);
+            this.emitStateUpdate(session.sessionId, "idle", {
+              stopReason: "cancelled",
+              usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            });
             reply({
               result: {
                 stopReason: "cancelled",
@@ -1013,9 +1369,11 @@ export class AcpServer {
     };
 
     try {
+    this.emitUserMessageAck(session.sessionId, p.prompt ?? []);
     // Handle /compact (T3 Code compactViaAdvertisedCommand) by summarizing and resetting to a fresh chat.
     const compactMatch = /^\/compact(?:\s+([\s\S]+))?$/i.exec(rawPrompt.trim());
     if (compactMatch) {
+      this.emitStateUpdate(session.sessionId, "running");
       const focus = (compactMatch[1] ?? "").trim();
       const compactionId = `cmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       this.emitCompactionUpdate(session.sessionId, {
@@ -1029,10 +1387,12 @@ export class AcpServer {
           status: "completed",
           summary: [{ type: "text", text: msg }],
         });
+        const zeroUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+        this.emitStateUpdate(session.sessionId, "idle", { stopReason: "end_turn", usage: zeroUsage });
         sendReply({
           result: {
             stopReason: "end_turn",
-            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            usage: zeroUsage,
           },
         });
         return;
@@ -1069,10 +1429,12 @@ export class AcpServer {
             status: "failed",
             error: "Compaction cancelled",
           });
+          const zeroUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+          this.emitStateUpdate(session.sessionId, "idle", { stopReason: "cancelled", usage: zeroUsage });
           sendReply({
             result: {
               stopReason: "cancelled",
-              usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+              usage: zeroUsage,
             },
           });
           return;
@@ -1130,16 +1492,19 @@ export class AcpServer {
               error: "Compaction cancelled",
             });
           }
+          const zeroUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+          this.emitStateUpdate(session.sessionId, "idle", { stopReason: "cancelled", usage: zeroUsage });
           sendReply({
             result: {
               stopReason: "cancelled",
-              usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+              usage: zeroUsage,
             },
           });
           return;
         }
         session.resetForCompaction(summary);
         this.telemetry.deleteConversationSlots(session.sessionId);
+        this.clearPersistedSlotFingerprints(session.sessionId);
         try {
           this.telemetry.replaceSessionMessages(session.sessionId, summary);
         } catch (err) {
@@ -1155,15 +1520,17 @@ export class AcpServer {
           summary: [{ type: "text", text: summary }],
         });
         this.emitUsageUpdate(session);
+        const compactUsage = {
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+          totalTokens: totalInputTokens + totalOutputTokens,
+          ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
+        };
+        this.emitStateUpdate(session.sessionId, "idle", { stopReason: "end_turn", usage: compactUsage });
         sendReply({
           result: {
             stopReason: "end_turn",
-            usage: {
-              inputTokens: totalInputTokens,
-              outputTokens: totalOutputTokens,
-              totalTokens: totalInputTokens + totalOutputTokens,
-              ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
-            },
+            usage: compactUsage,
           },
         });
       } catch (err) {
@@ -1175,13 +1542,19 @@ export class AcpServer {
           error: cleanErr,
         });
         if (aborted) {
+          const zeroUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+          this.emitStateUpdate(session.sessionId, "idle", { stopReason: "cancelled", usage: zeroUsage });
           sendReply({
             result: {
               stopReason: "cancelled",
-              usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+              usage: zeroUsage,
             },
           });
         } else {
+          this.emitStateUpdate(session.sessionId, "idle", {
+            stopReason: "error",
+            error: { code: -32603, message: cleanErr },
+          });
           sendReply({
             error: {
               code: -32603,
@@ -1198,6 +1571,7 @@ export class AcpServer {
     // Handle local instant slash commands without burning Gemini Web quota.
     const slashMatch = /^\/(model|mode|thinking|stats|usage|sessions|handoff)(?:\s+([^\n]+))?\s*$/i.exec(rawPrompt.trim());
     if (slashMatch) {
+      this.emitStateUpdate(session.sessionId, "running");
       const cmd = slashMatch[1]!.toLowerCase();
       const args = (slashMatch[2] ?? "").trim().split(/\s+/).filter(Boolean);
       const arg = args[0] ?? "";
@@ -1273,14 +1647,19 @@ export class AcpServer {
       } else {
         reply = `Current: model=\`${session.model.id}\`, mode=\`${session.interactionMode}\`, thinking=\`${session.thinkingLevel}\`.`;
       }
+      const slashMessageId = this.negotiatedProtocolVersion >= 2 ? `msg-${randomUUID()}` : undefined;
       this.emitSessionUpdate(session.sessionId, {
         sessionUpdate: "agent_message_chunk",
+        ...(slashMessageId ? { messageId: slashMessageId } : {}),
         content: { type: "text", text: reply },
       });
+      const zeroUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+      this.emitStateUpdate(session.sessionId, "idle", { stopReason: "end_turn", usage: zeroUsage });
       sendReply({
         result: {
           stopReason: "end_turn",
-          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+          ...(slashMessageId ? { messageId: slashMessageId } : {}),
+          usage: zeroUsage,
         },
       });
       return;
@@ -1300,10 +1679,15 @@ export class AcpServer {
         (enqueuedEpoch !== undefined && session.cancelEpoch !== enqueuedEpoch) ||
         !this.sessions.has(session.sessionId)
       ) {
+        const zeroUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+        this.emitStateUpdate(session.sessionId, "idle", {
+          stopReason: "cancelled",
+          usage: zeroUsage,
+        });
         sendReply({
           result: {
             stopReason: "cancelled",
-            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            usage: zeroUsage,
           },
         });
         return;
@@ -1311,6 +1695,7 @@ export class AcpServer {
       session.inheritedFromThread = false;
       session.clearSlots();
       this.telemetry.deleteConversationSlots(session.sessionId);
+      this.clearPersistedSlotFingerprints(session.sessionId);
       this.telemetry.clearSessionMessages(session.sessionId);
       session.conversationUrl = null;
       session.hasSentFirstTurn = false;
@@ -1396,6 +1781,265 @@ export class AcpServer {
     }
 
     const turn = session.beginTurn(systemContext ? `${systemContext}\n\n${promptText}` : promptText);
+    const agentMessageId = this.negotiatedProtocolVersion >= 2 ? `msg-${turn.turnUuid}` : undefined;
+    const thoughtMessageId = this.negotiatedProtocolVersion >= 2 ? `thought-${turn.turnUuid}` : undefined;
+    this.emitStateUpdate(session.sessionId, "running");
+
+    // Per-turn projection state for native VM tools, background subagents, and live plans.
+    let nativeToolSeq = 0;
+    const openBashToolCallIds: string[] = [];
+    const invokeSubagentByHash = new Map<string, string[]>();
+    const unboundInvokeSubagentIds: string[] = [];
+    const subagentParentToolByCid = new Map<string, string>();
+    const emittedSubagentTools = new Map<string, Set<string>>();
+    let lastEmittedPlanKey = "";
+
+    const handleNativeToolUpdate = (update: NativeToolUpdateEvent) => {
+      if (update.kind === "vm_bash") {
+        const cmd = update.command ?? "";
+        const out = safeSliceUtf16(update.output ?? "", 4000);
+        const title = cmd ? `Run: ${safeSliceUtf16(cmd.replace(/\s+/g, " ").trim(), 64)}` : "Run VM bash command";
+        const content = out ? [{ type: "content", content: { type: "text", text: out } }] : undefined;
+        const existingId = openBashToolCallIds.shift();
+        if (existingId) {
+          session.markNativeToolCallSettled(existingId);
+          this.emitSessionUpdate(session.sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: existingId,
+            name: "vm.execute_bash",
+            title,
+            kind: "execute",
+            status: "completed",
+            rawInput: { command: cmd },
+            ...(content ? { content } : {}),
+            ...(out ? { rawOutput: out } : {}),
+          });
+        } else {
+          const toolCallId = `native-bash-${turn.turnUuid.slice(0, 8)}-${++nativeToolSeq}`;
+          this.emitSessionUpdate(session.sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId,
+            name: "vm.execute_bash",
+            title,
+            kind: "execute",
+            status: "completed",
+            rawInput: { command: cmd },
+            ...(content ? { content } : {}),
+            ...(out ? { rawOutput: out } : {}),
+          });
+        }
+        return;
+      }
+
+      if (update.kind === "skills_lookup") {
+        const names = update.skills.map((s) => s.name).filter(Boolean);
+        const toolCallId = `native-skills-${turn.turnUuid.slice(0, 8)}-${++nativeToolSeq}`;
+        const title = names.length > 0 ? `Look up skills: ${names.join(", ").slice(0, 64)}` : "Look up skills";
+        this.emitSessionUpdate(session.sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId,
+          name: update.toolName || "lookup_skills",
+          title,
+          kind: "other",
+          status: "completed",
+          rawInput: { skills: names },
+        });
+        return;
+      }
+
+      const desc = describeNativeToolCall(update.namespace, update.toolName, update.explanation);
+      const toolCallId = update.callId || `native-${turn.turnUuid.slice(0, 8)}-${++nativeToolSeq}`;
+      const rawInput: Record<string, unknown> = {
+        ...(update.explanation ? { explanation: update.explanation } : {}),
+        ...(update.groupLabel ? { groupLabel: update.groupLabel } : {}),
+      };
+      if (desc.name === "vm.execute_bash") {
+        openBashToolCallIds.push(toolCallId);
+      } else if (desc.name === "invoke_subagent") {
+        if (update.correlationHash) {
+          const queue = invokeSubagentByHash.get(update.correlationHash);
+          if (queue) {
+            queue.push(toolCallId);
+          } else {
+            invokeSubagentByHash.set(update.correlationHash, [toolCallId]);
+          }
+        }
+        unboundInvokeSubagentIds.push(toolCallId);
+      }
+      session.trackOpenNativeToolCall(toolCallId, session.sessionId);
+      this.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId,
+        name: desc.name,
+        title: desc.title,
+        kind: desc.kind,
+        status: "in_progress",
+        rawInput,
+      });
+    };
+
+    const resolveParentSubagentToolCallId = (sb: ParsedSubagentBlock, subagentCid: string): string => {
+      const existing = subagentParentToolByCid.get(subagentCid);
+      if (existing) return existing;
+      if (sb.correlationHash) {
+        const queue = invokeSubagentByHash.get(sb.correlationHash);
+        const matched = queue?.shift();
+        if (queue && queue.length === 0) {
+          invokeSubagentByHash.delete(sb.correlationHash);
+        }
+        if (matched) {
+          const idx = unboundInvokeSubagentIds.indexOf(matched);
+          if (idx >= 0) unboundInvokeSubagentIds.splice(idx, 1);
+          subagentParentToolByCid.set(subagentCid, matched);
+          return matched;
+        }
+      }
+      const nextUnbound = unboundInvokeSubagentIds.shift();
+      if (nextUnbound) {
+        subagentParentToolByCid.set(subagentCid, nextUnbound);
+        return nextUnbound;
+      }
+      const createdId = `native-subagent-${subagentCid}`;
+      subagentParentToolByCid.set(subagentCid, createdId);
+      session.trackOpenNativeToolCall(createdId, session.sessionId);
+      this.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId: createdId,
+        name: "invoke_subagent",
+        title: sb.title || "Run background subagent",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { title: sb.title || "Background subagent" },
+      });
+      return createdId;
+    };
+
+    const handleSubagentUpdate = (sb: ParsedSubagentBlock) => {
+      const subagentCid = sb.subagentCid || sb.correlationHash || `subagent-${turn.turnUuid.slice(0, 8)}-${++nativeToolSeq}`;
+      const parentToolCallId = resolveParentSubagentToolCallId(sb, subagentCid);
+      const isDone = sb.completed || sb.status === "completed";
+      const prevSubagent = session.activeSubagents.get(subagentCid);
+      const isFirstAnnouncement = !prevSubagent;
+      const wasAlreadyCompleted = Boolean(prevSubagent?.completed);
+      session.activeSubagents.set(subagentCid, { title: sb.title || null, completed: isDone });
+
+      if (this.clientSupportsSubagents()) {
+        const childStopReason = sb.status === "unknown" ? "error" : "end_turn";
+        const childState = isDone
+          ? { state: "idle", stopReason: childStopReason }
+          : { state: "running" };
+        this.emitSessionUpdate(session.sessionId, {
+          sessionUpdate: "subagent_update",
+          sessionId: subagentCid,
+          title: sb.title || null,
+          ...(sb.summary ? { description: sb.summary } : {}),
+          state: childState,
+        });
+
+        if (isFirstAnnouncement) {
+          this.emitSessionUpdate(subagentCid, {
+            sessionUpdate: "session_message",
+            messageId: parentToolCallId,
+            senderSessionId: session.sessionId,
+            recipientSessionId: subagentCid,
+            content: [{ type: "text", text: sb.summary || sb.title || "Background subagent" }],
+          });
+        }
+
+        this.emitSessionUpdate(session.sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: parentToolCallId,
+          ...(sb.title ? { title: sb.title } : {}),
+          status: isDone ? "completed" : "in_progress",
+        });
+        if (isDone) {
+          session.markNativeToolCallSettled(parentToolCallId);
+        }
+
+        let seen = emittedSubagentTools.get(subagentCid);
+        if (!seen) {
+          seen = new Set<string>();
+          emittedSubagentTools.set(subagentCid, seen);
+        }
+        for (const nested of sb.nestedTools) {
+          const nKey = `${nested.callId ?? ""}:${nested.correlationHash ?? ""}:${nested.namespace}:${nested.toolName}:${nested.explanation}`;
+          if (seen.has(nKey)) continue;
+          seen.add(nKey);
+          const nDesc = describeNativeToolCall(nested.namespace, nested.toolName, nested.explanation);
+          const childToolCallId = nested.callId || `sub-${subagentCid}-${++nativeToolSeq}`;
+          if (!isDone) {
+            session.trackOpenNativeToolCall(childToolCallId, subagentCid);
+          }
+          this.emitSessionUpdate(subagentCid, {
+            sessionUpdate: "tool_call",
+            toolCallId: childToolCallId,
+            name: nDesc.name,
+            title: nDesc.title,
+            kind: nDesc.kind,
+            status: isDone ? "completed" : "in_progress",
+            rawInput: {
+              ...(nested.explanation ? { explanation: nested.explanation } : {}),
+            },
+          });
+        }
+        if (isDone) {
+          session.settleOpenToolCalls("completed", { onlySessionId: subagentCid });
+          if (!wasAlreadyCompleted) {
+            this.emitStateUpdate(subagentCid, "idle", { stopReason: childStopReason });
+          }
+        }
+      } else {
+        // v1 client fallback: never send v2-only subagent_update or session content blocks.
+        const summaryParts = [
+          sb.title || "Background subagent",
+          sb.nestedToolCount > 0 ? `(${sb.nestedToolCount} tool calls)` : null,
+          sb.summary ? `— ${sb.summary}` : null,
+        ].filter(Boolean);
+        const textSummary = summaryParts.join(" ");
+        this.emitSessionUpdate(session.sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: parentToolCallId,
+          title: sb.title || "Run background subagent",
+          status: isDone ? "completed" : "in_progress",
+          ...(textSummary
+            ? { content: [{ type: "content", content: { type: "text", text: textSummary } }] }
+            : {}),
+        });
+        if (isDone) {
+          session.markNativeToolCallSettled(parentToolCallId);
+        }
+      }
+    };
+
+    const handlePlanUpdate = (milestones: ParsedPlanMilestone[]) => {
+      if (!milestones || milestones.length === 0) return;
+      const planKey = milestones.map((m) => `${m.status}:${m.label}`).join("|");
+      if (planKey === lastEmittedPlanKey) return;
+      lastEmittedPlanKey = planKey;
+      const entries = milestones.map((m) => ({
+        content: m.label,
+        priority: "medium" as const,
+        status: m.status,
+      }));
+      const supportsPlanUpdate =
+        this.negotiatedProtocolVersion >= 2 ||
+        (this.clientCapabilities?.plan != null && this.clientCapabilities.plan !== false);
+      if (supportsPlanUpdate) {
+        this.emitSessionUpdate(session.sessionId, {
+          sessionUpdate: "plan_update",
+          plan: {
+            type: "items",
+            planId: `plan-${turn.turnUuid}`,
+            entries,
+          },
+        });
+      } else {
+        this.emitSessionUpdate(session.sessionId, {
+          sessionUpdate: "plan",
+          entries,
+        });
+      }
+    };
 
     try {
       let result: PromptTurnResult;
@@ -1416,6 +2060,7 @@ export class AcpServer {
             turn.textOutputChunks.push(delta);
             this.emitSessionUpdate(session.sessionId, {
               sessionUpdate: "agent_message_chunk",
+              ...(agentMessageId ? { messageId: agentMessageId } : {}),
               content: { type: "text", text: delta },
             });
           },
@@ -1424,14 +2069,26 @@ export class AcpServer {
             turn.thoughtChunks.push(delta);
             this.emitSessionUpdate(session.sessionId, {
               sessionUpdate: "agent_thought_chunk",
+              ...(thoughtMessageId ? { messageId: thoughtMessageId } : {}),
               content: { type: "text", text: delta },
             });
           },
           onNotice: (notice) => this.emitNotice(session.sessionId, notice),
           onStateChange: () => {
+            openBashToolCallIds.length = 0;
             this.persistSession(session);
             this.emitSessionStateUpdates(session);
           },
+          onNativeToolUpdate: handleNativeToolUpdate,
+          onSubagentUpdate: handleSubagentUpdate,
+          onPlanUpdate: handlePlanUpdate,
+          onConfirmCard: ({ card, conversationUrl }) =>
+            this.requestConfirmCardElicitation(
+              session.sessionId,
+              card,
+              conversationUrl,
+              session.abortController?.signal,
+            ),
         });
       } catch (err) {
         const aborted = session.abortController?.signal.aborted;
@@ -1464,6 +2121,7 @@ export class AcpServer {
         turn.textOutputChunks.push(result.text);
         this.emitSessionUpdate(session.sessionId, {
           sessionUpdate: "agent_message_chunk",
+          ...(agentMessageId ? { messageId: agentMessageId } : {}),
           content: { type: "text", text: result.text },
         });
       }
@@ -1482,6 +2140,7 @@ export class AcpServer {
       if (result.artifacts && result.artifacts.length > 0) {
         this.emitSessionUpdate(session.sessionId, {
           sessionUpdate: "agent_message_chunk",
+          ...(agentMessageId ? { messageId: agentMessageId } : {}),
           content: {
             type: "text",
             text: formatArtifactsMarkdown(session.cwd, result.artifacts),
@@ -1525,7 +2184,10 @@ export class AcpServer {
           (result.submittedToGemini === true ||
             Boolean(result.conversationUrl) ||
             turn.mcpCallCount > 0 ||
-            fullOutputText.trim().length > 0));
+            fullOutputText.trim().length > 0)) ||
+        (result.status === "error" &&
+          result.submittedToGemini === true &&
+          fullOutputText.trim().length > 0);
 
       if (result.conversationUrl && (turnReachedGemini || result.accountId === session.assignedAccountId)) {
         session.conversationUrl = result.conversationUrl;
@@ -1604,6 +2266,7 @@ export class AcpServer {
           const sameConversation = prevSlot?.conversationUrl === activeUrl;
           const cursorRid = result.cursorRid ?? (sameConversation ? (prevSlot?.cursorRid ?? null) : null);
           const cursorRcid = result.cursorRcid ?? (sameConversation ? (prevSlot?.cursorRcid ?? null) : null);
+          const controlToken = result.controlToken ?? (sameConversation ? (prevSlot?.controlToken ?? null) : null);
           session.setSlot({
             accountId: result.accountId,
             interactionMode: session.interactionMode,
@@ -1611,20 +2274,8 @@ export class AcpServer {
             lastSyncedMessageId: syncedId,
             cursorRid,
             cursorRcid,
+            controlToken,
           });
-          try {
-            this.telemetry.upsertConversationSlot({
-              session_id: session.sessionId,
-              account_id: result.accountId,
-              interaction_mode: session.interactionMode,
-              conversation_url: activeUrl,
-              last_synced_message_id: syncedId,
-              cursor_rid: cursorRid,
-              cursor_rcid: cursorRcid,
-            });
-          } catch (err) {
-            logStderr("telemetry", `Failed to persist conversation slot for ${session.sessionId}: ${String(err)}`);
-          }
         }
       } else if (
         this.sessions.has(session.sessionId) &&
@@ -1633,13 +2284,14 @@ export class AcpServer {
         result.accountId !== "unknown" &&
         result.accountId !== "none"
       ) {
-        // Mid-stream stall / canned error returned a live cursor: persist (cid, rid, rcid)
+        // Mid-stream stall / canned error returned a live cursor: persist (cid, rid, rcid, controlToken)
         // so restarts still resume the exact same Gemini conversation on this account.
         const prevSlot = session.getSlot(result.accountId, session.interactionMode);
         const sameConversation = prevSlot?.conversationUrl === result.conversationUrl;
         const syncedId = sameConversation ? (prevSlot?.lastSyncedMessageId ?? 0) : 0;
         const cursorRid = result.cursorRid ?? (sameConversation ? (prevSlot?.cursorRid ?? null) : null);
         const cursorRcid = result.cursorRcid ?? (sameConversation ? (prevSlot?.cursorRcid ?? null) : null);
+        const controlToken = result.controlToken ?? (sameConversation ? (prevSlot?.controlToken ?? null) : null);
         session.setSlot({
           accountId: result.accountId,
           interactionMode: session.interactionMode,
@@ -1647,20 +2299,8 @@ export class AcpServer {
           lastSyncedMessageId: syncedId,
           cursorRid,
           cursorRcid,
+          controlToken,
         });
-        try {
-          this.telemetry.upsertConversationSlot({
-            session_id: session.sessionId,
-            account_id: result.accountId,
-            interaction_mode: session.interactionMode,
-            conversation_url: result.conversationUrl,
-            last_synced_message_id: syncedId,
-            cursor_rid: cursorRid,
-            cursor_rcid: cursorRcid,
-          });
-        } catch (err) {
-          logStderr("telemetry", `Failed to persist error-turn conversation slot for ${session.sessionId}: ${String(err)}`);
-        }
       }
 
       // Upgrade session title ONCE when Gemini Web generates a meaningful conversation title
@@ -1686,16 +2326,31 @@ export class AcpServer {
       this.persistSession(session);
 
       if (failedWithoutStream) {
-        const rawErrMsg = result.errorMessage || result.text.trim() || `Turn failed (${result.status})`;
-        const cleanErrMsg = stripLeadingErrorPrefix(rawErrMsg) || `Turn failed (${result.status})`;
+        session.settleOpenToolCalls("failed", { includeMcp: true });
+        this.settleActiveSubagents(session, "error");
+        const cleanErrMsg = formatFailedTurnMessage(result);
+        const errCode = result.status === "rate_limited" ? -32003 : -32603;
+        this.emitStateUpdate(session.sessionId, "idle", {
+          stopReason: "error",
+          error: { code: errCode, message: cleanErrMsg },
+        });
         sendReply({
           error: {
-            code: result.status === "rate_limited" ? -32003 : -32603,
+            code: errCode,
             message: cleanErrMsg,
             data: { status: result.status, accountId: result.accountId },
           },
         });
         return;
+      }
+
+      const stopReason = result.status === "cancelled" ? "cancelled" : "end_turn";
+      if (result.status === "cancelled" || result.status === "error") {
+        session.settleOpenToolCalls("failed", { includeMcp: true });
+        this.settleActiveSubagents(session, result.status === "cancelled" ? "cancelled" : "error");
+      } else {
+        session.settleOpenToolCalls("completed", { includeMcp: false });
+        this.settleActiveSubagents(session, "end_turn");
       }
 
       session.cumulativeContextTokens = Math.min(
@@ -1714,8 +2369,6 @@ export class AcpServer {
         });
       }
 
-      const stopReason = result.status === "cancelled" ? "cancelled" : "end_turn";
-
       const standardUsage = {
         inputTokens: totalInputTokens,
         outputTokens: totalOutputTokens,
@@ -1723,8 +2376,14 @@ export class AcpServer {
         ...(thoughtTokens > 0 ? { thoughtTokens } : {}),
       };
 
-      const response: AcpPromptResponseWithUsage = {
+      this.emitStateUpdate(session.sessionId, "idle", {
         stopReason,
+        usage: standardUsage,
+      });
+
+      const response: AcpPromptResponseWithUsage & { messageId?: string } = {
+        stopReason,
+        ...(agentMessageId ? { messageId: agentMessageId } : {}),
         usage: standardUsage,
         _meta: {
           modelId: session.model.id,
@@ -1741,6 +2400,7 @@ export class AcpServer {
       };
       sendReply({ result: response });
     } finally {
+      openBashToolCallIds.length = 0;
       session.endTurn();
     }
     } finally {
@@ -1782,6 +2442,7 @@ export class AcpServer {
               lastSyncedMessageId: remapId(s.last_synced_message_id),
               cursorRid: s.cursor_rid ?? null,
               cursorRcid: s.cursor_rcid ?? null,
+              controlToken: s.control_token ?? null,
             }))
           : prior.account_id && prior.conversation_url
             ? [
@@ -1792,6 +2453,7 @@ export class AcpServer {
                   lastSyncedMessageId: maxNewId,
                   cursorRid: null,
                   cursorRcid: null,
+                  controlToken: null,
                 },
               ]
             : [];
@@ -1805,6 +2467,7 @@ export class AcpServer {
           last_synced_message_id: slot.lastSyncedMessageId,
           cursor_rid: slot.cursorRid ?? null,
           cursor_rcid: slot.cursorRcid ?? null,
+          control_token: slot.controlToken ?? null,
         });
       }
       if (slotsToLoad.length > 0 || idMap.size > 0) {
@@ -1855,6 +2518,54 @@ export class AcpServer {
     }
   }
 
+  private slotFingerprint(slot: {
+    conversationUrl: string;
+    lastSyncedMessageId: number;
+    cursorRid?: string | null;
+    cursorRcid?: string | null;
+    controlToken?: string | null;
+  }): string {
+    return JSON.stringify([
+      slot.conversationUrl,
+      slot.lastSyncedMessageId,
+      slot.cursorRid ?? null,
+      slot.cursorRcid ?? null,
+      slot.controlToken ?? null,
+    ]);
+  }
+
+  private clearPersistedSlotFingerprints(sessionId: string): void {
+    const prefix = `${sessionId}:`;
+    for (const key of this.persistedSlotFingerprints.keys()) {
+      if (key.startsWith(prefix)) this.persistedSlotFingerprints.delete(key);
+    }
+  }
+
+  private persistSessionSlots(session: SessionContext): void {
+    if (!this.sessions.has(session.sessionId)) return;
+    for (const slot of session.conversationSlots.values()) {
+      if (!slot.accountId || !slot.conversationUrl) continue;
+      const fpKey = `${session.sessionId}:${slot.accountId}:${slot.interactionMode}`;
+      const fp = this.slotFingerprint(slot);
+      if (this.persistedSlotFingerprints.get(fpKey) === fp) continue;
+      try {
+        this.telemetry.upsertConversationSlot({
+          session_id: session.sessionId,
+          account_id: slot.accountId,
+          interaction_mode: slot.interactionMode,
+          conversation_url: slot.conversationUrl,
+          last_synced_message_id: slot.lastSyncedMessageId,
+          cursor_rid: slot.cursorRid ?? null,
+          cursor_rcid: slot.cursorRcid ?? null,
+          control_token: slot.controlToken ?? null,
+        });
+        this.persistedSlotFingerprints.set(fpKey, fp);
+      } catch (err) {
+        logStderr("acp", `Failed to persist conversation slot for ${session.sessionId}: ${String(err)}`);
+      }
+    }
+  }
+
   private persistSession(session: SessionContext): void {
     if (!this.sessions.has(session.sessionId)) return;
     try {
@@ -1862,13 +2573,14 @@ export class AcpServer {
     } catch (err) {
       logStderr("acp", `Failed to persist session ${session.sessionId}: ${String(err)}`);
     }
+    this.persistSessionSlots(session);
   }
 
   private emitAvailableCommands(session: SessionContext): void {
     const skills = discoverSkills(session.cwd);
     this.emitSessionUpdate(session.sessionId, {
       sessionUpdate: "available_commands_update",
-      availableCommands: buildAvailableCommands(skills),
+      availableCommands: buildAvailableCommands(skills, this.negotiatedProtocolVersion),
     });
   }
 
@@ -1916,7 +2628,7 @@ export class AcpServer {
   }
 
   private emitSessionStateUpdates(session: SessionContext, prevMode?: string): void {
-    if (prevMode === undefined || prevMode !== session.interactionMode) {
+    if (this.negotiatedProtocolVersion < 2 && (prevMode === undefined || prevMode !== session.interactionMode)) {
       this.emitSessionUpdate(session.sessionId, {
         sessionUpdate: "current_mode_update",
         currentModeId: session.interactionMode,
@@ -1924,7 +2636,7 @@ export class AcpServer {
     }
     this.emitSessionUpdate(session.sessionId, {
       sessionUpdate: "config_option_update",
-      configOptions: session.toConfigOptions(),
+      configOptions: session.toConfigOptions(this.negotiatedProtocolVersion),
     });
   }
 

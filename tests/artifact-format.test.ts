@@ -75,8 +75,8 @@ describe("formatArtifactsMarkdown", () => {
       "\n\nSaved artifacts:\n" +
         "- [report.pdf](report.pdf) (1.5 KB)\n" +
         "- [brief.docx](brief.docx) (512 B)\n" +
-        "- [clip.mp4](clip.mp4) (2 MB)\n" +
-        "- [voice.wav](voice.wav) (1 KB)\n" +
+        "![clip.mp4](clip.mp4)\n" +
+        "![voice.wav](voice.wav)\n" +
         "- [missing.zip](missing.zip)\n",
     );
   });

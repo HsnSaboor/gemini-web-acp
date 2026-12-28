@@ -1,6 +1,9 @@
 import type { AccountEntry, ThinkingLevel } from "../config.ts";
+import { collectCandidateMedia, type DiscoveredMedia } from "./artifacts.ts";
 import type { BootstrapCache, WizGlobalData } from "./bootstrap.ts";
+import { deepGet } from "./channel.ts";
 import type { GeminiHttpClient } from "./client.ts";
+import { CUSTOM_MCP_EXTENSION_PREFIX } from "./custom-mcp.ts";
 
 export const CLIENT_ID: string = globalThis.crypto?.randomUUID?.().toUpperCase() ?? "00000000-0000-4000-8000-000000000000";
 
@@ -470,11 +473,374 @@ export async function fetchAccountUsage(
   return parseUsageRpcPayload(frame.payloadJson!);
 }
 
+export interface ParsedNativeTool {
+  namespace: string;
+  toolName: string;
+  explanation: string;
+  groupLabel: string | null;
+  correlationHash: string | null;
+  callId: string | null;
+}
+
+export interface ParsedVmBashBlock {
+  command: string;
+  output: string;
+}
+
+export interface ParsedSkillLookupEntry {
+  name: string;
+  description: string | null;
+}
+
+export interface ParsedSkillsLookup {
+  toolName: string;
+  skills: ParsedSkillLookupEntry[];
+}
+
+export interface ParsedPlanMilestone {
+  status: "in_progress" | "completed" | "pending";
+  label: string;
+}
+
+export interface ParsedSubagentBlock {
+  subagentCid: string;
+  title: string;
+  status: "running" | "completed" | "unknown";
+  statusCode: number | null;
+  completed: boolean;
+  summary: string | null;
+  nestedTools: ParsedNativeTool[];
+  nestedToolCount: number;
+  correlationHash: string | null;
+}
+
+export interface ParsedRunLifecycle {
+  runStatus: number | null;
+  cid: string | null;
+  completed: boolean;
+}
+
+export interface ParsedProgressStep {
+  nativeTools: ParsedNativeTool[];
+  vmBashBlock: ParsedVmBashBlock | null;
+  skillsLookup: ParsedSkillsLookup | null;
+  planMilestones: ParsedPlanMilestone[];
+  subagents: ParsedSubagentBlock[];
+  runLifecycle: ParsedRunLifecycle | null;
+  spawnedSubagents: boolean;
+  subagentToolCount: number;
+}
+
 export interface ConversationLatestTurn {
   cid: string;
   rid: string;
   rcid: string;
   text: string;
+  thoughtText?: string;
+  /** True when the candidate phase (`firstCandidate[8][0]`) indicates the turn is still streaming. */
+  inProgress?: boolean;
+  /** True when `latest[13][0] === true` (server-initiated autonomous wakeup turn after background subagents). */
+  isAutonomousTurn?: boolean;
+  /** True when `t[13]?.[0] === true && t[2]?.[18] === true && !t[2]?.[0]?.[0]` (autonomous wakeup turn with empty user prompt). */
+  isAutonomousWakeup?: boolean;
+  /** True when this turn invoked Gemini background subagents (`invoke_subagent` / subagent progress blocks). */
+  spawnedSubagents?: boolean;
+  /** Total tool calls observed across background subagent progress blocks in this turn. */
+  subagentToolCount?: number;
+  /** Structured progress steps parsed from `turn[3][4]`. */
+  progressSteps?: ParsedProgressStep[];
+  /** Downloadable media/files (`show_file`, generated images, etc.) attached to this turn's candidate. */
+  mediaItems?: DiscoveredMedia[];
+}
+
+function parseNativeToolEntry(entry: unknown): { tool: ParsedNativeTool | null; isInvokeSubagent: boolean } {
+  if (!Array.isArray(entry)) return { tool: null, isInvokeSubagent: false };
+  const nsRaw = deepGet(entry, [7, 0, 0]);
+  const nameRaw = deepGet(entry, [7, 0, 1]);
+  const namespace = typeof nsRaw === "string" ? nsRaw : "";
+  const toolName = typeof nameRaw === "string" && nameRaw ? nameRaw : namespace;
+  const isInvokeSubagent = toolName === "invoke_subagent" || namespace === "invoke_subagent";
+  if (!namespace && !toolName) return { tool: null, isInvokeSubagent };
+  if (namespace.startsWith(CUSTOM_MCP_EXTENSION_PREFIX)) {
+    return { tool: null, isInvokeSubagent };
+  }
+  const explanation = typeof entry[0] === "string" ? entry[0] : "";
+  const groupLabel = typeof entry[4] === "string" && entry[4] ? entry[4] : null;
+  const correlationHash = typeof entry[8] === "string" && entry[8] ? entry[8] : null;
+  const callId = typeof entry[9] === "string" && entry[9] ? entry[9] : null;
+  return {
+    tool: { namespace, toolName, explanation, groupLabel, correlationHash, callId },
+    isInvokeSubagent,
+  };
+}
+
+function parseNativeToolsList(rawList: unknown): { tools: ParsedNativeTool[]; sawInvokeSubagent: boolean } {
+  if (!Array.isArray(rawList)) return { tools: [], sawInvokeSubagent: false };
+  const tools: ParsedNativeTool[] = [];
+  let sawInvokeSubagent = false;
+
+  // Handle single entry shape directly (`invocations[7][0]` present) as well as list-of-entries.
+  const direct = parseNativeToolEntry(rawList);
+  if (direct.isInvokeSubagent) sawInvokeSubagent = true;
+  if (direct.tool) {
+    tools.push(direct.tool);
+    return { tools, sawInvokeSubagent };
+  }
+
+  for (const entry of rawList) {
+    const parsed = parseNativeToolEntry(entry);
+    if (parsed.isInvokeSubagent) sawInvokeSubagent = true;
+    if (parsed.tool) tools.push(parsed.tool);
+  }
+  return { tools, sawInvokeSubagent };
+}
+
+/**
+ * Single-source-of-truth parser for a Gemini Task Mode progress step (`processSession` field 6
+ * or `hNvQHb` `turns[i][3][4][j]`), extracting native tools (excluding `custom_mcp__*`),
+ * VM bash blocks, `lookup_skills`, plan milestones, subagent blocks, and run lifecycle.
+ */
+export function parseProgressStepBody(step: unknown): ParsedProgressStep {
+  const empty: ParsedProgressStep = {
+    nativeTools: [],
+    vmBashBlock: null,
+    skillsLookup: null,
+    planMilestones: [],
+    subagents: [],
+    runLifecycle: null,
+    spawnedSubagents: false,
+    subagentToolCount: 0,
+  };
+  if (!Array.isArray(step)) return empty;
+  const body = step[12];
+  if (!Array.isArray(body)) return empty;
+
+  // 1. step[12][0]: native tools (excluding custom_mcp__*)
+  const { tools: nativeTools, sawInvokeSubagent } = parseNativeToolsList(body[0]);
+  let spawnedSubagents = sawInvokeSubagent;
+
+  // Check summary categories at step[12][6] for invoke_subagent as well.
+  const summaryCategories = body[6];
+  if (Array.isArray(summaryCategories)) {
+    for (const cat of summaryCategories) {
+      if (!Array.isArray(cat)) continue;
+      const tool = deepGet(cat, [2, 0, 1]) ?? deepGet(cat, [2, 0, 0]);
+      if (tool === "invoke_subagent") spawnedSubagents = true;
+    }
+  }
+
+  // 2. step[12][2]: plan milestones (`[["", planStatus, label]]`, 1 -> in_progress, 2 -> completed)
+  const planMilestones: ParsedPlanMilestone[] = [];
+  const rawMilestones = body[2];
+  if (Array.isArray(rawMilestones)) {
+    for (const item of rawMilestones) {
+      if (!Array.isArray(item)) continue;
+      const statusRaw = item[1];
+      const label = typeof item[2] === "string" ? item[2].trim() : "";
+      if (!label) continue;
+      const status: ParsedPlanMilestone["status"] =
+        statusRaw === 1 ? "in_progress" : statusRaw === 2 ? "completed" : "pending";
+      planMilestones.push({ status, label });
+    }
+  }
+
+  // 3. step[12][4] & step[12][13]: run lifecycle (`[runStatus, cid]` and `completed`)
+  let runLifecycle: ParsedRunLifecycle | null = null;
+  const rawLifecycle = body[4];
+  const rawCompleted = body[13];
+  if (Array.isArray(rawLifecycle) || typeof rawCompleted === "boolean") {
+    const runStatus = Array.isArray(rawLifecycle) && typeof rawLifecycle[0] === "number" ? rawLifecycle[0] : null;
+    const cid = Array.isArray(rawLifecycle) && typeof rawLifecycle[1] === "string" && rawLifecycle[1] ? rawLifecycle[1] : null;
+    const completed = rawCompleted === true || runStatus === 2;
+    runLifecycle = { runStatus, cid, completed };
+  }
+
+  // 4. step[12][7]: skills lookup (`["lookup_skills", [[skillName, null, desc], ...]]`)
+  let skillsLookup: ParsedSkillsLookup | null = null;
+  const rawSkills = body[7];
+  if (Array.isArray(rawSkills) && typeof rawSkills[0] === "string" && rawSkills[0] && Array.isArray(rawSkills[1])) {
+    const skills: ParsedSkillLookupEntry[] = [];
+    for (const entry of rawSkills[1]) {
+      if (!Array.isArray(entry)) continue;
+      const name = typeof entry[0] === "string" ? entry[0].trim() : "";
+      if (!name) continue;
+      const description = typeof entry[2] === "string" && entry[2].trim() ? entry[2].trim() : null;
+      skills.push({ name, description });
+    }
+    if (skills.length > 0 || rawSkills[0] === "lookup_skills") {
+      skillsLookup = { toolName: rawSkills[0], skills };
+    }
+  }
+
+  // 5. step[12][10]: subagents (`[title, subagentCid, nestedBody, ..., correlationHash]`)
+  const subagents: ParsedSubagentBlock[] = [];
+  let subagentToolCount = 0;
+  const subagentBlocks = body[10];
+  if (Array.isArray(subagentBlocks) && subagentBlocks.length > 0) {
+    spawnedSubagents = true;
+    for (const sb of subagentBlocks) {
+      if (!Array.isArray(sb)) continue;
+      const title = typeof sb[0] === "string" ? sb[0] : "";
+      const subagentCid = typeof sb[1] === "string" ? sb[1] : "";
+      const nestedBody = sb[2];
+      let nestedTools: ParsedNativeTool[] = [];
+      let nestedToolCount = 0;
+      let statusCode: number | null = null;
+      let completed = false;
+      let summary: string | null = null;
+
+      if (Array.isArray(nestedBody)) {
+        const parsedNested = parseNativeToolsList(nestedBody[0]);
+        const hasStructuredLifecycle =
+          Array.isArray(nestedBody[4]) ||
+          typeof nestedBody[9] === "string" ||
+          typeof nestedBody[13] === "boolean";
+        if (parsedNested.tools.length > 0 || hasStructuredLifecycle) {
+          nestedTools = parsedNested.tools;
+          nestedToolCount = nestedTools.length;
+          const sc = deepGet(nestedBody, [4, 0]);
+          statusCode = typeof sc === "number" ? sc : null;
+          completed = nestedBody[13] === true || statusCode === 2;
+          summary = typeof nestedBody[9] === "string" && nestedBody[9].trim() ? nestedBody[9].trim() : null;
+        } else {
+          // Flat array of nested tool entries (legacy/compact shape).
+          nestedToolCount = nestedBody.length;
+        }
+      }
+
+      const status: ParsedSubagentBlock["status"] = completed
+        ? "completed"
+        : statusCode === 1
+          ? "running"
+          : "unknown";
+
+      let correlationHash: string | null = null;
+      for (let i = sb.length - 1; i >= 3; i -= 1) {
+        const val = sb[i];
+        if (typeof val === "string" && val) {
+          correlationHash = val;
+          break;
+        }
+      }
+
+      subagentToolCount += nestedToolCount;
+      subagents.push({
+        subagentCid,
+        title,
+        status,
+        statusCode,
+        completed,
+        summary,
+        nestedTools,
+        nestedToolCount,
+        correlationHash,
+      });
+    }
+  }
+
+  // 6. step[12][12]: VM bash block (`[commandText, stdoutStderrText]`, length 2)
+  let vmBashBlock: ParsedVmBashBlock | null = null;
+  const rawBash = body[12];
+  if (
+    Array.isArray(rawBash) &&
+    rawBash.length >= 2 &&
+    (typeof rawBash[0] === "string" || typeof rawBash[1] === "string")
+  ) {
+    const command = typeof rawBash[0] === "string" ? rawBash[0] : "";
+    const output = typeof rawBash[1] === "string" ? rawBash[1] : "";
+    if (command || output) {
+      vmBashBlock = { command, output };
+    }
+  }
+
+  return {
+    nativeTools,
+    vmBashBlock,
+    skillsLookup,
+    planMilestones,
+    subagents,
+    runLifecycle,
+    spawnedSubagents,
+    subagentToolCount,
+  };
+}
+
+/**
+ * Returns true if a parsed progress step contains any structured telemetry or lifecycle data.
+ */
+export function hasProgressStepData(step: ParsedProgressStep | null | undefined): boolean {
+  return Boolean(
+    step &&
+      (step.nativeTools.length > 0 ||
+        step.vmBashBlock ||
+        step.skillsLookup ||
+        step.planMilestones.length > 0 ||
+        step.subagents.length > 0 ||
+        step.runLifecycle),
+  );
+}
+
+function parseConversationTurnEntry(turn: unknown): ConversationLatestTurn | null {
+  if (!Array.isArray(turn)) return null;
+  const header = turn[0];
+  const cid = Array.isArray(header) && typeof header[0] === "string" ? header[0] : "";
+  const rid = Array.isArray(header) && typeof header[1] === "string" ? header[1] : "";
+  const candidatesWrapper = turn[3];
+  const candidates = Array.isArray(candidatesWrapper) ? candidatesWrapper[0] : null;
+  const firstCandidate = Array.isArray(candidates) ? candidates[0] : null;
+  const rcid = Array.isArray(firstCandidate) && typeof firstCandidate[0] === "string" ? firstCandidate[0] : "";
+  const textParts = Array.isArray(firstCandidate) ? firstCandidate[1] : null;
+  const text =
+    Array.isArray(textParts)
+      ? textParts.filter((p): p is string => typeof p === "string").join("\n").trim()
+      : typeof textParts === "string"
+        ? textParts.trim()
+        : "";
+  const thoughtContainer = Array.isArray(firstCandidate) ? firstCandidate[37] : null;
+  const thoughtInner = Array.isArray(thoughtContainer) ? thoughtContainer[0] : null;
+  const thoughtText =
+    Array.isArray(thoughtInner) && typeof thoughtInner[0] === "string"
+      ? thoughtInner[0]
+      : typeof thoughtInner === "string"
+        ? thoughtInner
+        : "";
+  const phase = Array.isArray(firstCandidate) ? deepGet(firstCandidate, [8, 0]) : undefined;
+  const inProgress = typeof phase === "number" && phase !== 2;
+  const isAutonomousTurn = Array.isArray(turn[13]) && turn[13][0] === true;
+  const isAutonomousWakeup =
+    isAutonomousTurn &&
+    Array.isArray(turn[2]) &&
+    turn[2][18] === true &&
+    !deepGet(turn, [2, 0, 0]);
+
+  let spawnedSubagents = false;
+  let subagentToolCount = 0;
+  const parsedSteps: ParsedProgressStep[] = [];
+  const rawProgressSteps = Array.isArray(candidatesWrapper) ? candidatesWrapper[4] : null;
+  if (Array.isArray(rawProgressSteps)) {
+    for (const step of rawProgressSteps) {
+      const parsedStep = parseProgressStepBody(step);
+      if (parsedStep.spawnedSubagents) spawnedSubagents = true;
+      subagentToolCount += parsedStep.subagentToolCount;
+      if (hasProgressStepData(parsedStep)) {
+        parsedSteps.push(parsedStep);
+      }
+    }
+  }
+
+  const mediaItems = Array.isArray(firstCandidate) ? collectCandidateMedia(firstCandidate) : [];
+
+  if (!cid && !rid && !rcid && !text && !thoughtText) return null;
+  const result: ConversationLatestTurn = { cid, rid, rcid, text };
+  if (thoughtText) result.thoughtText = thoughtText;
+  if (inProgress) result.inProgress = true;
+  if (isAutonomousTurn) result.isAutonomousTurn = true;
+  if (isAutonomousWakeup) result.isAutonomousWakeup = true;
+  if (spawnedSubagents) result.spawnedSubagents = true;
+  if (subagentToolCount > 0) result.subagentToolCount = subagentToolCount;
+  if (parsedSteps.length > 0) result.progressSteps = parsedSteps;
+  if (mediaItems.length > 0) result.mediaItems = mediaItems;
+  return result;
 }
 
 /**
@@ -482,7 +848,9 @@ export interface ConversationLatestTurn {
  * Live wire shape:
  *   parsed[0] = turns[] (newest first)
  *   turns[0][0] = [cid, rid]
- *   turns[0][3][0][0] = [rcid, [text, ...], ...]
+ *   turns[0][3][0][0] = [rcid, [text, ...], ..., [8]: [phase], ..., [37]: [[thoughtText]]]
+ *   turns[0][3][4] = progressSteps[] (contains invoke_subagent calls and subagent execution blocks)
+ *   turns[0][13] = [true, ..., true] on server-initiated autonomous subagent-completion wakeup turns
  */
 export function parseConversationLatestTurn(rawPayloadJson: string): ConversationLatestTurn | null {
   try {
@@ -490,24 +858,60 @@ export function parseConversationLatestTurn(rawPayloadJson: string): Conversatio
     if (!Array.isArray(parsed)) return null;
     const turns = parsed[0];
     if (!Array.isArray(turns) || turns.length === 0) return null;
-    const latest = turns[0];
-    if (!Array.isArray(latest)) return null;
-    const header = latest[0];
-    const cid = Array.isArray(header) && typeof header[0] === "string" ? header[0] : "";
-    const rid = Array.isArray(header) && typeof header[1] === "string" ? header[1] : "";
-    const candidatesWrapper = latest[3];
-    const candidates = Array.isArray(candidatesWrapper) ? candidatesWrapper[0] : null;
-    const firstCandidate = Array.isArray(candidates) ? candidates[0] : null;
-    const rcid = Array.isArray(firstCandidate) && typeof firstCandidate[0] === "string" ? firstCandidate[0] : "";
-    const textParts = Array.isArray(firstCandidate) ? firstCandidate[1] : null;
-    const text =
-      Array.isArray(textParts)
-        ? textParts.filter((p): p is string => typeof p === "string").join("\n").trim()
-        : typeof textParts === "string"
-          ? textParts.trim()
-          : "";
-    if (!cid && !rid && !rcid && !text) return null;
-    return { cid, rid, rcid, text };
+    return parseConversationTurnEntry(turns[0]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse all turns newer than `afterRid` from a `hNvQHb` (conversation read) payload,
+ * returned in chronological order (oldest-new -> newest-new) so fast consecutive
+ * autonomous wakeup waves are never skipped.
+ */
+export function parseConversationUnconsumedTurns(
+  rawPayloadJson: string,
+  afterRid?: string | null,
+): ConversationLatestTurn[] {
+  try {
+    const parsed = JSON.parse(rawPayloadJson) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const turns = parsed[0];
+    if (!Array.isArray(turns) || turns.length === 0) return [];
+    const newerNewestFirst: ConversationLatestTurn[] = [];
+    for (const rawTurn of turns) {
+      const entry = parseConversationTurnEntry(rawTurn);
+      if (!entry) continue;
+      if (afterRid && entry.rid === afterRid) break;
+      newerNewestFirst.push(entry);
+    }
+    return newerNewestFirst.reverse();
+  } catch {
+    return [];
+  }
+}
+
+async function fetchConversationReadRaw(params: {
+  client: GeminiHttpClient;
+  bootstrap: BootstrapCache;
+  account: Pick<AccountEntry, "id" | "profile" | "user_index">;
+  cid: string;
+  limit?: number;
+  wiz?: WizGlobalData;
+}): Promise<string | null> {
+  const normalizedCid = params.cid.startsWith("c_") ? params.cid : `c_${params.cid}`;
+  const bareCid = normalizedCid.replace(/^c_/, "");
+  try {
+    const frame = await callBatchExecute({
+      client: params.client,
+      bootstrap: params.bootstrap,
+      account: params.account,
+      wiz: params.wiz,
+      rpcId: "hNvQHb",
+      sourcePath: `/u/${params.account.user_index}/app/${bareCid}`,
+      reqPayloadJson: JSON.stringify([normalizedCid, params.limit ?? 10, null, 1, [1], [4, 52, 12], null, 1]),
+    });
+    return frame.payloadJson ?? null;
   } catch {
     return null;
   }
@@ -525,21 +929,28 @@ export async function fetchConversationLatestTurn(params: {
   cid: string;
   wiz?: WizGlobalData;
 }): Promise<ConversationLatestTurn | null> {
-  const normalizedCid = params.cid.startsWith("c_") ? params.cid : `c_${params.cid}`;
-  const bareCid = normalizedCid.replace(/^c_/, "");
-  try {
-    const frame = await callBatchExecute({
-      client: params.client,
-      bootstrap: params.bootstrap,
-      account: params.account,
-      wiz: params.wiz,
-      rpcId: "hNvQHb",
-      sourcePath: `/u/${params.account.user_index}/app/${bareCid}`,
-      reqPayloadJson: JSON.stringify([normalizedCid, 3, null, 1, [1], [4, 52, 12], null, 1]),
-    });
-    if (!frame.payloadJson) return null;
-    return parseConversationLatestTurn(frame.payloadJson);
-  } catch {
-    return null;
-  }
+  const raw = await fetchConversationReadRaw({ ...params, limit: 3 });
+  if (!raw) return null;
+  return parseConversationLatestTurn(raw);
+}
+
+/**
+ * Fetch the latest turn plus all turns newer than `afterRid` (in chronological order)
+ * in a single `hNvQHb` RPC call for multi-wave autonomous wakeup sweeping.
+ */
+export async function fetchConversationUnconsumedTurns(params: {
+  client: GeminiHttpClient;
+  bootstrap: BootstrapCache;
+  account: Pick<AccountEntry, "id" | "profile" | "user_index">;
+  cid: string;
+  afterRid?: string | null;
+  limit?: number;
+  wiz?: WizGlobalData;
+}): Promise<{ latest: ConversationLatestTurn | null; unconsumed: ConversationLatestTurn[] }> {
+  const raw = await fetchConversationReadRaw({ ...params, limit: params.limit ?? 10 });
+  if (!raw) return { latest: null, unconsumed: [] };
+  return {
+    latest: parseConversationLatestTurn(raw),
+    unconsumed: parseConversationUnconsumedTurns(raw, params.afterRid),
+  };
 }

@@ -44,6 +44,7 @@ export type ConfirmCardKind =
 export interface ConfirmCardInfo {
   kind: ConfirmCardKind;
   message: string;
+  supportsTextConfirm?: boolean;
   header?: string;
   body?: string;
   origin?: string;
@@ -122,7 +123,8 @@ export function mergeDiscoveredMedia(target: Map<string, DiscoveredMedia>, item:
  * Collects all downloadable user media & VM file artifacts from a candidate JSPB node:
  * 1. Explicit File/Artifact cards at `candidate[12][34][i][1]["157"]` (`$Kd` -> `ZKd`)
  * 2. Generated image tuples at `candidate[12][7]` (extracting filename & MIME hints)
- * 3. Recursive fallback over `candidate[12]` matching verified native media & contribution hosts
+ * 3. VM `google:show_file` entries at `candidate[12]` field 59 (`jspbField(rich, 58)` -> extension key `"59"`)
+ * 4. Recursive fallback over `candidate[12]` matching verified native media & contribution hosts
  * Always filters out internal `thought_signature_*.pb` (`application/protobuf`) blobs.
  */
 export function collectCandidateMedia(candidate: unknown[]): DiscoveredMedia[] {
@@ -175,7 +177,42 @@ export function collectCandidateMedia(candidate: unknown[]): DiscoveredMedia[] {
   };
   if (rich[7]) walkGenerated(rich[7]);
 
-  // 3. Recursive sweep of candidate[12] for any remaining media/file URLs (excluding protobuf blobs).
+  // 3. Explicit VM show_file entries at candidate[12] field 59 (0-based index 58 -> extension key "59").
+  // Live shape: [[["[file-tag: name]", null, [null, 9, filename, ..., ["", url, ""], ..., mimeType]]]]
+  const extractVmFileUrl = (slot: unknown): string | null => {
+    if (typeof slot === "string") {
+      const trimmed = slot.trim();
+      return isSupportedArtifactUrl(trimmed) ? trimmed : null;
+    }
+    if (Array.isArray(slot)) {
+      for (const el of slot) {
+        if (typeof el === "string") {
+          const trimmed = el.trim();
+          if (isSupportedArtifactUrl(trimmed)) return trimmed;
+        }
+      }
+    }
+    return null;
+  };
+  const walkVmFiles = (node: unknown) => {
+    if (!Array.isArray(node)) return;
+    if (node.length >= 8 && typeof node[2] === "string") {
+      const url = extractVmFileUrl(node[7]);
+      if (url) {
+        const filename = node[2].trim() || undefined;
+        const mime = typeof node[11] === "string" ? node[11].trim() || undefined : undefined;
+        add(url, filename, mime);
+        return;
+      }
+    }
+    for (const el of node) {
+      if (Array.isArray(el)) walkVmFiles(el);
+    }
+  };
+  const vmFiles = jspbField(rich, 58);
+  if (vmFiles !== undefined) walkVmFiles(vmFiles);
+
+  // 4. Recursive sweep of candidate[12] for any remaining media/file URLs (excluding protobuf blobs).
   const sweep = (node: unknown) => {
     if (typeof node === "string") {
       if (node.startsWith("https://")) add(node);
@@ -244,6 +281,7 @@ export function classifyConfirmCard(candidate: unknown[]): ConfirmCardInfo | nul
       const detail = [header, body, origin ? `origin: ${origin}` : ""].filter(Boolean).join(" — ");
       return {
         kind: "browser_consent",
+        supportsTextConfirm: false,
         header: header || undefined,
         body: body || undefined,
         origin: origin || undefined,
@@ -259,6 +297,7 @@ export function classifyConfirmCard(candidate: unknown[]): ConfirmCardInfo | nul
       const detail = [header, body].filter(Boolean).join(": ");
       return {
         kind: "commerce",
+        supportsTextConfirm: false,
         header: header || undefined,
         body: body || undefined,
         message: `Gemini Web requires confirming a purchase/commerce action${detail ? ` (${detail})` : ""}.`,
@@ -274,6 +313,7 @@ export function classifyConfirmCard(candidate: unknown[]): ConfirmCardInfo | nul
       const detail = [header, body].filter(Boolean).join(": ");
       return {
         kind: "oauth",
+        supportsTextConfirm: false,
         header: header || undefined,
         body: body || undefined,
         authUrl: authUrl || undefined,
@@ -288,14 +328,16 @@ export function classifyConfirmCard(candidate: unknown[]): ConfirmCardInfo | nul
       const body = typeof card[2] === "string" ? card[2].trim() : "";
       const metaStrings: string[] = [];
       collectStringsShallow(wrapperMeta, metaStrings);
-      const actionStrings: string[] = [];
-      collectStringsShallow(card[6], actionStrings);
+      const buttonStrings: string[] = [];
+      collectStringsShallow(card[6], buttonStrings);
+      collectStringsShallow(card[8], buttonStrings);
+      const actionStrings: string[] = [...buttonStrings];
       collectStringsShallow(card[7], actionStrings);
-      collectStringsShallow(card[8], actionStrings);
 
       const combinedText = `${header} ${body} ${metaStrings.join(" ")} ${actionStrings.join(" ")}`;
       const hasCustomMcpMeta = metaStrings.some((s) => s.startsWith(CUSTOM_MCP_EXTENSION_PREFIX));
       const hasBobbinAction = actionStrings.some((s) => s.startsWith("bobbin:"));
+      const hasNonTextActionUri = buttonStrings.some((s) => /^(?:bobbin|https?|intent|action):/i.test(s));
       const isCustomMcpHeader = !hasBobbinAction && /\bGeminiACP\b/i.test(header);
       const isCustomMcp = hasCustomMcpMeta || isCustomMcpHeader;
       const isBobbinNative =
@@ -313,6 +355,9 @@ export function classifyConfirmCard(candidate: unknown[]): ConfirmCardInfo | nul
         kind = "mcp";
       }
 
+      const supportsTextConfirm =
+        (kind === "mcp" || kind === "vm_internet") && !hasBobbinAction && !hasNonTextActionUri;
+
       const detail = [header, body].filter(Boolean).join(": ");
       const label =
         kind === "vm_internet"
@@ -322,6 +367,7 @@ export function classifyConfirmCard(candidate: unknown[]): ConfirmCardInfo | nul
             : "Gemini Web requires confirming a custom app action";
       return {
         kind,
+        supportsTextConfirm,
         header: header || undefined,
         body: body || undefined,
         message: `${label}${detail ? ` (${detail})` : ""}.`,

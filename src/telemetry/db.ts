@@ -361,6 +361,7 @@ export interface ConversationSlotRecord {
   last_synced_message_id: number;
   cursor_rid?: string | null;
   cursor_rcid?: string | null;
+  control_token?: string | null;
   updated_at?: string;
 }
 
@@ -518,6 +519,7 @@ CREATE TABLE IF NOT EXISTS session_conversations (
   last_synced_message_id INTEGER NOT NULL DEFAULT 0,
   cursor_rid TEXT,
   cursor_rcid TEXT,
+  control_token TEXT,
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   PRIMARY KEY (session_id, account_id, interaction_mode)
 );
@@ -785,12 +787,12 @@ export class TelemetryDB {
       DELETE FROM session_messages WHERE session_id = $session_id
     `);
 
-    // P1 #2: Only preserve existing cursor_rid/cursor_rcid when conversation_url is unchanged.
+    // P1 #2: Only preserve existing cursor_rid/cursor_rcid/control_token when conversation_url is unchanged.
     this.upsertConversationSlotStmt = this.db.prepare(`
       INSERT INTO session_conversations (
-        session_id, account_id, interaction_mode, conversation_url, last_synced_message_id, cursor_rid, cursor_rcid, updated_at
+        session_id, account_id, interaction_mode, conversation_url, last_synced_message_id, cursor_rid, cursor_rcid, control_token, updated_at
       ) VALUES (
-        $session_id, $account_id, $interaction_mode, $conversation_url, $last_synced_message_id, $cursor_rid, $cursor_rcid,
+        $session_id, $account_id, $interaction_mode, $conversation_url, $last_synced_message_id, $cursor_rid, $cursor_rcid, $control_token,
         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
       )
       ON CONFLICT(session_id, account_id, interaction_mode) DO UPDATE SET
@@ -806,11 +808,16 @@ export class TelemetryDB {
             THEN COALESCE(excluded.cursor_rcid, session_conversations.cursor_rcid)
           ELSE excluded.cursor_rcid
         END,
+        control_token = CASE
+          WHEN excluded.conversation_url = session_conversations.conversation_url
+            THEN COALESCE(excluded.control_token, session_conversations.control_token)
+          ELSE excluded.control_token
+        END,
         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     `);
 
     this.getConversationSlotsStmt = this.db.prepare(`
-      SELECT session_id, account_id, interaction_mode, conversation_url, last_synced_message_id, cursor_rid, cursor_rcid, updated_at
+      SELECT session_id, account_id, interaction_mode, conversation_url, last_synced_message_id, cursor_rid, cursor_rcid, control_token, updated_at
       FROM session_conversations
       WHERE session_id = $session_id
       ORDER BY updated_at DESC
@@ -876,6 +883,7 @@ export class TelemetryDB {
     addColIfMissing("quota_snapshots", "trigger_detail", "TEXT");
     addColIfMissing("session_conversations", "cursor_rid", "TEXT");
     addColIfMissing("session_conversations", "cursor_rcid", "TEXT");
+    addColIfMissing("session_conversations", "control_token", "TEXT");
 
     // S-Tier Telemetry: 20 new columns on turns + round_step on mcp_calls
     addColIfMissing("turns", "tokenizer_id", "TEXT");
@@ -1080,6 +1088,7 @@ export class TelemetryDB {
       $last_synced_message_id: Math.max(0, Math.floor(slot.last_synced_message_id)),
       $cursor_rid: slot.cursor_rid ?? null,
       $cursor_rcid: slot.cursor_rcid ?? null,
+      $control_token: slot.control_token ?? null,
     });
   }
 
@@ -1093,6 +1102,7 @@ export class TelemetryDB {
       last_synced_message_id: Number(r.last_synced_message_id ?? 0),
       cursor_rid: r.cursor_rid == null ? null : String(r.cursor_rid),
       cursor_rcid: r.cursor_rcid == null ? null : String(r.cursor_rcid),
+      control_token: r.control_token == null ? null : String(r.control_token),
       updated_at: r.updated_at == null ? undefined : String(r.updated_at),
     }));
   }

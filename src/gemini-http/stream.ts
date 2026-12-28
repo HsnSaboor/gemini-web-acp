@@ -53,8 +53,16 @@ import {
   buildModelExtensionHeader,
   CLIENT_ID,
   fetchConversationLatestTurn,
+  fetchConversationUnconsumedTurns,
+  hasProgressStepData,
   isTransientSocketError,
+  parseProgressStepBody,
   patchCalibratedModelHeader,
+  type ParsedNativeTool,
+  type ParsedPlanMilestone,
+  type ParsedProgressStep,
+  type ParsedSkillLookupEntry,
+  type ParsedSubagentBlock,
 } from "./rpc.ts";
 import { getBotGuardSolver, type BotGuardSolver } from "./botguard.ts";
 import { computeStreamDelta, isActionCardContentUrl, sanitizeGeminiMarkdown } from "./markdown.ts";
@@ -205,6 +213,78 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
   });
 }
 
+export type SendPhase = "idle" | "sending" | "sent" | "unknown";
+
+export type NativeToolUpdateEvent =
+  | ({ kind: "tool" } & ParsedNativeTool)
+  | { kind: "vm_bash"; command: string; output: string }
+  | { kind: "skills_lookup"; toolName: string; skills: ParsedSkillLookupEntry[] };
+
+export interface DetachedWakeupInfo {
+  cid: string;
+  rid: string;
+  rcid: string;
+  text: string;
+  customMcpId: string;
+  artifactPaths: string[];
+}
+
+export type ConfirmCardDecision = "allow" | "deny" | "fallback";
+
+export interface StreamCallbacks {
+  onNativeToolUpdate?: (update: NativeToolUpdateEvent) => void;
+  onSubagentUpdate?: (subagent: ParsedSubagentBlock) => void;
+  onPlanUpdate?: (milestones: ParsedPlanMilestone[]) => void;
+  onConfirmCard?: (params: {
+    card: ConfirmCardInfo;
+    conversationUrl: string | null;
+  }) => Promise<ConfirmCardDecision>;
+  onDetachedWakeup?: (info: DetachedWakeupInfo) => boolean | void;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripMarkdownEmphasis(text: string): string {
+  return text
+    .replace(/[`*~]/g, "")
+    .replace(/(^|[\s(])_+|_+([\s).,!?:;]|$)/g, "$1$2");
+}
+
+export function isDetachedMcpWakeupText(text: string, mention?: string): boolean {
+  const cleaned = stripMarkdownEmphasis(text).trim();
+  if (!cleaned) return false;
+  const mentions = ["@GeminiACP"];
+  const trimmedMention = mention?.trim();
+  if (trimmedMention && !/^@GeminiACP$/i.test(trimmedMention)) {
+    mentions.push(trimmedMention);
+  }
+  const mentionAlt = mentions.map(escapeRegExp).join("|");
+  const mcpSubject = `(?:(?<!\\w)(?:${mentionAlt})\\b(?:\\s+(?:mcp\\s+)?(?:bridge|tools?|server|connector|extension|integration|app))?|(?:custom\\s+mcp|mcp\\s+(?:bridge|tools?|server|connector)|local\\s+(?:repo|repository|files?|filesystem|workspace|mcp|tools?)))`;
+
+  const patterns: RegExp[] = [
+    new RegExp(
+      `\\b(?:cannot|can't|couldn't|could\\s+not|unable\\s+to|no\\s+longer)\\s+(?:directly\\s+)?(?:access|reach|call|use|invoke|connect\\s+to|run|write\\s+to|commit\\s+to|edit)\\s+(?:the\\s+|your\\s+)?${mcpSubject}`,
+      "i",
+    ),
+    new RegExp(
+      `\\b(?:don't|do\\s+not|didn't|did\\s+not|no\\s+longer)\\s+have\\s+access\\s+to\\s+(?:the\\s+|your\\s+)?${mcpSubject}`,
+      "i",
+    ),
+    new RegExp(`\\blost\\s+access\\s+to\\s+(?:the\\s+|your\\s+)?${mcpSubject}`, "i"),
+    new RegExp(
+      `${mcpSubject}(?:\\s+(?:is|are|was|were|has\\s+been|have\\s+been|got|became|remains?))?\\s+(?:currently\\s+|now\\s+|temporarily\\s+)?(?:detached|disconnected|unavailable|unattached|missing|offline|not\\s+(?:available|connected|attached))\\b`,
+      "i",
+    ),
+    new RegExp(
+      `\\b(?:reply|follow[-\\s]?up|message|prompt|turn)\\s+(?:with\\s+)?(?:the\\s+)?${mcpSubject}\\s+re-?attached\\b`,
+      "i",
+    ),
+  ];
+  return patterns.some((re) => re.test(cleaned));
+}
+
 export interface ConversationCursor {
   cid: string;
   rid: string;
@@ -228,6 +308,8 @@ export interface ParsedStreamFrame {
   limitNotice?: string | null;
   failureReply?: boolean;
   mcpTool?: string | null;
+  spawnedSubagent?: boolean;
+  progressStep?: ParsedProgressStep | null;
   confirmCardError?: string | null;
   confirmCard?: ConfirmCardInfo | null;
   complete?: boolean;
@@ -282,6 +364,7 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
   const failureReply = failureFlag === true || failureFlag === 1;
 
   let mcpTool: string | null = null;
+  let spawnedSubagent = false;
   const metaTool = jspbField(payload, 24);
   if (Array.isArray(metaTool) && Array.isArray(metaTool[0])) {
     const extId = metaTool[0][0];
@@ -289,9 +372,15 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
     if (typeof extId === "string" && extId.startsWith(CUSTOM_MCP_EXTENSION_PREFIX) && typeof toolName === "string") {
       mcpTool = toolName;
     }
+    if (toolName === "invoke_subagent") spawnedSubagent = true;
   }
+  const prog = jspbField(payload, 6);
+  const parsedProgress = prog !== undefined ? parseProgressStepBody(prog) : null;
+  if (parsedProgress?.spawnedSubagents) {
+    spawnedSubagent = true;
+  }
+  const hasProgressData = hasProgressStepData(parsedProgress);
   if (!mcpTool) {
-    const prog = jspbField(payload, 6);
     const toolName = deepGet(prog, [12, 0, 7, 0, 1]);
     if (typeof toolName === "string" && toolName) mcpTool = toolName;
   }
@@ -348,6 +437,8 @@ export function parseProcessSessionPayload(payload: unknown[]): ParsedStreamFram
     limitNotice,
     failureReply,
     mcpTool,
+    spawnedSubagent,
+    progressStep: hasProgressData ? parsedProgress : null,
     confirmCardError: confirmCard?.message ?? null,
     confirmCard,
     complete,
@@ -471,6 +562,11 @@ export function buildProcessSessionInner(params: {
   return inner;
 }
 
+export function mergeArtifacts(...lists: Array<string[] | undefined>): string[] | undefined {
+  const merged = [...new Set(lists.flatMap((l) => l ?? []).filter(Boolean))];
+  return merged.length > 0 ? merged : undefined;
+}
+
 export function shouldFailoverFromPinnedAccount(result: PromptTurnResult): boolean {
   if (result.status === "rate_limited") return true;
   const msg = `${result.errorMessage ?? ""} ${result.text ?? ""}`;
@@ -486,8 +582,11 @@ export interface ChannelTimeoutOptions {
   retry1061DelayMs?: number;
   retryTransientRateLimitDelayMs?: number;
   maxAutoContinuations?: number;
+  maxAutoReattach?: number;
   detachedPollIntervalMs?: number;
   detachedMcpQuiesceMs?: number;
+  detachedThoughtQuiesceMs?: number;
+  subagentWaitTimeoutMs?: number;
   connectorCachePath?: string;
   taskStateCachePath?: string;
   botGuardSolver?: Pick<BotGuardSolver, "getToken"> & Partial<Pick<BotGuardSolver, "dispose" | "warm" | "prefetchToken">>;
@@ -495,10 +594,13 @@ export interface ChannelTimeoutOptions {
 
 interface ActiveRoundHandle {
   account: AccountEntry;
-  channel: ProcessSessionChannel;
+  channel: ProcessSessionChannel | null;
   getCursor: () => ConversationCursor | null;
   startRid: string | null;
+  liveRid: string | null;
+  activeSubagentCids: Set<string>;
   cancelSentForRid: string | null;
+  cancelSentForSubagents: Set<string>;
   cancelPromise: Promise<void> | null;
   channelClosed: boolean;
   isCancelled: boolean;
@@ -709,7 +811,8 @@ export class GeminiHttpDriver implements PromptExecutor {
   }): Promise<void> {
     let targetRid = params.knownRid && params.knownRid !== params.startRid ? params.knownRid : null;
     if (!targetRid) {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      const maxAttempts = params.knownRid ? 1 : 2;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         if (attempt > 0) {
           await new Promise<void>((resolve) => {
             const t = setTimeout(resolve, 400);
@@ -731,6 +834,11 @@ export class GeminiHttpDriver implements PromptExecutor {
           break;
         }
       }
+      // If knownRid === startRid and no newer wave rid exists yet on the server, still send
+      // NkpXw directly for the known rid so active single-wave / subagent-waiting turns stop.
+      if (!targetRid && params.knownRid) {
+        targetRid = params.knownRid;
+      }
     }
     if (!targetRid || params.alreadySentRid === targetRid) return;
     params.onMarkSent?.(targetRid);
@@ -746,19 +854,64 @@ export class GeminiHttpDriver implements PromptExecutor {
     });
   }
 
+  private async cancelSubagentCids(handle: ActiveRoundHandle): Promise<void> {
+    const pendingCids = [...handle.activeSubagentCids].filter(
+      (subCid) => subCid && !handle.cancelSentForSubagents.has(subCid),
+    );
+    if (pendingCids.length === 0) return;
+    await Promise.allSettled(
+      pendingCids.map(async (subCid) => {
+        let childRid = "";
+        try {
+          const childLatest = await fetchConversationLatestTurn({
+            client: this.client,
+            bootstrap: this.bootstrap,
+            account: handle.account,
+            cid: subCid,
+          });
+          if (childLatest?.rid) childRid = childLatest.rid;
+        } catch {
+          // best effort — still send NkpXw with subagent cid
+        }
+        try {
+          await cancelGeneration({
+            client: this.client,
+            bootstrap: this.bootstrap,
+            account: handle.account,
+            cid: subCid,
+            rid: childRid,
+          });
+          handle.cancelSentForSubagents.add(subCid);
+        } catch (err) {
+          logStderr(
+            "gemini-http",
+            `cancelGeneration (NkpXw) failed for subagent ${subCid} on ${handle.account.id}: ${String(err)}`,
+          );
+        }
+      }),
+    );
+  }
+
   private async sendServerCancel(handle: ActiveRoundHandle): Promise<void> {
     handle.isCancelled = true;
     const cursor = handle.getCursor();
-    const freshRid =
-      cursor?.cid && cursor.rid && cursor.rid !== handle.startRid ? cursor.rid : null;
-    if (handle.cancelPromise && (!freshRid || handle.cancelSentForRid === freshRid)) {
+    const resolvedRid = handle.liveRid || cursor?.rid || null;
+    const freshRid = resolvedRid && resolvedRid !== handle.startRid ? resolvedRid : null;
+    const hasPendingSubagents = [...handle.activeSubagentCids].some(
+      (subCid) => subCid && !handle.cancelSentForSubagents.has(subCid),
+    );
+    if (
+      handle.cancelPromise &&
+      (!freshRid || handle.cancelSentForRid === freshRid) &&
+      !hasPendingSubagents
+    ) {
       await handle.cancelPromise;
       return;
     }
 
     const run = async (): Promise<void> => {
       const tasks: Array<Promise<unknown>> = [];
-      if (!handle.channelClosed) {
+      if (handle.channel && !handle.channelClosed) {
         handle.channelClosed = true;
         tasks.push(handle.channel.end(), handle.channel.terminate());
       }
@@ -768,7 +921,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             account: handle.account,
             cid: cursor.cid,
             startRid: handle.startRid,
-            knownRid: freshRid,
+            knownRid: resolvedRid,
             controlToken: cursor.controlToken,
             alreadySentRid: handle.cancelSentForRid,
             onMarkSent: (rid) => {
@@ -776,6 +929,9 @@ export class GeminiHttpDriver implements PromptExecutor {
             },
           }),
         );
+      }
+      if (handle.activeSubagentCids.size > 0) {
+        tasks.push(this.cancelSubagentCids(handle));
       }
       if (tasks.length === 0) return;
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -975,7 +1131,7 @@ export class GeminiHttpDriver implements PromptExecutor {
     onNotice: (notice: string | NoticePayload) => void;
     onStateChange?: () => void;
     signal: AbortSignal;
-  }): Promise<PromptTurnResult> {
+  } & StreamCallbacks): Promise<PromptTurnResult & { detachedWakeup?: DetachedWakeupInfo; sendPhase?: SendPhase }> {
     const { session } = params;
     const candidates = this.pool.selectCandidates(session.model, session.assignedAccountId);
 
@@ -991,7 +1147,9 @@ export class GeminiHttpDriver implements PromptExecutor {
       };
     }
 
-    const finalizeTurnResult = (res: PromptTurnResult & { nonRetryable?: boolean }): PromptTurnResult => {
+    const finalizeTurnResult = (
+      res: PromptTurnResult & { nonRetryable?: boolean; detachedWakeup?: DetachedWakeupInfo; sendPhase?: SendPhase },
+    ): PromptTurnResult & { detachedWakeup?: DetachedWakeupInfo; sendPhase?: SendPhase } => {
       if (res.status === "ok" || res.submittedToGemini) {
         session.consumePendingModeHandoff();
         session.consumePendingHandoffReason();
@@ -1129,8 +1287,8 @@ export class GeminiHttpDriver implements PromptExecutor {
       onNotice: (notice: string | NoticePayload) => void;
       onStateChange?: () => void;
       signal: AbortSignal;
-    },
-  ): Promise<PromptTurnResult & { nonRetryable?: boolean }> {
+    } & StreamCallbacks,
+  ): Promise<PromptTurnResult & { nonRetryable?: boolean; detachedWakeup?: DetachedWakeupInfo; sendPhase?: SendPhase }> {
     const { session, signal } = params;
     const timingEnabled = process.env.GEMINI_WEB_ACP_TIMING === "1";
     const turnStartedAt = performance.now();
@@ -1201,6 +1359,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           cid,
           rid: slot.cursorRid ?? "",
           rcid: slot.cursorRcid ?? "",
+          ...(slot.controlToken ? { controlToken: slot.controlToken } : {}),
         };
       }
     }
@@ -1443,10 +1602,146 @@ export class GeminiHttpDriver implements PromptExecutor {
     let accumulatedText = "";
     let latestTitle: string | null = null;
     let latestCursor: ConversationCursor | null = cursor;
+    let activeRoundCursor: ConversationCursor | null = cursor;
     let seenModelHash: string | null = null;
     let seenModelName: string | null = null;
     let sawMcpActivity = false;
+    let latestRoundSpawnedSubagents = false;
+    let lastThoughtActivityAt = 0;
+    let totalThoughtChars = 0;
+    let latestRoundThought = "";
+    let llmStepCount = 0;
+    let vmToolCount = 0;
+    let invokeSubagentCallCount = 0;
+    let detachedWakeupInfo: DetachedWakeupInfo | null = null;
+    const discoveredSubagentCids = new Set<string>();
+    const seenNativeToolKeys = new Set<string>();
+    const seenSubagentStates = new Map<string, string>();
+    let lastPlanKey = "";
     const collectedMedia = new Map<string, DiscoveredMedia>();
+
+    const turnHandle: ActiveRoundHandle = {
+      account,
+      channel: null,
+      getCursor: () => activeRoundCursor ?? latestCursor,
+      startRid: cursor?.rid || null,
+      liveRid: cursor?.rid || null,
+      activeSubagentCids: new Set<string>(),
+      cancelSentForRid: null,
+      cancelSentForSubagents: new Set<string>(),
+      cancelPromise: null,
+      channelClosed: true,
+      isCancelled: false,
+    };
+    this.activeRounds.set(session.sessionId, turnHandle);
+
+    const persistRecoveredCursor = (
+      nextCursor: ConversationCursor,
+      opts?: { persistMapAndLatest?: boolean },
+    ) => {
+      const matchingControlToken = (cur: ConversationCursor | null): string | undefined =>
+        cur && (!nextCursor.cid || !cur.cid || cur.cid === nextCursor.cid) ? cur.controlToken : undefined;
+      const mergedControlToken =
+        nextCursor.controlToken ??
+        matchingControlToken(activeRoundCursor) ??
+        matchingControlToken(latestCursor);
+      const mergedCursor: ConversationCursor = {
+        ...nextCursor,
+        ...(mergedControlToken ? { controlToken: mergedControlToken } : {}),
+      };
+      const persistMapAndLatest = opts?.persistMapAndLatest ?? true;
+      if (persistMapAndLatest) {
+        latestCursor = mergedCursor;
+      }
+      activeRoundCursor = mergedCursor;
+      if (mergedCursor.rid) {
+        turnHandle.liveRid = mergedCursor.rid;
+      }
+      if (!mergedCursor.cid) return;
+      if (persistMapAndLatest) {
+        this.cursors.set(cKey, mergedCursor);
+      }
+      const convUrl = conversationUrlFromCid(account.user_index, mergedCursor.cid);
+      session.assignedAccountId = account.id;
+      session.conversationUrl = convUrl;
+      const prevSlot = session.getSlot(account.id, session.interactionMode);
+      const sameConversation = prevSlot?.conversationUrl === convUrl;
+      session.setSlot({
+        accountId: account.id,
+        interactionMode: session.interactionMode,
+        conversationUrl: convUrl,
+        lastSyncedMessageId: sameConversation ? (prevSlot?.lastSyncedMessageId ?? 0) : 0,
+        cursorRid: mergedCursor.rid || (sameConversation ? (prevSlot?.cursorRid ?? null) : null),
+        cursorRcid: mergedCursor.rcid || (sameConversation ? (prevSlot?.cursorRcid ?? null) : null),
+        controlToken: mergedCursor.controlToken ?? (sameConversation ? (prevSlot?.controlToken ?? null) : null),
+      });
+      params.onStateChange?.();
+    };
+
+    const roundCursorFields = (cur: ConversationCursor | null) => ({
+      conversationUrl: cur?.cid
+        ? conversationUrlFromCid(account.user_index, cur.cid)
+        : session.conversationUrl,
+      cursorRid: cur?.rid || null,
+      cursorRcid: cur?.rcid || null,
+      controlToken: cur?.controlToken ?? null,
+    });
+
+    const emitProgressStep = (step: ParsedProgressStep | null | undefined) => {
+      if (!step) return;
+      for (const tool of step.nativeTools) {
+        const key = `tool:${tool.callId ?? ""}:${tool.correlationHash ?? ""}:${tool.namespace}:${tool.toolName}:${tool.explanation}`;
+        if (seenNativeToolKeys.has(key)) continue;
+        seenNativeToolKeys.add(key);
+        if (tool.toolName === "invoke_subagent" || tool.namespace === "invoke_subagent") {
+          invokeSubagentCallCount += 1;
+        } else {
+          vmToolCount += 1;
+        }
+        params.onNativeToolUpdate?.({ kind: "tool", ...tool });
+      }
+      if (step.vmBashBlock) {
+        const key = `vm_bash:${Bun.hash(step.vmBashBlock.command)}:${Bun.hash(step.vmBashBlock.output)}`;
+        if (!seenNativeToolKeys.has(key)) {
+          seenNativeToolKeys.add(key);
+          vmToolCount += 1;
+          params.onNativeToolUpdate?.({ kind: "vm_bash", ...step.vmBashBlock });
+        }
+      }
+      if (step.skillsLookup) {
+        const key = `skills:${step.skillsLookup.toolName}:${step.skillsLookup.skills.map((s) => s.name).join(",")}`;
+        if (!seenNativeToolKeys.has(key)) {
+          seenNativeToolKeys.add(key);
+          vmToolCount += 1;
+          params.onNativeToolUpdate?.({ kind: "skills_lookup", ...step.skillsLookup });
+        }
+      }
+      if (step.planMilestones.length > 0) {
+        const planKey = step.planMilestones.map((m) => `${m.status}:${m.label}`).join("|");
+        if (planKey !== lastPlanKey) {
+          lastPlanKey = planKey;
+          params.onPlanUpdate?.(step.planMilestones);
+        }
+      }
+      for (const sb of step.subagents) {
+        if (sb.subagentCid) {
+          discoveredSubagentCids.add(sb.subagentCid);
+          if (!sb.completed) {
+            turnHandle.activeSubagentCids.add(sb.subagentCid);
+          } else {
+            turnHandle.activeSubagentCids.delete(sb.subagentCid);
+          }
+        }
+        const sbKey = sb.subagentCid || sb.correlationHash || sb.title;
+        const sbState = `${sb.status}:${sb.completed}:${sb.nestedToolCount}:${sb.summary ?? ""}`;
+        if (sbKey && seenSubagentStates.get(sbKey) !== sbState) {
+          seenSubagentStates.set(sbKey, sbState);
+          params.onSubagentUpdate?.(sb);
+        }
+      }
+    };
+
+    try {
 
     type RoundOutcome =
       | {
@@ -1458,14 +1753,16 @@ export class GeminiHttpDriver implements PromptExecutor {
           modelHash: string | null;
           modelName: string | null;
           media: DiscoveredMedia[];
+          spawnedSubagents?: boolean;
           needsConfirm?: boolean;
           confirmMessage?: string | null;
           confirmCard?: ConfirmCardInfo | null;
         }
       | {
           ok: false;
-          result: PromptTurnResult;
+          result: PromptTurnResult & { sendPhase?: SendPhase };
           emittedAnswerText?: boolean;
+          sendPhase?: SendPhase;
           error?: unknown;
           transientRateLimit?: { reason: string; snap: CachedAccountQuota | null };
         };
@@ -1563,30 +1860,28 @@ export class GeminiHttpDriver implements PromptExecutor {
 
       let roundText = "";
       let roundThought = "";
+      latestRoundThought = "";
       let roundTitle: string | null = null;
       let roundCursor: ConversationCursor | null = roundOpts.startCursor
         ? {
             cid: roundOpts.startCursor.cid,
             rid: roundOpts.startCursor.rid,
             rcid: roundOpts.startCursor.rcid,
+            ...(roundOpts.startCursor.controlToken ? { controlToken: roundOpts.startCursor.controlToken } : {}),
           }
         : null;
-      const activeHandle: ActiveRoundHandle = {
-        account,
-        channel,
-        getCursor: () => roundCursor,
-        startRid: roundOpts.startCursor?.rid || null,
-        cancelSentForRid: null,
-        cancelPromise: null,
-        channelClosed: false,
-        isCancelled: false,
-      };
+      activeRoundCursor = roundCursor;
+      turnHandle.channel = channel;
+      turnHandle.channelClosed = false;
+      turnHandle.startRid = roundOpts.startCursor?.rid || turnHandle.startRid;
+      llmStepCount += 1;
       let roundModelHash: string | null = null;
       let roundModelName: string | null = null;
       let limitNotice: string | null = null;
       let parseError: string | null = null;
       let sawActionCard = false;
       let sawCannedError: string | null = null;
+      let roundSpawnedSubagents = false;
       let bardCode: number | null = null;
       let bardErrorDetail: string | null = null;
       let statusError: { message: string; httpStatus?: number } | null = null;
@@ -1646,29 +1941,30 @@ export class GeminiHttpDriver implements PromptExecutor {
         const prevCid = roundCursor?.cid ?? "";
         const prevRid = roundCursor?.rid ?? "";
         const prevRcid = roundCursor?.rcid ?? "";
-        if (frame.controlToken) {
+        const prevControlToken = roundCursor?.controlToken ?? "";
+        if (frame.controlToken || frame.cid || frame.rid || frame.rcid) {
+          const sameRoundCid = !frame.cid || !roundCursor?.cid || frame.cid === roundCursor.cid;
+          const nextControlToken =
+            frame.controlToken ?? (sameRoundCid ? roundCursor?.controlToken : undefined);
           roundCursor = {
             cid: frame.cid ?? roundCursor?.cid ?? "",
-            rid: frame.rid ?? roundCursor?.rid ?? "",
-            rcid: frame.rcid ?? roundCursor?.rcid ?? "",
-            controlToken: frame.controlToken,
-          };
-        } else if (frame.cid || frame.rid || frame.rcid) {
-          roundCursor = {
-            cid: frame.cid ?? roundCursor?.cid ?? "",
-            rid: frame.rid ?? roundCursor?.rid ?? "",
-            rcid: frame.rcid ?? roundCursor?.rcid ?? "",
-            controlToken: roundCursor?.controlToken,
+            rid: frame.rid ?? (sameRoundCid ? (roundCursor?.rid ?? "") : ""),
+            rcid: frame.rcid ?? (sameRoundCid ? (roundCursor?.rcid ?? "") : ""),
+            ...(nextControlToken ? { controlToken: nextControlToken } : {}),
           };
         }
+        activeRoundCursor = roundCursor;
+        if (roundCursor?.rid) {
+          turnHandle.liveRid = roundCursor.rid;
+        }
         if (
-          (signal.aborted || activeHandle.isCancelled) &&
+          (signal.aborted || turnHandle.isCancelled) &&
           roundCursor?.cid &&
           roundCursor.rid &&
-          roundCursor.rid !== activeHandle.startRid &&
-          activeHandle.cancelSentForRid !== roundCursor.rid
+          roundCursor.rid !== turnHandle.startRid &&
+          turnHandle.cancelSentForRid !== roundCursor.rid
         ) {
-          void this.sendServerCancel(activeHandle);
+          void this.sendServerCancel(turnHandle);
         }
         if (
           !limitNotice &&
@@ -1676,22 +1972,11 @@ export class GeminiHttpDriver implements PromptExecutor {
           (!notifiedCursorState ||
             roundCursor.cid !== prevCid ||
             roundCursor.rid !== prevRid ||
-            roundCursor.rcid !== prevRcid)
+            roundCursor.rcid !== prevRcid ||
+            (roundCursor.controlToken ?? "") !== prevControlToken)
         ) {
           notifiedCursorState = true;
-          const convUrl = conversationUrlFromCid(account.user_index, roundCursor.cid);
-          session.assignedAccountId = account.id;
-          session.conversationUrl = convUrl;
-          const prevSlot = session.getSlot(account.id, session.interactionMode);
-          session.setSlot({
-            accountId: account.id,
-            interactionMode: session.interactionMode,
-            conversationUrl: convUrl,
-            lastSyncedMessageId: prevSlot?.lastSyncedMessageId ?? 0,
-            cursorRid: roundCursor.rid || prevSlot?.cursorRid || null,
-            cursorRcid: roundCursor.rcid || prevSlot?.cursorRcid || null,
-          });
-          params.onStateChange?.();
+          persistRecoveredCursor(roundCursor, { persistMapAndLatest: false });
         }
 
         // Do NOT emit params.onNotice for frame.mcpTool: our MCP server already emits
@@ -1699,6 +1984,8 @@ export class GeminiHttpDriver implements PromptExecutor {
         // during processSession splits T3 Code's final assistant message inside the
         // collapsed work-log timeline.
         if (frame.mcpTool) sawMcpActivity = true;
+        if (frame.spawnedSubagent) roundSpawnedSubagents = true;
+        if (frame.progressStep) emitProgressStep(frame.progressStep);
         if (frame.mediaItems && frame.mediaItems.length > 0) {
           for (const item of frame.mediaItems) roundMedia.push(item);
         } else {
@@ -1714,6 +2001,9 @@ export class GeminiHttpDriver implements PromptExecutor {
                 hasEmittedThought = true;
                 mark("first-thought-frame");
               }
+              lastThoughtActivityAt = Date.now();
+              totalThoughtChars += delta.length;
+              latestRoundThought = roundThought;
               params.onThought?.(delta);
             }
           }
@@ -1740,6 +2030,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       };
 
       let requestSent = false;
+      let sendPhase: SendPhase = "idle";
       try {
         await channelOpenPromise;
         mark("channel-open");
@@ -1748,7 +2039,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           await channel.terminate().catch(() => {});
           throw signal.reason instanceof Error ? signal.reason : new Error("processSession aborted");
         }
-        this.activeRounds.set(session.sessionId, activeHandle);
+        this.activeRounds.set(session.sessionId, turnHandle);
         const configMessage = [
           [
             [1, modelHash, wiz.hl || "en", requestId, [1]],
@@ -1762,8 +2053,21 @@ export class GeminiHttpDriver implements PromptExecutor {
           ],
         ];
         const inputMessage = [null, [1, null, null, null, null, null, null, null, [roundOpts.prompt]]];
+        sendPhase = "sending";
         requestSent = true;
-        await channel.send([configMessage, inputMessage], signal);
+        try {
+          await channel.send([configMessage, inputMessage], signal);
+          sendPhase = "sent";
+        } catch (sendErr) {
+          sendPhase = "unknown";
+          if (!signal.aborted) {
+            logStderr(
+              "gemini-http",
+              `send_state_unknown: transport drop mid-submit on ${account.id}; blocking auto-replay`,
+            );
+          }
+          throw sendErr;
+        }
         mark("channel-send");
 
         let finished = false;
@@ -1804,21 +2108,19 @@ export class GeminiHttpDriver implements PromptExecutor {
           if (roundCursor?.cid) {
             this.cursors.set(cKey, roundCursor);
           }
-          await this.sendServerCancel(activeHandle);
+          await this.sendServerCancel(turnHandle);
           return {
             ok: false,
+            sendPhase,
             result: {
               text: combinedText(),
               accountId: account.id,
               accountTier: account.tier,
               status: "cancelled",
               driver: "http_utls",
+              sendPhase,
               submittedToGemini: Boolean(roundOpts.isRelay || requestSent),
-              conversationUrl: roundCursor?.cid
-                ? conversationUrlFromCid(account.user_index, roundCursor.cid)
-                : session.conversationUrl,
-              cursorRid: roundCursor?.rid || null,
-              cursorRcid: roundCursor?.rcid || null,
+              ...roundCursorFields(roundCursor),
             },
           };
         }
@@ -1870,11 +2172,7 @@ export class GeminiHttpDriver implements PromptExecutor {
               ...(preserveProgress
                 ? {
                     submittedToGemini: true,
-                    conversationUrl: roundCursor?.cid
-                      ? conversationUrlFromCid(account.user_index, roundCursor.cid)
-                      : session.conversationUrl,
-                    cursorRid: roundCursor?.rid || null,
-                    cursorRcid: roundCursor?.rcid || null,
+                    ...roundCursorFields(roundCursor),
                   }
                 : {}),
             },
@@ -1898,20 +2196,18 @@ export class GeminiHttpDriver implements PromptExecutor {
               driver: "http_utls",
               errorMessage: errMsg,
               submittedToGemini: Boolean(roundOpts.isRelay || requestSent),
-              conversationUrl: roundCursor?.cid
-                ? conversationUrlFromCid(account.user_index, roundCursor.cid)
-                : session.conversationUrl,
-              cursorRid: roundCursor?.rid || null,
-              cursorRcid: roundCursor?.rcid || null,
+              ...roundCursorFields(roundCursor),
             },
           };
         }
         if (roundCursor?.cid) {
           this.cursors.set(cKey, roundCursor);
         }
+        const finalSendPhase = sendPhase as SendPhase;
         return {
           ok: false,
           emittedAnswerText: hasEmittedAnswerText,
+          sendPhase: finalSendPhase,
           error: err,
           result: {
             text: combinedText() || errMsg,
@@ -1920,21 +2216,19 @@ export class GeminiHttpDriver implements PromptExecutor {
             status: "error",
             driver: "http_utls",
             errorMessage: errMsg,
-            submittedToGemini: Boolean(roundOpts.isRelay || requestSent),
-            conversationUrl: roundCursor?.cid
-              ? conversationUrlFromCid(account.user_index, roundCursor.cid)
-              : session.conversationUrl,
-            cursorRid: roundCursor?.rid || null,
-            cursorRcid: roundCursor?.rcid || null,
+            sendPhase: finalSendPhase,
+            submittedToGemini: Boolean(roundOpts.isRelay || requestSent || finalSendPhase === "unknown"),
+            ...roundCursorFields(roundCursor),
           },
         };
       } finally {
-        if (this.activeRounds.get(session.sessionId) === activeHandle) {
-          this.activeRounds.delete(session.sessionId);
-        }
-        if (channelOpened && !receivedCleanClose && !activeHandle.channelClosed) {
-          activeHandle.channelClosed = true;
+        if (channelOpened && !receivedCleanClose && !turnHandle.channelClosed) {
+          turnHandle.channelClosed = true;
           await channel.terminate().catch(() => {});
+        }
+        if (turnHandle.channel === channel) {
+          turnHandle.channel = null;
+          turnHandle.channelClosed = true;
         }
       }
 
@@ -1956,11 +2250,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             driver: "http_utls",
             errorMessage: message,
             submittedToGemini: Boolean(roundOpts.isRelay || requestSent),
-            conversationUrl: roundCursor?.cid
-              ? conversationUrlFromCid(account.user_index, roundCursor.cid)
-              : session.conversationUrl,
-            cursorRid: roundCursor?.rid || null,
-            cursorRcid: roundCursor?.rcid || null,
+            ...roundCursorFields(roundCursor),
           },
         };
       }
@@ -2008,11 +2298,7 @@ export class GeminiHttpDriver implements PromptExecutor {
               ...(preserveProgress
                 ? {
                     submittedToGemini: true,
-                    conversationUrl: roundCursor?.cid
-                      ? conversationUrlFromCid(account.user_index, roundCursor.cid)
-                      : session.conversationUrl,
-                    cursorRid: roundCursor?.rid || null,
-                    cursorRcid: roundCursor?.rcid || null,
+                    ...roundCursorFields(roundCursor),
                   }
                 : {}),
               errorMessage:
@@ -2039,12 +2325,14 @@ export class GeminiHttpDriver implements PromptExecutor {
         if (code === 1097) {
           this.cursors.delete(cKey);
           latestCursor = null;
+          activeRoundCursor = null;
           session.conversationUrl = null;
           const expiredSlot = session.getSlot(account.id, session.interactionMode);
           if (expiredSlot) {
             expiredSlot.conversationUrl = "";
             expiredSlot.cursorRid = null;
             expiredSlot.cursorRcid = null;
+            expiredSlot.controlToken = null;
           }
           params.onStateChange?.();
           return {
@@ -2095,11 +2383,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             ...(preserveProgress
               ? {
                   submittedToGemini: true,
-                  conversationUrl: roundCursor?.cid
-                    ? conversationUrlFromCid(account.user_index, roundCursor.cid)
-                    : session.conversationUrl,
-                  cursorRid: roundCursor?.rid || null,
-                  cursorRcid: roundCursor?.rcid || null,
+                  ...roundCursorFields(roundCursor),
                 }
               : {}),
           },
@@ -2147,11 +2431,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             ...(preserveProgress
               ? {
                   submittedToGemini: true,
-                  conversationUrl: roundCursor?.cid
-                    ? conversationUrlFromCid(account.user_index, roundCursor.cid)
-                    : session.conversationUrl,
-                  cursorRid: roundCursor?.rid || null,
-                  cursorRcid: roundCursor?.rcid || null,
+                  ...roundCursorFields(roundCursor),
                 }
               : {}),
             errorMessage:
@@ -2200,11 +2480,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             driver: "http_utls",
             submittedToGemini: true,
             errorMessage: `Gemini Web returned a backend error on ${account.id}: ${sawCannedError}`,
-            conversationUrl: roundCursor?.cid
-              ? conversationUrlFromCid(account.user_index, roundCursor.cid)
-              : session.conversationUrl,
-            cursorRid: roundCursor?.rid || null,
-            cursorRcid: roundCursor?.rcid || null,
+            ...roundCursorFields(roundCursor),
           },
         };
       }
@@ -2232,6 +2508,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         modelHash: roundModelHash,
         modelName: roundModelName,
         media: roundMedia,
+        spawnedSubagents: roundSpawnedSubagents,
         needsConfirm,
         confirmMessage: parseError,
         confirmCard: roundConfirmCard,
@@ -2241,6 +2518,7 @@ export class GeminiHttpDriver implements PromptExecutor {
     let round1Completed = false;
     const applyRoundSuccess = (outcome: Extract<RoundOutcome, { ok: true }>) => {
       round1Completed = true;
+      latestRoundSpawnedSubagents = Boolean(outcome.spawnedSubagents);
       if (outcome.cursor) latestCursor = outcome.cursor;
       if (outcome.title) latestTitle = outcome.title;
       if (outcome.modelHash) seenModelHash = outcome.modelHash;
@@ -2269,28 +2547,51 @@ export class GeminiHttpDriver implements PromptExecutor {
       roundAttachments: UploadedAttachment[];
       isRelay: boolean;
       inner49Override?: number;
-    }): Promise<(PromptTurnResult & { nonRetryable?: boolean }) | null> => {
+    }): Promise<(PromptTurnResult & { nonRetryable?: boolean; sendPhase?: SendPhase }) | null> => {
       let currentOpts = roundOpts;
       const withFollowUpFlag = (
-        res: PromptTurnResult,
+        res: PromptTurnResult & { sendPhase?: SendPhase },
         emittedAnswerText = false,
-      ): PromptTurnResult & { nonRetryable?: boolean } => {
+      ): PromptTurnResult & { nonRetryable?: boolean; sendPhase?: SendPhase } => {
         if (!round1Completed && !currentOpts.isRelay && !emittedAnswerText) return res;
         const resolvedUrl =
           res.conversationUrl ??
           (latestCursor?.cid ? conversationUrlFromCid(account.user_index, latestCursor.cid) : session.conversationUrl);
+        const activeUrl = activeRoundCursor?.cid
+          ? conversationUrlFromCid(account.user_index, activeRoundCursor.cid)
+          : null;
+        const latestUrl = latestCursor?.cid
+          ? conversationUrlFromCid(account.user_index, latestCursor.cid)
+          : null;
+        const sameAsActive = !resolvedUrl || !activeUrl || resolvedUrl === activeUrl;
+        const sameAsLatest = !resolvedUrl || !latestUrl || resolvedUrl === latestUrl;
         return {
           ...res,
           nonRetryable: true,
           submittedToGemini: true,
           conversationUrl: resolvedUrl,
-          cursorRid: res.cursorRid || latestCursor?.rid || null,
-          cursorRcid: res.cursorRcid || latestCursor?.rcid || null,
+          cursorRid: res.cursorRid || (sameAsLatest ? latestCursor?.rid || null : null),
+          cursorRcid: res.cursorRcid || (sameAsLatest ? latestCursor?.rcid || null : null),
+          controlToken:
+            res.controlToken ??
+            (sameAsActive ? activeRoundCursor?.controlToken : undefined) ??
+            (sameAsLatest ? latestCursor?.controlToken : undefined) ??
+            null,
         };
       };
       while (true) {
         const outcome = await runRound(currentOpts);
         if (!outcome.ok) {
+          // GemLatch non-replay fence: if transport dropped mid-submit (sendPhase === "unknown"),
+          // never auto-replay a potentially mutating prompt on this or another account.
+          if (outcome.sendPhase === "unknown") {
+            return {
+              ...withFollowUpFlag(outcome.result, true),
+              nonRetryable: true,
+              submittedToGemini: true,
+              sendPhase: "unknown",
+            };
+          }
           const errStr = `${outcome.result.errorMessage ?? ""} ${outcome.result.text ?? ""}`;
           // On 401/403 or signed-out status 16, rotate cookies + refresh WIZ once on the same pinned account.
           if (
@@ -2340,6 +2641,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             !signal.aborted &&
             !outcome.emittedAnswerText &&
             !outcome.result.submittedToGemini &&
+            (outcome.sendPhase ?? "idle") === "idle" &&
             isTransientSocketError(outcome.error ?? outcome.result.errorMessage)
           ) {
             socketRetried = true;
@@ -2537,7 +2839,10 @@ export class GeminiHttpDriver implements PromptExecutor {
             continue;
           }
 
-          return withFollowUpFlag(outcome.result, Boolean(outcome.emittedAnswerText));
+          const isPreExecAuthError = /HTTP (?:401|403)|signed out \(status 16\)|Authentication rejected/i.test(errStr);
+          const forceNonRetryable =
+            outcome.sendPhase === "sent" && !isPreExecAuthError && !outcome.transientRateLimit;
+          return withFollowUpFlag(outcome.result, Boolean(outcome.emittedAnswerText) || forceNonRetryable);
         }
         applyRoundSuccess(outcome);
         if (!outcome.needsConfirm) return null;
@@ -2567,6 +2872,55 @@ export class GeminiHttpDriver implements PromptExecutor {
         const convUrl = latestCursor?.cid
           ? conversationUrlFromCid(account.user_index, latestCursor.cid)
           : session.conversationUrl;
+        if (
+          confirmCard &&
+          params.onConfirmCard &&
+          latestCursor?.cid &&
+          autoConfirmCount < MAX_AUTO_CONFIRMS &&
+          !signal.aborted
+        ) {
+          const decision = await params.onConfirmCard({
+            card: confirmCard,
+            conversationUrl: convUrl ?? null,
+          });
+          if (decision === "allow") {
+            autoConfirmCount += 1;
+            if (isCustomMcpCard && customApp?.id) {
+              try {
+                await allowCustomMcpTools(this.client, this.bootstrap, account, customApp.id, wiz);
+              } catch (err) {
+                logStderr(
+                  "gemini-http",
+                  `allowCustomMcpTools (QOyZyd) failed on ${account.id} after user confirm: ${String(err)}`,
+                );
+              }
+            }
+            const allowPrompt =
+              isCustomMcpCard && customApp?.name ? customMcpPromptPrefix(customApp.name, "Allow") : "Allow";
+            currentOpts = {
+              prompt: allowPrompt,
+              startCursor: latestCursor,
+              roundAttachments: [],
+              isRelay: true,
+            };
+            continue;
+          }
+          if (decision === "deny") {
+            return withFollowUpFlag({
+              text: `${confirmErr} (Denied by user.)`,
+              accountId: account.id,
+              accountTier: account.tier,
+              status: "error",
+              driver: "http_utls",
+              submittedToGemini: true,
+              conversationUrl: convUrl,
+              cursorRid: latestCursor?.rid || null,
+              cursorRcid: latestCursor?.rcid || null,
+              controlToken: latestCursor?.controlToken ?? null,
+              errorMessage: `${confirmErr} (Denied by user.)`,
+            });
+          }
+        }
         const actionHint = !isCustomMcpCard
           ? [
               confirmErr,
@@ -2586,6 +2940,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           conversationUrl: convUrl,
           cursorRid: latestCursor?.rid || null,
           cursorRcid: latestCursor?.rcid || null,
+          controlToken: latestCursor?.controlToken ?? null,
           errorMessage: confirmErr,
         });
       }
@@ -2625,6 +2980,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         : session.conversationUrl,
       cursorRid: latestCursor?.rid || null,
       cursorRcid: latestCursor?.rcid || null,
+      controlToken: latestCursor?.controlToken ?? null,
     });
 
     const setVisualRelaysRemaining = (remaining: number) => {
@@ -2721,6 +3077,7 @@ export class GeminiHttpDriver implements PromptExecutor {
                 : session.conversationUrl,
               cursorRid: latestCursor?.rid || null,
               cursorRcid: latestCursor?.rcid || null,
+              controlToken: latestCursor?.controlToken ?? null,
               errorMessage: msg,
             };
           }
@@ -2797,6 +3154,8 @@ export class GeminiHttpDriver implements PromptExecutor {
     const preTurnRcid = cursor?.rcid || null;
     const detachedPollIntervalMs = this.channelOptions.detachedPollIntervalMs ?? 5_000;
     const detachedMcpQuiesceMs = this.channelOptions.detachedMcpQuiesceMs ?? 60_000;
+    const detachedThoughtQuiesceMs = this.channelOptions.detachedThoughtQuiesceMs ?? 180_000;
+    const subagentWaitTimeoutMs = this.channelOptions.subagentWaitTimeoutMs ?? 15 * 60_000;
 
     const tryRecoverFromConversationRead = async (
       roundBaselineRid: string | null,
@@ -2810,7 +3169,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         cid: latestCursor.cid,
         wiz,
       });
-      if (!latest || !latest.text.trim()) return false;
+      if (!latest) return false;
       const matchesCurrentRound =
         (Boolean(latestCursor.rid) && latest.rid === latestCursor.rid && latest.rid !== roundBaselineRid) ||
         (Boolean(latest.rid) &&
@@ -2818,11 +3177,39 @@ export class GeminiHttpDriver implements PromptExecutor {
           Boolean(latest.rcid) &&
           latest.rcid !== roundBaselineRcid);
       if (!matchesCurrentRound) return false;
-      latestCursor = {
+      if (latest.rid) {
+        turnHandle.liveRid = latest.rid;
+      }
+      if (latest.progressSteps) {
+        for (const step of latest.progressSteps) emitProgressStep(step);
+      }
+      if (
+        latest.thoughtText &&
+        latest.thoughtText !== latestRoundThought &&
+        !latestRoundThought.startsWith(latest.thoughtText)
+      ) {
+        const thoughtDelta = computeStreamDelta(latestRoundThought, latest.thoughtText);
+        latestRoundThought = latest.thoughtText;
+        if (thoughtDelta && !signal.aborted) {
+          lastThoughtActivityAt = Date.now();
+          totalThoughtChars += thoughtDelta.length;
+          params.onThought?.(thoughtDelta);
+        }
+      }
+      if (!latest.text.trim() || latest.inProgress) return false;
+      persistRecoveredCursor({
         cid: latest.cid || latestCursor.cid,
         rid: latest.rid || latestCursor.rid,
         rcid: latest.rcid || latestCursor.rcid,
-      };
+      });
+      if (latest.spawnedSubagents) {
+        latestRoundSpawnedSubagents = true;
+      }
+      if (latest.mediaItems) {
+        for (const item of latest.mediaItems) {
+          mergeDiscoveredMedia(collectedMedia, item);
+        }
+      }
       const sanitized = sanitizeGeminiMarkdown(latest.text);
       if (!sanitized.trim()) return false;
       accumulatedText = sanitized;
@@ -2846,7 +3233,8 @@ export class GeminiHttpDriver implements PromptExecutor {
       roundBaselineRcid: string | null,
     ): Promise<void> => {
       if (signal.aborted || accumulatedText.trim().length > 0 || !latestCursor?.cid) return;
-      // Quick immediate check in case the backend already committed the final text right as the WebChannel closed.
+      // Quick immediate check in case the backend already committed the final text (or newer thoughts)
+      // right as the WebChannel closed.
       if (await tryRecoverFromConversationRead(roundBaselineRid, roundBaselineRcid)) return;
 
       const isBackendStillCallingMcp = () => {
@@ -2854,12 +3242,17 @@ export class GeminiHttpDriver implements PromptExecutor {
         const lastAt = session.getLastToolActivityAt();
         return lastAt > 0 && Date.now() - lastAt < detachedMcpQuiesceMs;
       };
-      if (!isBackendStillCallingMcp()) return;
+      const isBackendStillStreamingThoughts = () =>
+        lastThoughtActivityAt > 0 && Date.now() - lastThoughtActivityAt < detachedThoughtQuiesceMs;
+      const isBackendStillActive = () =>
+        isBackendStillCallingMcp() || isBackendStillStreamingThoughts();
+      if (!isBackendStillActive()) return;
 
       const elapsedSec = Math.round((performance.now() - turnStartedAt) / 1000);
+      const activeReason = isBackendStillCallingMcp() ? "MCP" : "backend thoughts/VM";
       logStderr(
         "gemini-http",
-        `WebChannel closed on ${account.id} after ${elapsedSec}s while MCP is active (inFlight=${session.getInFlightToolCalls()}, mcpCalls=${session.getMcpCallCount()}) — keeping MCP session alive and polling hNvQHb`,
+        `WebChannel closed on ${account.id} after ${elapsedSec}s while ${activeReason} is active (inFlight=${session.getInFlightToolCalls()}, mcpCalls=${session.getMcpCallCount()}, thoughtChars=${totalThoughtChars}) — keeping MCP session alive and polling hNvQHb`,
       );
       perfLog("turn_detached_watch_start", {
         session_id: session.sessionId,
@@ -2867,6 +3260,8 @@ export class GeminiHttpDriver implements PromptExecutor {
         elapsed_ms: Math.round(performance.now() - turnStartedAt),
         in_flight_tools: session.getInFlightToolCalls(),
         mcp_calls: session.getMcpCallCount(),
+        thought_chars: totalThoughtChars,
+        reason: activeReason,
       });
       params.onNotice({
         severity: "info",
@@ -2877,8 +3272,8 @@ export class GeminiHttpDriver implements PromptExecutor {
         const waited = await sleepWithAbort(detachedPollIntervalMs, signal);
         if (!waited || signal.aborted) return;
         if (await tryRecoverFromConversationRead(roundBaselineRid, roundBaselineRcid)) return;
-        if (!isBackendStillCallingMcp()) {
-          // One final read after MCP goes quiet before falling through to auto-continue.
+        if (!isBackendStillActive()) {
+          // One final read after backend goes quiet before falling through to auto-continue.
           await tryRecoverFromConversationRead(roundBaselineRid, roundBaselineRcid);
           return;
         }
@@ -2894,6 +3289,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       session.getMcpCallCount() > 0 ||
       session.getInFlightToolCalls() > 0 ||
       session.getLastToolActivityAt() > 0 ||
+      totalThoughtChars > 0 ||
       (session.getRoundStep() ?? 0) > 0 ||
       performance.now() - turnStartedAt >= 300_000;
 
@@ -2919,6 +3315,7 @@ export class GeminiHttpDriver implements PromptExecutor {
           conversationUrl: conversationUrlFromCid(account.user_index, latestCursor.cid),
           cursorRid: latestCursor.rid || null,
           cursorRcid: latestCursor.rcid || null,
+          controlToken: latestCursor.controlToken ?? null,
         };
       }
       const detachedRelayResult = await runVisualRelays();
@@ -2936,6 +3333,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       autoContinuations += 1;
       const mcpCallsBefore = session.getMcpCallCount();
       const roundStepBefore = session.getRoundStep() ?? 0;
+      const thoughtCharsBefore = totalThoughtChars;
       const roundBaselineRid = latestCursor?.rid || null;
       const roundBaselineRcid = latestCursor?.rcid || null;
       const elapsedSec = Math.round((performance.now() - turnStartedAt) / 1000);
@@ -2944,7 +3342,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         : `#${autoContinuations}`;
       logStderr(
         "gemini-http",
-        `Empty-text stream end on ${account.id} after ${elapsedSec}s (mcpCalls=${mcpCallsBefore}, roundStep=${roundStepBefore}) — auto-continuing (${attemptLabel})`,
+        `Empty-text stream end on ${account.id} after ${elapsedSec}s (mcpCalls=${mcpCallsBefore}, roundStep=${roundStepBefore}, thoughtChars=${thoughtCharsBefore}) — auto-continuing (${attemptLabel})`,
       );
       perfLog("turn_auto_continue", {
         session_id: session.sessionId,
@@ -2953,6 +3351,7 @@ export class GeminiHttpDriver implements PromptExecutor {
         max_attempts: Number.isFinite(maxAutoContinuations) ? maxAutoContinuations : null,
         elapsed_ms: Math.round(performance.now() - turnStartedAt),
         mcp_calls: mcpCallsBefore,
+        thought_chars: thoughtCharsBefore,
       });
       params.onNotice({
         severity: "info",
@@ -2960,6 +3359,7 @@ export class GeminiHttpDriver implements PromptExecutor {
       });
       let continuePrompt =
         `[acp_session_id=${session.sessionId}]\n\n` +
+        `MCP routing: pass session_id="${session.sessionId}" in every @GeminiACP tool call.\n\n` +
         `Your previous Gemini Web stream ended before you sent your final reply. ` +
         `Continue seamlessly from your last completed step without repeating finished work, complete all remaining tasks, and provide your final response.`;
       if (customApp) {
@@ -3002,6 +3402,7 @@ export class GeminiHttpDriver implements PromptExecutor {
             conversationUrl: conversationUrlFromCid(account.user_index, latestCursor.cid),
             cursorRid: latestCursor.rid || null,
             cursorRcid: latestCursor.rcid || null,
+            controlToken: latestCursor.controlToken ?? null,
           };
         }
         const postDetachedRelay = await runVisualRelays();
@@ -3010,7 +3411,8 @@ export class GeminiHttpDriver implements PromptExecutor {
       const madeProgress =
         accumulatedText.trim().length > 0 ||
         session.getMcpCallCount() > mcpCallsBefore ||
-        (session.getRoundStep() ?? 0) > roundStepBefore;
+        (session.getRoundStep() ?? 0) > roundStepBefore ||
+        totalThoughtChars > thoughtCharsBefore;
       consecutiveIdleContinuations = madeProgress ? 0 : consecutiveIdleContinuations + 1;
     }
 
@@ -3042,8 +3444,293 @@ export class GeminiHttpDriver implements PromptExecutor {
           : session.conversationUrl,
         cursorRid: latestCursor?.rid || null,
         cursorRcid: latestCursor?.rcid || null,
+        controlToken: latestCursor?.controlToken ?? null,
         errorMessage: msg,
       };
+    }
+
+    // When a Task Mode turn spawns Gemini background subagents (`invoke_subagent`), Google's
+    // backend ends the current `processSession` stream with an interim progress message and
+    // asynchronously creates one or more autonomous server-initiated follow-up turns (`t[13][0]=true`)
+    // once those subagents finish. Keep the ACP turn open and poll `hNvQHb` until the autonomous
+    // follow-up chain completes (no more `invoke_subagent` waves), sweeping all unconsumed turns
+    // in chronological order and streaming thoughts, progress, text, and downloadable VM artifacts.
+    const maxAutoReattach = this.channelOptions.maxAutoReattach ?? 1;
+    let autoReattachCount = 0;
+    let preDownloadedArtifacts: string[] = [];
+
+    if (!signal.aborted && latestRoundSpawnedSubagents && latestCursor?.cid) {
+      let watchedRid = latestCursor.rid || preTurnRid;
+      if (watchedRid) {
+        turnHandle.startRid = watchedRid;
+      }
+      let watchedThought = "";
+      let lastSubagentToolCount = 0;
+      let lastActivityAt = Date.now();
+      let subagentWaves = 0;
+      const maxSubagentWaves = 20;
+
+      logStderr(
+        "gemini-http",
+        `Turn spawned background subagents on ${account.id} (rid=${watchedRid ?? "unknown"}) — keeping session alive and polling hNvQHb for autonomous follow-up turn`,
+      );
+      perfLog("turn_subagent_watch_start", {
+        session_id: session.sessionId,
+        account_id: account.id,
+        watched_rid: watchedRid,
+        elapsed_ms: Math.round(performance.now() - turnStartedAt),
+      });
+      params.onNotice({
+        severity: "info",
+        title: "Gemini background subagents are running — waiting for autonomous follow-up turn...",
+      });
+
+      while (!signal.aborted && subagentWaves < maxSubagentWaves) {
+        const waited = await sleepWithAbort(detachedPollIntervalMs, signal);
+        if (!waited || signal.aborted) break;
+        const { latest, unconsumed } = await fetchConversationUnconsumedTurns({
+          client: this.client,
+          bootstrap: this.bootstrap,
+          account,
+          cid: latestCursor.cid,
+          afterRid: watchedRid,
+          wiz,
+        });
+        const mcpActive =
+          session.getInFlightToolCalls() > 0 ||
+          (session.getLastToolActivityAt() > 0 && Date.now() - session.getLastToolActivityAt() < detachedMcpQuiesceMs);
+        if (mcpActive) lastActivityAt = Date.now();
+
+        if (!latest && unconsumed.length === 0) {
+          if (Date.now() - lastActivityAt >= subagentWaitTimeoutMs) {
+            logStderr(
+              "gemini-http",
+              `Subagent follow-up watch timed out after ${Math.round(subagentWaitTimeoutMs / 1000)}s with empty hNvQHb on ${account.id}`,
+            );
+            break;
+          }
+          continue;
+        }
+
+        if (unconsumed.length === 0) {
+          if (latest?.progressSteps) {
+            for (const step of latest.progressSteps) emitProgressStep(step);
+          }
+          if ((latest?.subagentToolCount ?? 0) > lastSubagentToolCount) {
+            lastSubagentToolCount = latest?.subagentToolCount ?? 0;
+            lastActivityAt = Date.now();
+          }
+          if (Date.now() - lastActivityAt >= subagentWaitTimeoutMs) {
+            logStderr(
+              "gemini-http",
+              `Subagent follow-up watch timed out after ${Math.round(subagentWaitTimeoutMs / 1000)}s waiting for wakeup turn after ${watchedRid ?? "unknown"} on ${account.id}`,
+            );
+            break;
+          }
+          continue;
+        }
+
+        let chainFinished = false;
+        let timedOutInProgress = false;
+        for (let i = 0; i < unconsumed.length; i += 1) {
+          const turn = unconsumed[i]!;
+          if (turn.rid) {
+            turnHandle.liveRid = turn.rid;
+          }
+          if (turn.progressSteps) {
+            for (const step of turn.progressSteps) emitProgressStep(step);
+          }
+          if (
+            turn.thoughtText &&
+            turn.thoughtText !== watchedThought &&
+            !watchedThought.startsWith(turn.thoughtText)
+          ) {
+            const thoughtDelta = computeStreamDelta(watchedThought, turn.thoughtText);
+            watchedThought = turn.thoughtText;
+            if (thoughtDelta && !signal.aborted) {
+              lastActivityAt = Date.now();
+              lastThoughtActivityAt = lastActivityAt;
+              totalThoughtChars += thoughtDelta.length;
+              params.onThought?.(thoughtDelta);
+            }
+          }
+          if ((turn.subagentToolCount ?? 0) > lastSubagentToolCount) {
+            lastSubagentToolCount = turn.subagentToolCount ?? 0;
+            lastActivityAt = Date.now();
+          }
+          if (!turn.text.trim() || turn.inProgress) {
+            if (Date.now() - lastActivityAt >= subagentWaitTimeoutMs) {
+              logStderr(
+                "gemini-http",
+                `Autonomous subagent follow-up turn ${turn.rid} timed out before completion on ${account.id}`,
+              );
+              timedOutInProgress = true;
+            }
+            break;
+          }
+
+          // Autonomous follow-up turn finalized.
+          llmStepCount += 1;
+          persistRecoveredCursor({
+            cid: turn.cid || latestCursor.cid,
+            rid: turn.rid,
+            rcid: turn.rcid || latestCursor.rcid,
+          });
+          if (turn.mediaItems) {
+            for (const item of turn.mediaItems) {
+              mergeDiscoveredMedia(collectedMedia, item);
+            }
+          }
+          const sanitized = sanitizeGeminiMarkdown(turn.text);
+          if (sanitized.trim()) {
+            const prefix = accumulatedText.trim().length > 0 ? "\n\n" : "";
+            accumulatedText = accumulatedText ? `${accumulatedText}\n\n${sanitized}` : sanitized;
+            if (!signal.aborted) {
+              params.onChunk(`${prefix}${sanitized}`);
+            }
+          }
+          logStderr(
+            "gemini-http",
+            `Recovered autonomous subagent follow-up turn via hNvQHb on ${account.id} (rid=${turn.rid}, ${sanitized.length} chars, spawnedSubagents=${Boolean(turn.spawnedSubagents)}, autonomousWakeup=${Boolean(turn.isAutonomousWakeup)})`,
+          );
+          perfLog("turn_subagent_turn_recovered", {
+            session_id: session.sessionId,
+            account_id: account.id,
+            rid: turn.rid,
+            wave: subagentWaves + 1,
+            text_chars: sanitized.length,
+            spawned_subagents: Boolean(turn.spawnedSubagents),
+            autonomous_wakeup: Boolean(turn.isAutonomousWakeup),
+            media_count: turn.mediaItems?.length ?? 0,
+            elapsed_ms: Math.round(performance.now() - turnStartedAt),
+          });
+
+          // Detect MCP detachment on autonomous wakeup turns when custom MCP was originally attached.
+          if (customApp?.id && (turn.isAutonomousWakeup || turn.isAutonomousTurn)) {
+            const textIndicatesDetach = isDetachedMcpWakeupText(sanitized, this.config.mcp.devmode_app_mention);
+            if (textIndicatesDetach || params.onDetachedWakeup) {
+              const info: DetachedWakeupInfo = {
+                cid: turn.cid || latestCursor.cid,
+                rid: turn.rid,
+                rcid: turn.rcid || latestCursor.rcid,
+                text: sanitized,
+                customMcpId: customApp.id,
+                artifactPaths: [],
+              };
+              const hookTriggered = params.onDetachedWakeup?.(info) === true;
+              if (textIndicatesDetach || hookTriggered) {
+                detachedWakeupInfo = info;
+              }
+            }
+          }
+
+          watchedRid = turn.rid;
+          turnHandle.startRid = watchedRid;
+          watchedThought = "";
+          lastSubagentToolCount = turn.subagentToolCount ?? 0;
+          lastActivityAt = Date.now();
+
+          if (turn.spawnedSubagents) {
+            subagentWaves += 1;
+            if (i === unconsumed.length - 1) {
+              params.onNotice({
+                severity: "info",
+                title: "Autonomous follow-up turn spawned another wave of background subagents — continuing to watch...",
+              });
+            }
+            continue;
+          }
+
+          if (i === unconsumed.length - 1) {
+            latestRoundSpawnedSubagents = false;
+            chainFinished = true;
+          }
+        }
+
+        if (timedOutInProgress || chainFinished) {
+          break;
+        }
+      }
+
+      if (signal.aborted && latestCursor?.cid) {
+        await this.sendServerCancel(turnHandle);
+        drainAndUnlinkToolImages();
+        return cancelledResult();
+      }
+      const postSubagentRelay = await runVisualRelays();
+      if (postSubagentRelay) return postSubagentRelay;
+
+      // Single-shot internal continuation re-attaching inner[9] + @GeminiACP if an autonomous
+      // wakeup completed with custom MCP detached.
+      if (
+        !signal.aborted &&
+        detachedWakeupInfo &&
+        customApp?.id &&
+        latestCursor?.cid &&
+        autoReattachCount < maxAutoReattach
+      ) {
+        autoReattachCount += 1;
+        if (collectedMedia.size > 0) {
+          preDownloadedArtifacts = await this.downloadArtifacts(
+            account,
+            session.cwd,
+            [...collectedMedia.values()],
+            session.sessionId,
+            signal,
+          );
+          collectedMedia.clear();
+          detachedWakeupInfo = {
+            ...detachedWakeupInfo,
+            artifactPaths: preDownloadedArtifacts,
+          };
+        }
+        logStderr(
+          "gemini-http",
+          `Autonomous wakeup completed with MCP detached on ${account.id} (rid=${detachedWakeupInfo.rid}) — running single-shot auto-reattach (${autoReattachCount}/${maxAutoReattach})`,
+        );
+        perfLog("turn_wakeup_auto_reattach", {
+          session_id: session.sessionId,
+          account_id: account.id,
+          rid: detachedWakeupInfo.rid,
+          custom_mcp_id: customApp.id,
+          artifact_count: preDownloadedArtifacts.length,
+        });
+        params.onNotice({
+          severity: "info",
+          title: `Autonomous wakeup ran without ${this.config.mcp.devmode_app_mention} — re-attaching local MCP to finish...`,
+        });
+        let reattachPrompt =
+          `[acp_session_id=${session.sessionId}]\n\n` +
+          `MCP routing: pass session_id="${session.sessionId}" in every ${this.config.mcp.devmode_app_mention} tool call.\n\n` +
+          `Your autonomous subagent wakeup turn ran with ${this.config.mcp.devmode_app_mention} detached. ` +
+          `Local MCP tools are now re-attached on this turn. Complete any remaining local repository work and provide your final response.`;
+        if (preDownloadedArtifacts.length > 0) {
+          reattachPrompt += `\n\nDownloaded artifacts available locally:\n${preDownloadedArtifacts.map((p) => `- ${p}`).join("\n")}`;
+        }
+        reattachPrompt = customMcpPromptPrefix(customApp.name, reattachPrompt);
+        const reattachFailure = await runRoundWithAutoConfirm({
+          prompt: reattachPrompt,
+          startCursor: latestCursor,
+          roundAttachments: [],
+          isRelay: true,
+        });
+        if (reattachFailure) {
+          drainAndUnlinkToolImages();
+          return {
+            ...reattachFailure,
+            nonRetryable: true,
+            detachedWakeup: detachedWakeupInfo,
+            artifacts: mergeArtifacts(preDownloadedArtifacts, reattachFailure.artifacts),
+          };
+        }
+        const postReattachRelay = await runVisualRelays();
+        if (postReattachRelay) {
+          return {
+            ...postReattachRelay,
+            artifacts: mergeArtifacts(preDownloadedArtifacts, postReattachRelay.artifacts),
+          };
+        }
+      }
     }
 
     drainAndUnlinkToolImages();
@@ -3052,8 +3739,12 @@ export class GeminiHttpDriver implements PromptExecutor {
     }
 
     const activeRoundStep = session.getRoundStep() ?? 0;
+    const subagentCount = Math.max(discoveredSubagentCids.size, invokeSubagentCallCount);
     const isHeavyTurn =
       activeRoundStep >= 4 ||
+      llmStepCount >= 3 ||
+      vmToolCount >= 3 ||
+      subagentCount >= 1 ||
       params.promptText.length + accumulatedText.length >= 200_000;
     const shouldCapturePostTurnQuota =
       this.config.telemetry.capture_usage_on_session_end ||
@@ -3088,25 +3779,32 @@ export class GeminiHttpDriver implements PromptExecutor {
             account_id: account.id,
             session_id: session.sessionId,
             reason,
+            llm_steps: llmStepCount,
+            vm_tools: vmToolCount,
+            subagents: subagentCount,
             elapsed_ms: Math.round(performance.now() - endUsageStartedAt),
             ok: true,
           });
         })
         .catch(() => {});
     }
-    const artifacts = await this.downloadArtifacts(
+    const downloadedTailArtifacts = await this.downloadArtifacts(
       account,
       session.cwd,
       [...collectedMedia.values()],
       session.sessionId,
       signal,
     );
+    const artifacts = mergeArtifacts(preDownloadedArtifacts, downloadedTailArtifacts);
     const usageDeltaPct: number | null = null;
     const usageWeeklyDeltaPct: number | null = null;
 
     mark("turn_complete", {
       total_ms: Math.round(performance.now() - turnStartedAt),
       text_chars: accumulatedText.length,
+      llm_steps: llmStepCount,
+      vm_tools: vmToolCount,
+      subagents: subagentCount,
     });
     return {
       text: accumulatedText,
@@ -3122,10 +3820,17 @@ export class GeminiHttpDriver implements PromptExecutor {
         : session.conversationUrl,
       cursorRid: latestCursor?.rid || null,
       cursorRcid: latestCursor?.rcid || null,
+      controlToken: latestCursor?.controlToken ?? null,
       conversationTitle: latestTitle,
-      artifacts: artifacts.length > 0 ? artifacts : undefined,
+      artifacts,
       submittedToGemini: true,
+      ...(detachedWakeupInfo ? { detachedWakeup: detachedWakeupInfo } : {}),
     };
+    } finally {
+      if (this.activeRounds.get(session.sessionId) === turnHandle) {
+        this.activeRounds.delete(session.sessionId);
+      }
+    }
   }
 
   private async downloadArtifacts(

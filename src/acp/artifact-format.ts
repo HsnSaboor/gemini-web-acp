@@ -1,8 +1,45 @@
 import { appendFileSync, mkdirSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isImageExt } from "../mime-utils.ts";
 
 const BYTE_UNITS = ["B", "KB", "MB", "GB"] as const;
+
+const INLINE_VIDEO_EXTS: ReadonlySet<string> = new Set([
+  ".mp4",
+  ".webm",
+  ".mov",
+  ".mkv",
+  ".m4v",
+  ".ogv",
+  ".avi",
+  ".m2t",
+  ".m2ts",
+]);
+
+const INLINE_AUDIO_EXTS: ReadonlySet<string> = new Set([
+  ".mp3",
+  ".wav",
+  ".ogg",
+  ".oga",
+  ".flac",
+  ".aac",
+  ".m4a",
+  ".opus",
+  ".aiff",
+  ".weba",
+]);
+
+/**
+ * Returns true if the file extension or path is rendered inline by T3 Code
+ * using Markdown image syntax `![alt](href)` (images, video, and audio).
+ */
+export function isInlineMediaExt(extOrPath: string): boolean {
+  if (isImageExt(extOrPath)) return true;
+  const trimmed = extOrPath.trim().toLowerCase();
+  if (!trimmed) return false;
+  const ext = extname(trimmed) || (trimmed.startsWith(".") ? trimmed : `.${trimmed}`);
+  return INLINE_VIDEO_EXTS.has(ext) || INLINE_AUDIO_EXTS.has(ext);
+}
 
 export interface ArtifactManifestEntry {
   file: string;
@@ -62,7 +99,7 @@ export function formatArtifactsMarkdown(cwd: string, artifactPaths: string[]): s
     const safeHref = displayPath.replace(/[\s()<>]/g, (c) =>
       c === "(" ? "%28" : c === ")" ? "%29" : encodeURIComponent(c),
     );
-    if (isImageExt(absPath)) {
+    if (isInlineMediaExt(absPath)) {
       return `![${safeName}](${safeHref})`;
     }
     const size = safeFileSize(absPath);
